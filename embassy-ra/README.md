@@ -21,6 +21,11 @@ Only the RA8M2 (`r7ka8m2jf` feature), on both cores, running Secure:
   `memcpy`, and event-paced `read`/`write` (unsafe: raw register pointers) are async. Dropping a transfer stops the
   channel. With the M85 D-cache on, sources are cleaned and destinations invalidated around each transfer; don't write
   bytes that share a cache line with a DMA destination while it runs.
+- **DTC** (`dtc`): `Dtc::new(p.DTC0)` starts this core's DTC with a per-image vector table. `dtc.run(Irqs, event,
+  info)` attaches a `TransferInfo` (normal mode, one unit per event) to a slot (`IELn => dtc::InterruptHandler`) and
+  completes after the last transfer.
+- **ELC software events** (`elc::software_event(n)`): `icu::Event::ELC_SWEVT0`/`ELC_SWEVT1`, for starting a DTC or DMA
+  transfer from software.
 
 ## Two cores
 

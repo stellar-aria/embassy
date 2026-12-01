@@ -23,6 +23,10 @@ impl Event {
     pub const GPT0_CCMPB: Event = Event(0x182);
     /// GPT320 overflow (Table 14.5, 0x187).
     pub const GPT0_OVF: Event = Event(0x187);
+    /// ELC software event 0 (Table 14.5, 0x0CC), from `elc::software_event(0)`.
+    pub const ELC_SWEVT0: Event = Event(0x0CC);
+    /// ELC software event 1 (Table 14.5, 0x0CD), from `elc::software_event(1)`.
+    pub const ELC_SWEVT1: Event = Event(0x0CD);
     /// GPT321 compare match A (Table 14.5, 0x18A).
     pub const GPT1_CCMPA: Event = Event(0x18A);
     /// GPT321 compare match B (Table 14.5, 0x18B).
@@ -30,6 +34,9 @@ impl Event {
     /// GPT321 overflow (Table 14.5, 0x190).
     pub const GPT1_OVF: Event = Event(0x190);
 }
+
+/// IELSRn.DTCE (14.2.17): the slot's event starts the DTC.
+const IELSR_DTCE: u32 = 1 << 24;
 
 /// IELSRn.IR, the slot's interrupt status flag.
 const IELSR_IR: u32 = 1 << 16;
@@ -55,7 +62,7 @@ pub fn try_bind(slot: Iel, event: Event) -> Result<(), crate::claim::ClaimError>
     use crate::claim::{Resource, release, try_claim};
     let ev = Resource::Event(event.0);
     // IPC events are per CPU (each core's ICU sees its own); the other core binds them too.
-    let per_cpu = matches!(event.0, 88 | 89 | 91 | 92 | 101);
+    let per_cpu = is_per_cpu(event);
     if !per_cpu {
         try_claim(ev)?;
     }
@@ -80,6 +87,30 @@ pub fn try_bind(slot: Iel, event: Event) -> Result<(), crate::claim::ClaimError>
     });
     pac::ICU.ielsr(slot as usize).write_value(event.0 as u32 & IELSR_IELS);
     Ok(())
+}
+
+/// Like [`bind`], and also route the slot's event to the DTC (IELSRn.DTCE): each event then starts
+/// the DTC transfer whose vector entry is the slot number (18.3).
+pub fn bind_dtc(slot: Iel, event: Event) {
+    bind(slot, event);
+    let r = pac::ICU.ielsr(slot as usize);
+    r.write_value(r.read() | IELSR_DTCE);
+}
+
+/// Undo [`bind`] / [`bind_dtc`]: the slot takes no event, and the slot and event claims are released.
+pub fn unbind(slot: Iel, event: Event) {
+    use crate::claim::{Resource, release};
+    pac::ICU.ielsr(slot as usize).write_value(0);
+    release(Resource::Iel(slot as u8));
+    if !is_per_cpu(event) {
+        release(Resource::Event(event.0));
+    }
+}
+
+/// Events every core's ICU sees on its own (ICU_COMMON.INTSELR doesn't apply, 14.2.22): DBG CTI,
+/// IPC IRQ0/IRQ1, FPU exception.
+fn is_per_cpu(event: Event) -> bool {
+    matches!(event.0, 88 | 89 | 91 | 92 | 101)
 }
 
 /// Clear the slot's IR flag, as every handler must before returning (14.5.1). The read-back
