@@ -85,5 +85,7 @@ pub fn init_secondary() -> Peripherals {
         Err(shared::SharedError::NoPrimary) => panic!("embassy-ra: no primary"),
         Err(shared::SharedError::LayoutMismatch) => panic!("embassy-ra: layout mismatch"),
     }
+    #[cfg(feature = "_time-driver")]
+    critical_section::with(time_driver::init);
     p
 }

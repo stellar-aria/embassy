@@ -42,7 +42,13 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
 
     // The time driver's timer is owned by the HAL when a time driver is selected.
-    let time_driver: Option<&str> = env::var_os("CARGO_FEATURE_TIME_DRIVER_GPT320").map(|_| "GPT320");
+    let time_driver: Option<&str> = if env::var_os("CARGO_FEATURE_TIME_DRIVER_GPT320").is_some() {
+        Some("GPT320")
+    } else if env::var_os("CARGO_FEATURE_TIME_DRIVER_GPT321").is_some() {
+        Some("GPT321")
+    } else {
+        None
+    };
 
     let mut singletons: Vec<String> = Vec::new();
     for p in METADATA.peripherals {

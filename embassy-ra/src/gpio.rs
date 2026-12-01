@@ -79,11 +79,12 @@ const PWPR_B0WI: u8 = 1 << 7;
 const PORT_STRIDE: usize = 0x20;
 
 /// Read-modify-write a pin's PmnPFS: unlock PWPR (B0WI = 0, then PFSWE = 1), write, relock
-/// (PFSWE = 0, then B0WI = 1), all inside a critical section so no other writer sees it open.
+/// (PFSWE = 0, then B0WI = 1), all under the HAL's cross-core lock: PWPR is one register for
+/// both cores, so no other writer on either core may see it open or relock it mid-write.
 fn modify_pfs(port: u8, pin: u8, f: impl FnOnce(u32) -> u32) {
     let pwpr = pac::PFS.pwpr_s();
     let pfs = pac::PFS.pfs(port as usize * 16 + pin as usize);
-    critical_section::with(|_| {
+    crate::shared::with_register_lock(|| {
         pwpr.write_value(pac::pfs::regs::PwprS(0));
         pwpr.write_value(pac::pfs::regs::PwprS(PWPR_PFSWE));
         let v = pfs.read().0;
@@ -188,7 +189,8 @@ impl<'d> Flex<'d> {
     fn set_direction(&mut self, output: bool) {
         let block = self.pin.block();
         let bit = self.pin.bit();
-        critical_section::with(|_| {
+        // PCNTR1 holds the whole port's directions; the other core may own pins on it.
+        crate::shared::with_register_lock(|| {
             block.pcntr1().modify(|r| {
                 if output {
                     r.0 |= bit;

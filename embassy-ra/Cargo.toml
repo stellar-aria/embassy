@@ -40,6 +40,9 @@ log = ["dep:log"]
 ## Embassy time driver on GPT320 at 62.5 MHz (needs PCLKD = 250 MHz, as `rcc::Config::pll_1ghz`
 ## gives). GPT320 is then owned by the HAL, and NVIC slots IEL0..IEL2 by the driver.
 time-driver-gpt320 = ["_time-driver"]
+## Embassy time driver on GPT321, the M33's default (same rate and PCLKD requirement; IEL0..IEL2
+## of the M33's ICU).
+time-driver-gpt321 = ["_time-driver"]
 _time-driver = ["dep:embassy-time-driver", "dep:embassy-time-queue-utils", "embassy-time-driver/tick-hz-62_500_000"]
 ## Test hooks for the hardware tests (`time_driver::__test_set_counter`). Not for applications.
 _test = []

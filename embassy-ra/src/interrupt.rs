@@ -23,16 +23,41 @@ impl Event {
     pub const GPT0_CCMPB: Event = Event(0x182);
     /// GPT320 overflow (Table 14.5, 0x187).
     pub const GPT0_OVF: Event = Event(0x187);
+    /// GPT321 compare match A (Table 14.5, 0x18A).
+    pub const GPT1_CCMPA: Event = Event(0x18A);
+    /// GPT321 compare match B (Table 14.5, 0x18B).
+    pub const GPT1_CCMPB: Event = Event(0x18B);
+    /// GPT321 overflow (Table 14.5, 0x190).
+    pub const GPT1_OVF: Event = Event(0x190);
 }
 
 /// IELSRn.IR, the slot's interrupt status flag.
 const IELSR_IR: u32 = 1 << 16;
 const IELSR_IELS: u32 = 0x3FF;
 
-/// Route `event` to NVIC slot `slot` (IELSRn.IELS), claiming the slot for this core. Does not
-/// enable the slot in the NVIC. Panics if the slot is already bound on this core.
+/// Route `event` to NVIC slot `slot` of the current core, claiming the slot. Does not enable the
+/// slot in the NVIC. Panics if the slot is already bound on this core.
+///
+/// Two settings make the route: ICU_COMMON.INTSELRp sends the event's interrupt to CPU0 (bit 0)
+/// or CPU1 (bit 1) (User's Manual 14.2.22; a few per-CPU events such as IPC ignore it), and this
+/// core's IELSRn selects the event for the slot. INTSELR is shared by the cores, so its bit is
+/// changed under the HAL's cross-core lock. Binding an event on one core takes it away from the
+/// other.
 pub fn bind(slot: Iel, event: Event) {
     crate::claim::claim_or_panic(crate::claim::Resource::Iel(slot as u8));
+    let n = event.0 as usize;
+    let reg = pac::ICU_COMMON.intselr(n / 32);
+    let bit = 1u32 << (n % 32);
+    let cpu1 = crate::cpu::Core::current() == crate::cpu::Core::Cpu1;
+    crate::shared::with_register_lock(|| {
+        reg.modify(|r| {
+            if cpu1 {
+                r.0 |= bit;
+            } else {
+                r.0 &= !bit;
+            }
+        })
+    });
     pac::ICU.ielsr(slot as usize).write_value(event.0 as u32 & IELSR_IELS);
 }
 

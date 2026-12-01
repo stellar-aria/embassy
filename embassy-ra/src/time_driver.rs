@@ -1,6 +1,7 @@
-//! Embassy time driver on GPT320.
+//! Embassy time driver on a GPT channel: GPT320 (`time-driver-gpt320`, the M85's default) or
+//! GPT321 (`time-driver-gpt321`, the M33's). Each core's image picks its own.
 //!
-//! GPT320 counts up over the full 32 bits at PCLKD / 4 = 62.5 MHz (GTCR.TPCS = GTCLK/4, GTCLK =
+//! The channel counts up over the full 32 bits at PCLKD / 4 = 62.5 MHz (GTCR.TPCS = GTCLK/4, GTCLK =
 //! PCLKD through the synchronous path). A `period` counter is kept beside it, the usual Embassy
 //! two-half-period scheme (as in `embassy-stm32`'s timer driver):
 //! - `period` goes up at overflow (counter wraps to 0; `GPT0_OVF` on `IEL0`) and at the half
@@ -45,11 +46,45 @@ const GTCR_CST: u32 = 1 << 0;
 const GTCR_TPCS_DIV4: u32 = 0b0010 << 23;
 // GTUDDTYC: UD (0) = 1 up-counting, UDF (1) = 1 forces the direction now.
 const GTUDDTYC_UP: u32 = 0b11;
-// MSTPCRE.MSTPE31: GPT320 module stop.
-const MSTPE31: u32 = 1 << 31;
+#[cfg(all(feature = "time-driver-gpt320", feature = "time-driver-gpt321"))]
+compile_error!("embassy-ra: enable one time driver, time-driver-gpt320 or time-driver-gpt321");
+
+/// What differs between the channels: registers, claim index, ICU events (User's Manual Table
+/// 14.5) and the MSTPCRE module stop bit (11.2.10).
+struct Channel {
+    name: &'static str,
+    regs: pac::gpt32::Gpt32,
+    peripheral: u16,
+    ovf: Event,
+    ccmpb: Event,
+    ccmpa: Event,
+    mstpe: u32,
+}
+
+#[cfg(feature = "time-driver-gpt320")]
+const CH: Channel = Channel {
+    name: "GPT320",
+    regs: pac::GPT320,
+    peripheral: crate::peripheral_index::GPT320,
+    ovf: Event::GPT0_OVF,
+    ccmpb: Event::GPT0_CCMPB,
+    ccmpa: Event::GPT0_CCMPA,
+    mstpe: 1 << 31,
+};
+
+#[cfg(feature = "time-driver-gpt321")]
+const CH: Channel = Channel {
+    name: "GPT321",
+    regs: pac::GPT321,
+    peripheral: crate::peripheral_index::GPT321,
+    ovf: Event::GPT1_OVF,
+    ccmpb: Event::GPT1_CCMPB,
+    ccmpa: Event::GPT1_CCMPA,
+    mstpe: 1 << 30,
+};
 
 fn gpt() -> pac::gpt32::Gpt32 {
-    pac::GPT320
+    CH.regs
 }
 
 /// The period count where `counter` belongs, given the current `period`: `period` itself when
@@ -81,15 +116,15 @@ impl GptDriver {
         let pclkd = crate::rcc::clocks().pclkd.0;
         if pclkd != PCLKD_HZ {
             panic!(
-                "time driver GPT320 needs PCLKD = 250 MHz for 62.5 MHz ticks, have {} Hz",
-                pclkd
+                "time driver {} needs PCLKD = 250 MHz for 62.5 MHz ticks, have {} Hz",
+                CH.name, pclkd
             );
         }
 
-        crate::claim::claim_or_panic(crate::claim::Resource::Peripheral(crate::peripheral_index::GPT320));
+        crate::claim::claim_or_panic(crate::claim::Resource::Peripheral(CH.peripheral));
         // GTCLKCR.BPEN (synchronous PCLKD) was set by init_primary while GPT0 was still stopped.
-        pac::MSTP.mstpcre().modify(|r| r.0 &= !MSTPE31);
-        while pac::MSTP.mstpcre().read().0 & MSTPE31 != 0 {}
+        crate::shared::modify_mstp(crate::shared::MstpReg::E, |v| v & !CH.mstpe);
+        while pac::MSTP.mstpcre().read().0 & CH.mstpe != 0 {}
 
         let g = gpt();
         g.gtwp().write_value(pac::gpt32::regs::Gtwp(GTWP_UNLOCK));
@@ -101,9 +136,9 @@ impl GptDriver {
         g.gtccra().write_value(pac::gpt32::regs::Gtccra(0));
         g.gtst().write_value(pac::gpt32::regs::Gtst(0));
 
-        interrupt::bind(SLOT_OVF, Event::GPT0_OVF);
-        interrupt::bind(SLOT_HALF, Event::GPT0_CCMPB);
-        interrupt::bind(SLOT_ALARM, Event::GPT0_CCMPA);
+        interrupt::bind(SLOT_OVF, CH.ovf);
+        interrupt::bind(SLOT_HALF, CH.ccmpb);
+        interrupt::bind(SLOT_ALARM, CH.ccmpa);
         for slot in [SLOT_OVF, SLOT_HALF, SLOT_ALARM] {
             interrupt::clear(slot);
             cortex_m::peripheral::NVIC::unpend(slot);
@@ -249,7 +284,7 @@ pub(crate) fn init(cs: CriticalSection) {
     DRIVER.init(cs)
 }
 
-/// Test support: set GPT320's counter to `v` and re-sync the driver's period count to it.
+/// Test support: set the timer's counter to `v` and re-sync the driver's period count to it.
 #[cfg(feature = "_test")]
 #[doc(hidden)]
 pub fn __test_set_counter(v: u32) {

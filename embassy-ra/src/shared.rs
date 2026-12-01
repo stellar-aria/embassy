@@ -147,6 +147,45 @@ mod runtime {
 #[cfg(not(test))]
 pub(crate) use runtime::*;
 
+/// Run `f` holding the HAL's cross-core lock, for a read-modify-write of a register both cores
+/// write (PFS and PWPR, a port's PCNTR1, MSTPCRx). On the host (tests) it just runs `f`.
+pub(crate) fn with_register_lock<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(not(test))]
+    {
+        with_lock(|_| f())
+    }
+    #[cfg(test)]
+    {
+        f()
+    }
+}
+
+/// The module stop control registers (MSTPCRA–E).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MstpReg {
+    A,
+    B,
+    C,
+    D,
+    E,
+}
+
+/// Read-modify-write a module stop register. Both cores write these, so every HAL write goes
+/// through here.
+#[cfg(not(test))]
+pub fn modify_mstp(reg: MstpReg, f: impl FnOnce(u32) -> u32) {
+    let mstp = crate::pac::MSTP;
+    let r = match reg {
+        MstpReg::A => mstp.mstpcra().as_ptr() as *mut u32,
+        MstpReg::B => mstp.mstpcrb().as_ptr() as *mut u32,
+        MstpReg::C => mstp.mstpcrc().as_ptr() as *mut u32,
+        MstpReg::D => mstp.mstpcrd().as_ptr() as *mut u32,
+        MstpReg::E => mstp.mstpcre().as_ptr() as *mut u32,
+    };
+    // Safety: a 32-bit MSTP register, read and written under the cross-core lock.
+    with_register_lock(|| unsafe { r.write_volatile(f(r.read_volatile())) });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
