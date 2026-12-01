@@ -17,6 +17,8 @@ const HAL_OWNED: &[&str] = &[
     "pfs_v1",
     "port_v1",
     "port_v2",
+    "dma_v1",
+    "elc_v1",
 ];
 
 /// Bump when `SharedState`'s layout changes in a way its sources below don't show.
