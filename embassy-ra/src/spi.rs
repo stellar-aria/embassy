@@ -130,33 +130,8 @@ pub(crate) fn spcmd(mode: Mode, order: BitOrder, bits: u8, brdv: u8) -> u32 {
     cpha | cpol << 1 | (brdv as u32 & 3) << 2 | SPCMD_SSLKP | lsbf << 12 | ((bits as u32 - 1) & 0x1F) << 16
 }
 
-/// The pins' groups agree (20.6: one SPI's pins are all `_A`, all `_B` or all `_C`); else the
-/// first two pins (by role, `"SCK"`) that differ, with their groups.
-pub(crate) fn check_groups(pins: &[(&'static str, Option<char>)]) -> Result<(), GroupMismatch> {
-    let mut seen: Option<(&'static str, char)> = None;
-    for &(role, g) in pins {
-        let Some(g) = g else { continue };
-        match seen {
-            Some((r, s)) if s != g => {
-                return Err(GroupMismatch {
-                    a: (r, s),
-                    b: (role, g),
-                });
-            }
-            Some(_) => {}
-            None => seen = Some((role, g)),
-        }
-    }
-    Ok(())
-}
-
-/// Two of an SPI's pins from different pin groups: (role, group) each.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[doc(hidden)]
-pub struct GroupMismatch {
-    pub a: (&'static str, char),
-    pub b: (&'static str, char),
-}
+pub use crate::gpio::GroupMismatch;
+use crate::gpio::check_groups;
 
 /// [`check_groups`], for the hardware tests.
 #[cfg(feature = "_test")]

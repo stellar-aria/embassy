@@ -31,6 +31,7 @@ pub mod dma;
 pub mod dtc;
 pub mod elc;
 pub mod gpio;
+pub mod i2c;
 pub mod icu;
 pub mod ipc;
 pub mod mode;

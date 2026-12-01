@@ -141,6 +141,40 @@ fn main() {
     }
     writeln!(g, "}} }}").unwrap();
 
+    // IIC pins (User's Manual 20.6): `SCL1_A` at PSEL 7 is IIC1's SCL in pin group A. (The SCI's
+    // simple-I2C functions use the same names at PSEL 4 and 5.)
+    writeln!(
+        g,
+        "#[allow(unused_macros)]\nmacro_rules! foreach_i2c_pin {{ ($m:ident) => {{"
+    )
+    .unwrap();
+    for f in METADATA.pin_functions {
+        if f.psel != 7 || !pins.iter().any(|p| p.name == f.pin) {
+            continue;
+        }
+        let (signal, group) = match f.signal.rsplit_once('_') {
+            Some((s, g)) if g.len() == 1 => (s, format!("Some('{g}')")),
+            _ => (f.signal, "None".to_string()),
+        };
+        let line = [("SCL", "SclPin"), ("SDA", "SdaPin")].iter().find_map(|(kind, tr)| {
+            let n = signal.strip_prefix(kind)?;
+            let inst = match n {
+                "0" => "IIC0",
+                "1" => "IIC1",
+                "2" => "IIC2",
+                _ => return None,
+            };
+            singletons
+                .iter()
+                .any(|s| s == inst)
+                .then(|| format!("$m!({}, {inst}, {tr}, {}, {group});", f.pin, f.psel))
+        });
+        if let Some(l) = line {
+            writeln!(g, "    {l}").unwrap();
+        }
+    }
+    writeln!(g, "}} }}").unwrap();
+
     // Analog inputs (User's Manual 20.6, the ASEL rows, recorded as PSEL 0): `AN014` on P014.
     writeln!(
         g,

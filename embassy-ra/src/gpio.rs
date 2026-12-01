@@ -184,6 +184,35 @@ pub(crate) fn set_peripheral_function(pin: &impl Pin, psel: u8) {
     pin.set_peripheral_function(psel);
 }
 
+/// A peripheral's pins agree on their pin group (20.6: "When assigning IIC, SPI, SSIE, and SDHI
+/// functionality, select the functional pins having the same suffix"); else the first two pins
+/// (by role, `"SCK"`) that differ, with their groups.
+pub(crate) fn check_groups(pins: &[(&'static str, Option<char>)]) -> Result<(), GroupMismatch> {
+    let mut seen: Option<(&'static str, char)> = None;
+    for &(role, g) in pins {
+        let Some(g) = g else { continue };
+        match seen {
+            Some((r, s)) if s != g => {
+                return Err(GroupMismatch {
+                    a: (r, s),
+                    b: (role, g),
+                });
+            }
+            Some(_) => {}
+            None => seen = Some((role, g)),
+        }
+    }
+    Ok(())
+}
+
+/// Two of a peripheral's pins from different pin groups: (role, group) each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct GroupMismatch {
+    pub a: (&'static str, char),
+    pub b: (&'static str, char),
+}
+
 /// A pin routed to a peripheral function for a driver: claimed and routed on creation, back to
 /// its reset state and released on drop.
 pub(crate) struct PeripheralPin<'d> {
