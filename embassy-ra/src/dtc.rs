@@ -85,6 +85,9 @@ static VECTORS: Vectors = Vectors([const { AtomicU32::new(0) }; 96]);
 static WAKERS: [AtomicWaker; 96] = [const { AtomicWaker::new() }; 96];
 static DONE: [AtomicBool; 96] = [const { AtomicBool::new(false) }; 96];
 
+/// Polls waiting for a detached slot's in-flight DTC unit to finish.
+const DTC_IDLE_POLLS: u32 = 1_000_000;
+
 // DTCST (18.2.13): DTCST bit 0 starts the module.
 const DTCST_START: u8 = 1;
 
@@ -126,7 +129,7 @@ impl<'d> Dtc<'d> {
     /// `info`'s source and destination must stay valid for the whole transfer. With the M85
     /// D-cache on, the caller cleans the source and invalidates the destination.
     pub async unsafe fn run<I: Interrupt>(
-        &mut self,
+        &self,
         _irq: impl Binding<I, InterruptHandler>,
         event: Event,
         info: Pin<&mut TransferInfo>,
@@ -145,15 +148,26 @@ impl<'d> Dtc<'d> {
 
         let detach = || {
             cortex_m::peripheral::NVIC::mask(slot);
+            // Stop new activations, then let a unit already in progress for this slot finish
+            // (DTCSTS: ACT 15, VECN 7:0, 18.2.14) before `info`'s borrow ends.
+            pac::ICU.ielsr(n).write_value(0);
+            let busy = || {
+                let s = pac::DTC0.dtcsts().read().0;
+                s & (1 << 15) != 0 && (s & 0xFF) as usize == n
+            };
+            if (0..DTC_IDLE_POLLS).all(|_| busy()) {
+                panic!("embassy-ra: DTC transfer on slot {} did not finish", n);
+            }
             icu::unbind(slot, event);
             icu::clear(slot);
             cortex_m::peripheral::NVIC::unpend(slot);
             VECTORS.0[n].store(0, Ordering::Relaxed);
         };
         let guard = OnDrop::new(detach);
-        icu::bind_dtc(slot, event);
+        // A stale IR or pend from the slot's last use is cleared before the event is routed.
         icu::clear(slot);
         cortex_m::peripheral::NVIC::unpend(slot);
+        icu::bind_dtc(slot, event);
         // Safety: InterruptHandler is bound to this slot.
         unsafe { cortex_m::peripheral::NVIC::unmask(slot) };
 

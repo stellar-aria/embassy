@@ -149,19 +149,26 @@ mod runtime {
     /// Every HAL read-modify-write of a register both cores can write goes through here too.
     pub(crate) fn with_lock<R>(f: impl FnOnce(&mut SharedState) -> R) -> R {
         assert_m33_uncached();
+        with_semaphore(|| {
+            dcache_op(false, true);
+            // Safety: we hold the semaphore and this core's critical section.
+            let r = f(unsafe { &mut *ptr() });
+            dcache_op(true, false);
+            r
+        })
+    }
+
+    /// Run `f` holding this core's critical section and IPC semaphore 0.
+    pub(crate) fn with_semaphore<R>(f: impl FnOnce() -> R) -> R {
         critical_section::with(|_| {
             let sem = pac::IPC.ipcsem(HAL_SEMAPHORE);
             while sem.read().0 & 1 != 0 {
                 core::hint::spin_loop();
             }
-            // Acquire: no access to the shared state may be done (by the compiler or the core)
-            // before the semaphore read that took the lock. The asm barrier is also a compiler
-            // fence; the release side has its own dsb.
+            // Acquire: nothing protected may be accessed (by the compiler or the core) before the
+            // semaphore read that took the lock. The asm barrier is also a compiler fence.
             cortex_m::asm::dmb();
-            dcache_op(false, true);
-            // Safety: we hold the semaphore and this core's critical section.
-            let r = f(unsafe { &mut *ptr() });
-            dcache_op(true, false);
+            let r = f();
             cortex_m::asm::dsb();
             sem.write_value(pac::ipc::regs::Ipcsem(1));
             r
@@ -177,7 +184,9 @@ pub(crate) use runtime::*;
 pub(crate) fn with_register_lock<R>(f: impl FnOnce() -> R) -> R {
     #[cfg(not(test))]
     {
-        with_lock(|_| f())
+        // Registers need no cache maintenance (device memory), so this takes only the semaphore
+        // and the critical section, not with_lock's clean/invalidate of the shared state.
+        runtime::with_semaphore(f)
     }
     #[cfg(test)]
     {

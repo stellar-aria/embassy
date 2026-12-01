@@ -22,9 +22,11 @@ const MSTPC14: u32 = 1 << 14;
 /// set WE, then SEG with WE, then lock with WI) runs under the HAL's cross-core lock.
 pub fn software_event(n: u8) {
     assert!(n < 4, "ELC software events are 0-3");
-    if !STARTED.swap(true, Ordering::Relaxed) {
+    if !STARTED.load(Ordering::Acquire) {
+        // Start the ELC before anyone may skip this: set the flag only once it runs.
         crate::shared::modify_mstp(crate::shared::MstpReg::C, |v| v & !MSTPC14);
         crate::shared::with_register_lock(|| pac::ELC.elcr().modify(|r| r.0 |= ELCR_ELCON));
+        STARTED.store(true, Ordering::Release);
     }
     let r = pac::ELC.elsegr(n as usize);
     crate::shared::with_register_lock(|| {

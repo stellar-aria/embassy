@@ -59,6 +59,12 @@ pub fn bind(slot: Iel, event: Event) {
 /// it is claimed: an event bound on the other core is refused, never rerouted from under it.
 /// INTSELR is shared by the cores, so its bit is changed under the HAL's cross-core lock.
 pub fn try_bind(slot: Iel, event: Event) -> Result<(), crate::claim::ClaimError> {
+    try_bind_with(slot, event, 0)
+}
+
+/// [`try_bind`] with extra IELSRn bits (DTCE), set in the same write as the event so no event can
+/// arrive between routing it and handing it to the DTC (18.5).
+fn try_bind_with(slot: Iel, event: Event, extra: u32) -> Result<(), crate::claim::ClaimError> {
     use crate::claim::{Resource, release, try_claim};
     let ev = Resource::Event(event.0);
     // IPC events are per CPU (each core's ICU sees its own); the other core binds them too.
@@ -85,20 +91,22 @@ pub fn try_bind(slot: Iel, event: Event) -> Result<(), crate::claim::ClaimError>
             }
         })
     });
-    pac::ICU.ielsr(slot as usize).write_value(event.0 as u32 & IELSR_IELS);
+    pac::ICU
+        .ielsr(slot as usize)
+        .write_value((event.0 as u32 & IELSR_IELS) | extra);
     Ok(())
 }
 
 /// Like [`bind`], and also route the slot's event to the DTC (IELSRn.DTCE): each event then starts
 /// the DTC transfer whose vector entry is the slot number (18.3).
 pub fn bind_dtc(slot: Iel, event: Event) {
-    bind(slot, event);
-    let r = pac::ICU.ielsr(slot as usize);
-    r.write_value(r.read() | IELSR_DTCE);
+    if let Err(e) = try_bind_with(slot, event, IELSR_DTCE) {
+        panic!("embassy-ra: {:?} is owned by {:?}", e.resource, e.owner);
+    }
 }
 
 /// Undo [`bind`] / [`bind_dtc`]: the slot takes no event, and the slot and event claims are released.
-pub fn unbind(slot: Iel, event: Event) {
+pub(crate) fn unbind(slot: Iel, event: Event) {
     use crate::claim::{Resource, release};
     pac::ICU.ielsr(slot as usize).write_value(0);
     release(Resource::Iel(slot as u8));

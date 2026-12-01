@@ -226,6 +226,9 @@ impl<'d> Dma<'d> {
             // Whole lines of dst only: nothing else lives in them.
             dcache_invalidate_lines(d, count * size);
             // Safety: s and d are inside src and dst, borrowed for the whole transfer.
+            // Whole lines of dst again afterwards (and if the copy is dropped part way): the CPU
+            // may have fetched them speculatively while the DMA wrote.
+            let after = || dcache_invalidate_lines(d, count * size);
             unsafe {
                 self.transfer(
                     W::SIZE,
@@ -234,72 +237,93 @@ impl<'d> Dma<'d> {
                     count,
                     DMAMD_SM_INC | DMAMD_DM_INC,
                     None,
+                    &after,
                 )
             }
             .await;
-            dcache_invalidate_lines(d, count * size);
             done += count;
         }
     }
 
     /// Read `dst.len()` units from the fixed address `src`, one per `request` event.
     ///
+    /// At most 65 535 units: the normal-mode counter is 16 bits (17.2.8), and moving to a next
+    /// count takes longer than a fast event period, so a longer stream would drop events. Panics
+    /// beyond that. The `request` event is claimed for the duration (a bound event, or another
+    /// transfer's trigger, makes it panic).
+    ///
     /// # Safety
     ///
     /// `src` must be a readable register (or memory) of width `W` for the whole transfer. With the
     /// M85 D-cache on, nothing may write bytes that share a cache line with `dst` while it runs.
-    /// `request` must not be another channel's trigger, nor have IELSRn.DTCE set on this core.
+    /// The `request` event's interrupt must go to this core (it does unless the other core bound it).
     pub async unsafe fn read<W: Word>(&mut self, request: Event, src: *const W, dst: &mut [W]) {
-        let size = core::mem::size_of::<W>();
-        let mut done = 0;
-        for count in chunks(dst.len()) {
-            let d = dst[done..].as_mut_ptr() as u32;
-            dcache_invalidate_preserving(d as usize, count * size);
-            unsafe {
-                self.transfer(
-                    W::SIZE,
-                    bus_addr(src as usize),
-                    bus_addr(d as usize),
-                    count,
-                    DMAMD_DM_INC,
-                    Some(request),
-                )
-            }
-            .await;
-            dcache_invalidate_after(d as usize, count * size);
-            done += count;
+        if dst.is_empty() {
+            return;
         }
+        check_event_paced_len(dst.len());
+        let size = core::mem::size_of::<W>();
+        let d = dst.as_mut_ptr() as usize;
+        let len = dst.len() * size;
+        let _event = EventClaim::new(request);
+        dcache_invalidate_preserving(d, len);
+        let after = || dcache_invalidate_after(d, len);
+        unsafe {
+            self.transfer(
+                W::SIZE,
+                bus_addr(src as usize),
+                bus_addr(d),
+                dst.len(),
+                DMAMD_DM_INC,
+                Some(request),
+                &after,
+            )
+        }
+        .await;
     }
 
-    /// Write `src` to the fixed address `dst`, one unit per `request` event.
+    /// Write `src` to the fixed address `dst`, one unit per `request` event. `src` may hold at most
+    /// 65 535 units (see [`Dma::read`]).
     ///
     /// # Safety
     ///
-    /// `dst` must be a writable register (or memory) of width `W` for the whole transfer.
-    /// `request` must not be another channel's trigger, nor have IELSRn.DTCE set on this core.
+    /// `dst` must be a writable register (or memory) of width `W` for the whole transfer. The
+    /// `request` event's interrupt must go to this core (it does unless the other core bound it).
     pub async unsafe fn write<W: Word>(&mut self, request: Event, src: &[W], dst: *mut W) {
-        let size = core::mem::size_of::<W>();
-        let mut done = 0;
-        for count in chunks(src.len()) {
-            let s = src[done..].as_ptr() as u32;
-            dcache_clean(s as usize, count * size);
-            unsafe {
-                self.transfer(
-                    W::SIZE,
-                    bus_addr(s as usize),
-                    bus_addr(dst as usize),
-                    count,
-                    DMAMD_SM_INC,
-                    Some(request),
-                )
-            }
-            .await;
-            done += count;
+        if src.is_empty() {
+            return;
         }
+        check_event_paced_len(src.len());
+        let s = src.as_ptr() as usize;
+        let _event = EventClaim::new(request);
+        dcache_clean(s, src.len() * core::mem::size_of::<W>());
+        unsafe {
+            self.transfer(
+                W::SIZE,
+                bus_addr(s),
+                bus_addr(dst as usize),
+                src.len(),
+                DMAMD_SM_INC,
+                Some(request),
+                &|| {},
+            )
+        }
+        .await;
     }
 
     /// One normal-mode transfer of `count` (1..=65 535) units; software-started without `event`.
-    async unsafe fn transfer(&mut self, sz: u8, src: u32, dst: u32, count: usize, amd: u16, event: Option<Event>) {
+    /// `after` runs once the channel has stopped, whether the transfer completed or was dropped.
+    #[allow(clippy::too_many_arguments)]
+    async unsafe fn transfer(
+        &mut self,
+        sz: u8,
+        src: u32,
+        dst: u32,
+        count: usize,
+        amd: u16,
+        event: Option<Event>,
+        after: &dyn Fn(),
+    ) {
         let n = self.n;
         let r = regs(n);
         stop(n);
@@ -317,7 +341,10 @@ impl<'d> Dma<'d> {
         }
         cortex_m::asm::dsb();
 
-        let guard = OnDrop::new(|| stop(n));
+        let guard = OnDrop::new(|| {
+            stop(n);
+            after();
+        });
         r.dmcnt().write_value(pac::dmac::regs::Dmcnt(1));
         if event.is_none() {
             r.dmreq().write_value(pac::dmac::regs::Dmreq(DMREQ_SWREQ_HOLD));
@@ -334,6 +361,36 @@ impl<'d> Dma<'d> {
         .await;
         guard.defuse();
         stop(n);
+        after();
+    }
+}
+
+/// Event-paced transfers are limited to one normal-mode count.
+pub(crate) fn event_paced_len_ok(len: usize) -> bool {
+    len <= MAX_COUNT
+}
+
+fn check_event_paced_len(len: usize) {
+    assert!(
+        event_paced_len_ok(len),
+        "embassy-ra: event-paced DMA is limited to 65 535 units (one transfer count); a longer stream would drop events between counts"
+    );
+}
+
+/// The claim on an event-paced transfer's trigger event, released when the transfer ends or is
+/// dropped.
+struct EventClaim(Event);
+
+impl EventClaim {
+    fn new(e: Event) -> Self {
+        crate::claim::claim_or_panic(crate::claim::Resource::Event(e.0));
+        Self(e)
+    }
+}
+
+impl Drop for EventClaim {
+    fn drop(&mut self) {
+        crate::claim::release(crate::claim::Resource::Event(self.0.0));
     }
 }
 
@@ -355,7 +412,10 @@ fn stop(n: u8) {
     let r = regs(n);
     r.dmreq().write_value(pac::dmac::regs::Dmreq(0));
     r.dmcnt().write_value(pac::dmac::regs::Dmcnt(0));
-    let _ = (0..STOP_POLLS).any(|_| r.dmsts().read().0 & DMSTS_ACT == 0);
+    // The buffers' borrows end after this; a channel still active could keep writing them.
+    if !(0..STOP_POLLS).any(|_| r.dmsts().read().0 & DMSTS_ACT == 0) {
+        panic!("embassy-ra: DMA channel {} did not stop", n);
+    }
     // Safety: this core's DELSRn for this channel.
     unsafe { delsr(n).write_volatile(0) };
     r.dmsts().write_value(pac::dmac::regs::Dmsts(0));
@@ -454,6 +514,40 @@ mod tests {
         assert_eq!(chunks(100_000).collect::<std::vec::Vec<_>>(), [65_535, 34_465]);
         assert_eq!(chunks(0).count(), 0);
         assert_eq!(chunks(65_535).collect::<std::vec::Vec<_>>(), [65_535]);
+    }
+
+    #[test]
+    fn edge_lines_more_cases() {
+        // Inside one line.
+        let e = super::edge_lines(0x2000_0004, 8, 32);
+        assert_eq!((e.head, e.tail, e.whole.is_empty()), (Some(0x2000_0000), None, true));
+        // Fully aligned.
+        let e = super::edge_lines(0x2000_0000, 0x40, 32);
+        assert_eq!((e.head, e.tail, e.whole), (None, None, 0x2000_0000..0x2000_0040));
+        // Start aligned, end not.
+        let e = super::edge_lines(0x2000_0000, 0x30, 32);
+        assert_eq!(
+            (e.head, e.tail, e.whole),
+            (None, Some(0x2000_0020), 0x2000_0000..0x2000_0020)
+        );
+        // End aligned, start not.
+        let e = super::edge_lines(0x2000_0008, 0x38, 32);
+        assert_eq!(
+            (e.head, e.tail, e.whole),
+            (Some(0x2000_0000), None, 0x2000_0020..0x2000_0040)
+        );
+        // Across one boundary, no whole line.
+        let e = super::edge_lines(0x2000_0018, 0x10, 32);
+        assert_eq!(
+            (e.head, e.tail, e.whole.is_empty()),
+            (Some(0x2000_0000), Some(0x2000_0020), true)
+        );
+    }
+
+    #[test]
+    fn event_paced_len_limit() {
+        assert!(event_paced_len_ok(65_535));
+        assert!(!event_paced_len_ok(65_536));
     }
 
     #[test]
