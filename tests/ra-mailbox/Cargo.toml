@@ -1,0 +1,10 @@
+[package]
+name = "ra-test-mailbox"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[features]
+## Install a panic handler that records the location in the mailbox (for the M33 side).
+panic-handler = []

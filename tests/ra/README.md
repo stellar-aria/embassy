@@ -18,3 +18,19 @@ A test passes when it logs `Test OK` and exits through semihosting (`embassy_ra_
 
 The target description lists only the M85: the M33 is power-gated until `CPU1ACTCSR.ACT` is set, and probe-rs fails to
 attach while its access port is listed.
+
+## Dual-core tests
+
+A dual-core test has an M85 half here and an M33 half of the same name in `../ra-m33`. Run it with:
+
+```sh
+./run-dual.sh dual_hello
+```
+
+`run-dual.sh` builds the M33 half, loads it into SRAM at 0x2210_0000 with `probe-rs download` through the M85's access
+port (the M33's own port can't be reached until the M33 is powered), then runs the M85 half here, which starts the M33.
+SRAM keeps the M33 image across the M85 run's reset. The M85 half logs and asserts; the M33 half reports through the
+mailbox in `../ra-mailbox` (0x2218_1000), including its panic location.
+
+Memory map: M85 image 0x2200_0000 (1024K), M33 image 0x2210_0000 (512K), `SHARED` 0x2218_0000 (4K, the HAL's shared
+state), `MAILBOX` 0x2218_1000 (4K).

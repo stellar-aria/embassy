@@ -1,0 +1,4 @@
+# The M33 halves are not run on their own: tests/ra/run-dual.sh downloads them, then runs the
+# M85 half, which starts the M33.
+[build]
+target = "thumbv8m.main-none-eabihf" # Cortex-M33
