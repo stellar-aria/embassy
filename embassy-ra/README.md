@@ -36,6 +36,13 @@ Only the RA8M2 (`r7ka8m2jf` feature), on both cores, running Secure:
   constructor panics, and they get the drive capability the SPI timing assumes (Table 62.63). With the M85 D-cache on,
   DMA receives the frames that land in a partly covered cache line into the driver's own buffer, so data next to a
   receive buffer may be written during a transfer.
+- **ADC** (`adc`): the 16-bit converter (both units, `ADC_B`) in SAR mode with 12-bit results.
+  `Adc::new_blocking(p.ADC_B, config)` or `Adc::new(p.ADC_B, Irqs, config)` (`IELn => adc::InterruptHandler`, for async
+  reads) clock it from PCLKA (ADCLK ≤ 50 MHz), set the conversion timing for that clock, and self-calibrate both
+  units. `read`/`blocking_read` convert one channel, `read_many` up to 8 in one scan (all on one unit; a mix is
+  `Error::UnitMismatch`). Channels: analog pins (`AnalogPin::new(p.P000).channel()`, from the manual's ASEL rows),
+  `Channel::vref()` (internal reference, 0.77–0.84 V), `Channel::temperature()` with a running `Temperature` (die
+  temperature in °C from the factory calibration; pass the part's `CalPoint`), and `blocking_self_diagnosis`.
 - **ELC software events** (`elc::software_event(n)`): `icu::Event::ELC_SWEVT0`/`ELC_SWEVT1`, for starting a DTC or DMA
   transfer from software.
 
@@ -96,7 +103,8 @@ for t in hello clocks clocks_from_running_pll clocks_from_running_pll2 clocks_wi
          gpio pfs_relocked gpio_reset_state timer time_priority alarm_across_wrap half_and_wrap \
          dma_memcpy dma_memcpy_dcache dma_memcpy_neighbour dma_recreate dma_dtcm dma_event dma_cancel \
          dma_chunk_events dma_event_claim dtc_swevt dtc_two peripherals_take ipc_recreate \
-         spi_loopback spi_modes spi_rate spi_pins spi_dma spi_dma_cancel spi_dma_neighbour; do
+         spi_loopback spi_modes spi_rate spi_pins spi_dma spi_dma_cancel spi_dma_neighbour \
+         adc_diag adc_vref adc_temp adc_pin adc_async; do
     cargo run --release --bin $t || break
 done
 for t in dual_hello dual_start dual_claim dual_claim_dcache dual_rmw_race dual_time dual_ipc dual_ipc_overflow \

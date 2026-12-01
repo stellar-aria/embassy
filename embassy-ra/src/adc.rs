@@ -8,13 +8,19 @@
 //! ADCLK is PCLKA divided down to at most 50 MHz (25–60 MHz allowed, Table 62.91); the
 //! conversion and sampling times follow from it.
 
+use core::future::poll_fn;
 use core::marker::PhantomData;
+use core::task::Poll;
 
 use embassy_hal_internal::Peri;
+use embassy_hal_internal::drop::OnDrop;
+use embassy_sync::waitqueue::AtomicWaker;
 
 use crate::claim::Resource;
 use crate::gpio::PeripheralPin;
-use crate::mode::{Blocking, Mode};
+use crate::icu::{self, Event};
+use crate::interrupt::typelevel::{Binding, Handler, Interrupt};
+use crate::mode::{Async, Blocking, Mode};
 use crate::pac;
 use crate::time::Hertz;
 
@@ -283,8 +289,25 @@ fn wait(what: &str, done: impl Fn() -> bool) {
     }
 }
 
+/// Scan group 0's scan-end event, ADC_ADI0 (Table 14.5).
+const EVENT_ADI0: Event = Event(0x34D);
+
+static WAKER: AtomicWaker = AtomicWaker::new();
+
+/// Handler for scan group 0's scan end (`ADC_ADI0`), for [`Adc::new`].
+pub struct InterruptHandler;
+
+impl<T: Interrupt> Handler<T> for InterruptHandler {
+    unsafe fn on_interrupt() {
+        icu::clear(T::IRQ);
+        WAKER.wake();
+    }
+}
+
 /// The A/D converter (both units).
 pub struct Adc<'d, M: Mode> {
+    /// Async mode's slot for `ADC_ADI0`.
+    slot: Option<crate::pac::Interrupt>,
     _mode: PhantomData<(&'d (), M)>,
 }
 
@@ -337,7 +360,10 @@ impl<'d, M: Mode> Adc<'d, M> {
         for unit in [Unit::Adc0, Unit::Adc1] {
             calibrate(unit);
         }
-        Self { _mode: PhantomData }
+        Self {
+            slot: None,
+            _mode: PhantomData,
+        }
     }
 
     /// Program scan group 0 with `chs` (as virtual channels 0..) on the unit they need, and start
@@ -437,6 +463,75 @@ impl<'d, M: Mode> Adc<'d, M> {
     }
 }
 
+impl<'d> Adc<'d, Async> {
+    /// [`Adc::new_blocking`], plus async reads: scan group 0's scan-end interrupt (`ADC_ADI0`)
+    /// bound to `I`'s slot. Blocking reads work too.
+    pub fn new<I: Interrupt>(
+        _peri: Peri<'d, crate::peripherals::ADC_B>,
+        _irq: impl Binding<I, InterruptHandler> + 'd,
+        config: Config,
+    ) -> Self {
+        let mut this = Self::new_inner(config);
+        icu::bind(I::IRQ, EVENT_ADI0);
+        icu::clear(I::IRQ);
+        cortex_m::peripheral::NVIC::unpend(I::IRQ);
+        // Safety: InterruptHandler is bound to this slot.
+        unsafe { cortex_m::peripheral::NVIC::unmask(I::IRQ) };
+        pac::ADC_B.adintcr().write_value(pac::adc::regs::Adintcr(1));
+        this.slot = Some(I::IRQ);
+        this
+    }
+
+    /// Start the scan and wait for its end on the interrupt. Dropped early, the scan's unit is
+    /// stopped and the scan-end flag and interrupt cleared.
+    async fn scan(&mut self, chs: &[Channel], out: &mut [u16], diag: Option<Diag>) -> Result<(), Error> {
+        let slot = self.slot.unwrap();
+        let unit = self.start(chs, diag)?;
+        let guard = OnDrop::new(move || {
+            let r = pac::ADC_B;
+            r.adstopr().write_value(pac::adc::regs::Adstopr(1 << (8 * unit as u32)));
+            wait("stop", || r.adsr().read().0 & (1 << unit as u32) == 0);
+            r.adscanendscr().write_value(pac::adc::regs::Adscanendscr(1));
+            r.adrefcr().write_value(pac::adc::regs::Adrefcr(0));
+            icu::clear(slot);
+            cortex_m::peripheral::NVIC::unpend(slot);
+        });
+        poll_fn(|cx| {
+            WAKER.register(cx.waker());
+            if pac::ADC_B.adscanendsr().read().0 & 1 != 0 {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+        guard.defuse();
+        self.finish(chs, out)
+    }
+
+    /// Convert one channel (12-bit), waiting on the interrupt.
+    pub async fn read(&mut self, ch: Channel) -> Result<u16, Error> {
+        let mut out = [0];
+        self.scan(&[ch], &mut out, None).await?;
+        Ok(out[0])
+    }
+
+    /// Convert up to 8 channels in one scan (see [`Adc::blocking_read_many`]).
+    pub async fn read_many(&mut self, chs: &[Channel], out: &mut [u16]) -> Result<(), Error> {
+        assert_eq!(chs.len(), out.len(), "embassy-ra: ADC read_many lengths differ");
+        if chs.is_empty() {
+            return Ok(());
+        }
+        self.scan(chs, out, None).await
+    }
+
+    /// The die temperature in °C (see [`Adc::blocking_temperature`]).
+    pub async fn temperature(&mut self, t: &mut Temperature<'_>) -> Result<f32, Error> {
+        let code = self.read(Channel::temperature()).await?;
+        Ok(t.celsius(code))
+    }
+}
+
 /// Self-calibrate `unit`: internal circuit, then gain and offset (53.3.8.2).
 fn calibrate(unit: Unit) {
     let r = pac::ADC_B;
@@ -455,6 +550,13 @@ fn calibrate(unit: Unit) {
 impl<M: Mode> Drop for Adc<'_, M> {
     fn drop(&mut self) {
         let r = pac::ADC_B;
+        if let Some(slot) = self.slot {
+            r.adintcr().write_value(pac::adc::regs::Adintcr(0));
+            cortex_m::peripheral::NVIC::mask(slot);
+            icu::unbind(slot, EVENT_ADI0);
+            icu::clear(slot);
+            cortex_m::peripheral::NVIC::unpend(slot);
+        }
         r.adstopr().write_value(pac::adc::regs::Adstopr(ADSTOPR_BOTH));
         wait("stop", || r.adsr().read().0 & 0b11 == 0);
         r.adsger().write_value(pac::adc::regs::Adsger(0));
