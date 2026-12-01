@@ -223,12 +223,19 @@ impl<'d> PeripheralPin<'d> {
     /// Claim `pin` (panics if the other core holds it) and route it to function `psel` with drive
     /// capability `drive`, with no analog input, IRQ input or event output left from before.
     pub(crate) fn new(pin: Peri<'d, impl Pin>, psel: u8, drive: Drive) -> Self {
+        Self::new_with_pull(pin, psel, drive, false)
+    }
+
+    /// [`Self::new`], with the pin's pull-up (PCR) on if `pullup`.
+    pub(crate) fn new_with_pull(pin: Peri<'d, impl Pin>, psel: u8, drive: Drive, pullup: bool) -> Self {
         let pin: Peri<'d, AnyPin> = pin.into();
         let (port, n) = pin.port_pin();
         crate::claim::claim_or_panic(crate::claim::Resource::Pin { port, pin: n });
+        let pcr = if pullup { PFS_PCR } else { 0 };
         modify_pfs(port, n, |v| {
-            (v & !(PFS_PMR | PFS_PSEL_MASK | PFS_ASEL | PFS_ISEL | PFS_EOFR_MASK | PFS_PDR | PFS_DSCR_MASK))
-                | drive.dscr() << PFS_DSCR_SHIFT
+            let keep =
+                PFS_PMR | PFS_PSEL_MASK | PFS_ASEL | PFS_ISEL | PFS_EOFR_MASK | PFS_PDR | PFS_DSCR_MASK | PFS_PCR;
+            (v & !keep) | drive.dscr() << PFS_DSCR_SHIFT | pcr
         });
         pin.set_peripheral_function(psel);
         Self { pin }
