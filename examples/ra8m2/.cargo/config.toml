@@ -1,0 +1,9 @@
+[target.'cfg(all(target_arch = "arm", target_os = "none"))']
+# EK-RA8M2 through its on-board J-Link (this serial; change it for your board). The program is loaded into SRAM. See tests/ra/README.md.
+runner = "probe-rs run --chip-description-path ../../tests/ra/R7KA8M2JF.yaml --chip R7KA8M2JF --protocol swd --probe 1366:1024:001082214826"
+
+[build]
+target = "thumbv8m.main-none-eabihf" # Cortex-M85
+
+[env]
+DEFMT_LOG = "trace"
