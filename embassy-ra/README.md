@@ -10,6 +10,8 @@ Only the RA8M2 (`r7ka8m2jf` feature), on both cores, running Secure:
   sequence from the User's Manual, up to `rcc::Config::pll_1ghz`: CPUCLK0 at 1 GHz from a 24 MHz crystal, CPUCLK1 at
   250 MHz. The caches are left as `init_primary` found them.
 - **GPIO** (`gpio`): `Output`, `Input` and `Flex` over the PORT and PFS registers, with `embedded-hal` 1.0 traits.
+  Every port pin of the chip gets a singleton; a package feature (`pkg-bga289`, `pkg-bga224`, `pkg-bga169`,
+  `pkg-hlqfp176`) limits them to the pins that package bonds out.
 - **Interrupts**: `bind_interrupts!` binds handlers to the NVIC slots `IEL0`..`IEL95`; `icu::bind` routes an ICU event
   to a slot of the current core (IELSRn, and the event's ICU_COMMON.INTSELR bit for that core).
 - **Time**: an `embassy-time` driver at 62.5 MHz on GPT320 (`time-driver-gpt320`, for the M85) or GPT321
@@ -24,6 +26,13 @@ Only the RA8M2 (`r7ka8m2jf` feature), on both cores, running Secure:
 - **DTC** (`dtc`): `Dtc::new(p.DTC0)` starts this core's DTC with a per-image vector table. `dtc.run(Irqs, event,
   info)` attaches a `TransferInfo` (normal mode, one unit per event) to a slot (`IELn => dtc::InterruptHandler`) and
   completes after the last transfer.
+- **SPI** (`spi`): SPI0 and SPI1 (`SPI0_B`, `SPI1_B`) as masters, with `embedded-hal` 1.0 `SpiBus`.
+  `Spi::new_blocking(p.SPI0_B, sck, mosi, miso, config)` for blocking transfers, or `Spi::new(.., tx_dma, rx_dma,
+  config)` to move data by DMA as well (async, with `embedded-hal-async` `SpiBus`). 8-, 16- and 32-bit words, all four
+  modes, either bit order; the bit rate is the fastest at or below `Config::frequency` from PCLKA (`Spi::frequency()`
+  reports it). Frames go back to back (a burst with no inter-frame delay), so chip select is a GPIO (for example
+  through `embassy-embedded-hal`'s `SpiDevice`). Pin traits (`SckPin`, `MosiPin`, `MisoPin`, `CsPin`) come from the
+  manual's pin-function tables; one SPI's pins must share a pin group (`_A`, `_B`, `_C`), or the constructor panics.
 - **ELC software events** (`elc::software_event(n)`): `icu::Event::ELC_SWEVT0`/`ELC_SWEVT1`, for starting a DTC or DMA
   transfer from software.
 
@@ -47,7 +56,7 @@ Both images must:
 
 **The runtime claim** (`claim`): both `init`s hand out every singleton, and drivers claim what they use when they are
 created: pins, the time driver's timer, IEL slots (per core), ICU events (an event interrupts one core, so binding it
-claims it), DMA channels (from the DMA drivers, later). A claim the
+claims it), DMA channels (per core), peripherals such as an SPI channel. A claim the
 other core holds makes the constructor panic, naming the owner; `claim::try_claim` asks without panicking. Dropping a
 driver releases its claims.
 
@@ -63,9 +72,13 @@ cargo run -p ra-data-gen -- extract      # SVD → data/registers/*.yaml
 cargo run -p ra-data-gen -- generate     # → build/renesas-ra-metapac
 ```
 
+The pin-function table (`data/chips/R7KA8M2JF-pinfunctions.yaml`: each pin's peripheral functions by PSEL code) is
+parsed from the User's Manual's section 20.6 tables, converted to markdown, with
+`cargo run -p ra-data-gen -- pinfunctions <ch20 markdown>`; the result is committed, the manual isn't.
+
 ## Tests
 
-Host tests for the clock plan:
+Host tests (the clock plan, DMA chunking, SPI divider and command encoding, and the like):
 
 ```sh
 cargo test --features r7ka8m2jf --target x86_64-unknown-linux-gnu --lib
@@ -77,10 +90,14 @@ description in `tests/ra` (see `tests/ra/README.md`):
 ```sh
 cd ../tests/ra
 for t in hello clocks clocks_from_running_pll clocks_from_running_pll2 clocks_with_caches_on clocks_dtcm_stack \
-         gpio pfs_relocked timer alarm_across_wrap half_and_wrap; do
+         gpio pfs_relocked gpio_reset_state timer time_priority alarm_across_wrap half_and_wrap \
+         dma_memcpy dma_memcpy_dcache dma_memcpy_neighbour dma_recreate dma_dtcm dma_event dma_cancel \
+         dma_chunk_events dma_event_claim dtc_swevt dtc_two peripherals_take ipc_recreate \
+         spi_loopback spi_modes spi_rate spi_pins spi_dma spi_dma_cancel; do
     cargo run --release --bin $t || break
 done
-for t in dual_hello dual_start dual_claim dual_rmw_race dual_time dual_ipc; do
+for t in dual_hello dual_start dual_claim dual_claim_dcache dual_rmw_race dual_time dual_ipc dual_ipc_overflow \
+         dual_pcntr_race dual_scache dual_event_claim dual_dma dual_dma_event; do
     ./run-dual.sh $t || break
 done
 ```

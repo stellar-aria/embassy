@@ -323,6 +323,32 @@ impl<'d> Dma<'d> {
         .await;
     }
 
+    /// An event-paced transfer of `count` (1..=65 535) units of `W` between bus addresses, each
+    /// incremented or fixed, one unit per `request` event, with no cache maintenance: the caller
+    /// does it. The event is claimed for the duration.
+    ///
+    /// # Safety
+    ///
+    /// As [`Dma::read`] and [`Dma::write`] for both ends, and the caller keeps the M85 D-cache
+    /// coherent with any memory end.
+    pub(crate) async unsafe fn paced<W: Word>(
+        &mut self,
+        request: Event,
+        src: u32,
+        src_inc: bool,
+        dst: u32,
+        dst_inc: bool,
+        count: usize,
+    ) {
+        if count == 0 {
+            return;
+        }
+        check_event_paced_len(count);
+        let _event = EventClaim::new(request);
+        let amd = if src_inc { DMAMD_SM_INC } else { 0 } | if dst_inc { DMAMD_DM_INC } else { 0 };
+        unsafe { self.transfer(W::SIZE, src, dst, count, amd, Some(request), &|| {}) }.await;
+    }
+
     /// One normal-mode transfer of `count` (1..=65 535) units; software-started without `event`.
     /// `after` runs once the channel has stopped, whether the transfer completed or was dropped.
     #[allow(clippy::too_many_arguments)]

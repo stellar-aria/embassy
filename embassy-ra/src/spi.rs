@@ -11,13 +11,14 @@
 use core::marker::PhantomData;
 
 use embassy_hal_internal::Peri;
+use embassy_hal_internal::drop::OnDrop;
 use embedded_hal_1::spi::{Mode, Phase, Polarity};
 
 use crate::claim::Resource;
-use crate::dma::Word;
+use crate::dma::{Dma, Word};
 use crate::gpio::PeripheralPin;
 use crate::icu::Event;
-use crate::mode::{Blocking, Mode as DriverMode};
+use crate::mode::{Async, Blocking, Mode as DriverMode};
 use crate::pac;
 use crate::time::Hertz;
 
@@ -42,7 +43,10 @@ impl embedded_hal_1::spi::Error for Error {
 
 // SPCR (43.2.3).
 const SPCR_SPE: u32 = 1 << 0;
+const SPCR_SCKASE: u32 = 1 << 12;
 const SPCR_BFDS: u32 = 1 << 13;
+const SPCR_SPRIE: u32 = 1 << 17;
+const SPCR_SPTIE: u32 = 1 << 20;
 const SPCR_MSTR: u32 = 1 << 30;
 const SPCR_BPEN: u32 = 1 << 31;
 // SPCMDn (43.2.6).
@@ -55,6 +59,8 @@ const SPSR_OVRF: u32 = 1 << 24;
 const SPSR_IDLNF: u32 = 1 << 25;
 const SPSR_MODF: u32 = 1 << 26;
 const SPSR_ERRORS: u32 = SPSR_OVRF | SPSR_MODF | 1 << 27 | 1 << 28; // OVRF, MODF, PERF, UDRF
+const SPSR_SPTEF: u32 = 1 << 29;
+const SPSR_SPRF: u32 = 1 << 31;
 /// FIFO stages each way (43.2.1).
 const FIFO: usize = 4;
 /// SPSR polls waiting for the bus to go idle after the last frame.
@@ -204,6 +210,11 @@ pub struct Spi<'d, M: DriverMode> {
     /// SPCMD0.SPB's word size in bits, as last written.
     bits: u8,
     _pins: [Option<PeripheralPin<'d>>; 4],
+    /// Async mode's DMA channels, paced by `txi` and `rxi`.
+    tx_dma: Option<Dma<'d>>,
+    rx_dma: Option<Dma<'d>>,
+    txi: Event,
+    rxi: Event,
     _mode: PhantomData<(&'d (), M)>,
 }
 
@@ -230,6 +241,7 @@ impl<'d> Spi<'d, Blocking> {
                 Some((miso.into(), i)),
                 None,
             ],
+            None,
             config,
         )
     }
@@ -247,6 +259,7 @@ impl<'d> Spi<'d, Blocking> {
             peri,
             &groups,
             [Some((sck.into(), s)), Some((mosi.into(), o)), None, None],
+            None,
             config,
         )
     }
@@ -264,6 +277,7 @@ impl<'d> Spi<'d, Blocking> {
             peri,
             &groups,
             [Some((sck.into(), s)), None, Some((miso.into(), i)), None],
+            None,
             config,
         )
     }
@@ -274,6 +288,7 @@ impl<'d, M: DriverMode> Spi<'d, M> {
         _peri: Peri<'d, T>,
         groups: &[Option<char>],
         pins: [Option<(Peri<'d, crate::gpio::AnyPin>, u8)>; 4],
+        dma: Option<(Dma<'d>, Dma<'d>)>,
         config: Config,
     ) -> Self {
         if let Err((a, b)) = check_groups(groups) {
@@ -294,8 +309,16 @@ impl<'d, M: DriverMode> Spi<'d, M> {
             config,
             bits: 8,
             _pins: pins,
+            tx_dma: None,
+            rx_dma: None,
+            txi: T::TXI,
+            rxi: T::RXI,
             _mode: PhantomData,
         };
+        if let Some((tx, rx)) = dma {
+            this.tx_dma = Some(tx);
+            this.rx_dma = Some(rx);
+        }
         this.set_config(&config);
         this
     }
@@ -318,9 +341,10 @@ impl<'d, M: DriverMode> Spi<'d, M> {
         r.spfcr().write_value(pac::spi::regs::Spfcr(1)); // SPFRST: empty both FIFOs.
         r.spsrc().write_value(pac::spi::regs::Spsrc(0xFF80_0000)); // clear every flag
         // Master, PCLKA as TCLK, 4-wire Motorola SPI, full duplex.
-        // No delay between burst frames (BFDS, with SPCMD.SSLKP).
+        // No delay between burst frames (BFDS, with SPCMD.SSLKP). RSPCK stops while the receive
+        // FIFO is full instead of overrunning it (SCKASE, 43.3.10.1).
         r.spcr()
-            .write_value(pac::spi::regs::Spcr(SPCR_MSTR | SPCR_BPEN | SPCR_BFDS));
+            .write_value(pac::spi::regs::Spcr(SPCR_MSTR | SPCR_BPEN | SPCR_BFDS | SPCR_SCKASE));
         self.frequency = actual;
         self.config = *config;
     }
@@ -342,16 +366,21 @@ impl<'d, M: DriverMode> Spi<'d, M> {
         r.spcr().write_value(pac::spi::regs::Spcr(spcr & !SPCR_SPE));
     }
 
-    /// Set the word size (SPCMD0.SPB) for `W` and burst mode (SSLKP) with the SPI disabled, then
-    /// enable it.
-    fn begin<W: Word>(&mut self) {
+    /// Set the word size (SPCMD0.SPB) for `W` and burst mode (SSLKP) with the SPI disabled, and
+    /// clear the error flags.
+    fn prepare<W: Word>(&mut self) {
         let r = self.regs;
         let bits = 8u8 << W::SIZE;
         self.bits = bits;
         r.spcmd(0)
             .modify(|v| v.0 = (v.0 & !(0x1F << 16)) | ((bits as u32 - 1) << 16) | SPCMD_SSLKP);
         r.spsrc().write_value(pac::spi::regs::Spsrc(SPSR_ERRORS));
-        r.spcr().modify(|v| v.0 |= SPCR_SPE);
+    }
+
+    /// [`Self::prepare`], then enable the SPI.
+    fn begin<W: Word>(&mut self) {
+        self.prepare::<W>();
+        self.regs.spcr().modify(|v| v.0 |= SPCR_SPE);
     }
 
     /// Wait for the last frame to leave, disable the SPI, and report any error flag.
@@ -474,6 +503,233 @@ impl<'d, M: DriverMode> Spi<'d, M> {
     pub fn blocking_read<W: Word>(&mut self, words: &mut [W]) -> Result<(), Error> {
         // Safety: `words`, and no write.
         unsafe { self.blocking_raw(words.as_mut_ptr(), words.len(), core::ptr::null::<W>(), 0) }
+    }
+}
+
+impl<'d> Spi<'d, Async> {
+    /// A full-duplex master on `sck`, `mosi` and `miso`, moving data with two DMA channels of this
+    /// core: `tx_dma` paced by the SPI's transmit-buffer-empty event, `rx_dma` by its
+    /// receive-buffer-full event. Blocking transfers work too.
+    ///
+    /// Panics as [`Spi::new_blocking`] does.
+    pub fn new<T: Instance>(
+        peri: Peri<'d, T>,
+        sck: Peri<'d, impl SckPin<T>>,
+        mosi: Peri<'d, impl MosiPin<T>>,
+        miso: Peri<'d, impl MisoPin<T>>,
+        tx_dma: Dma<'d>,
+        rx_dma: Dma<'d>,
+        config: Config,
+    ) -> Self {
+        let groups = [sck.group(), mosi.group(), miso.group()];
+        let (s, o, i) = (sck.psel(), mosi.psel(), miso.psel());
+        Self::new_inner(
+            peri,
+            &groups,
+            [
+                Some((sck.into(), s)),
+                Some((mosi.into(), o)),
+                Some((miso.into(), i)),
+                None,
+            ],
+            Some((tx_dma, rx_dma)),
+            config,
+        )
+    }
+
+    /// Send `write` and receive into `read` at once, by DMA; unequal lengths as
+    /// [`Spi::blocking_transfer`].
+    ///
+    /// With the M85 D-cache on, don't write bytes that share a cache line with `read` while the
+    /// transfer runs (see [`crate::dma`]).
+    pub async fn transfer<W: Word>(&mut self, read: &mut [W], write: &[W]) -> Result<(), Error> {
+        // Safety: both slices, borrowed for the whole transfer.
+        unsafe { self.dma_raw(read.as_mut_ptr(), read.len(), write.as_ptr(), write.len()) }.await
+    }
+
+    /// Send `words`, then replace them with the words received, by DMA.
+    pub async fn transfer_in_place<W: Word>(&mut self, words: &mut [W]) -> Result<(), Error> {
+        let (p, n) = (words.as_mut_ptr(), words.len());
+        // Safety: one slice, in place, borrowed for the whole transfer.
+        unsafe { self.dma_raw(p, n, p, n) }.await
+    }
+
+    /// Send `words` by DMA, dropping what is received.
+    pub async fn write<W: Word>(&mut self, words: &[W]) -> Result<(), Error> {
+        // Safety: `words`, borrowed for the whole transfer; no read.
+        unsafe { self.dma_raw(core::ptr::null_mut::<W>(), 0, words.as_ptr(), words.len()) }.await
+    }
+
+    /// Receive into `words` by DMA, sending 0 words.
+    pub async fn read<W: Word>(&mut self, words: &mut [W]) -> Result<(), Error> {
+        // Safety: `words`, borrowed for the whole transfer; no write.
+        unsafe { self.dma_raw(words.as_mut_ptr(), words.len(), core::ptr::null::<W>(), 0) }.await
+    }
+
+    /// The DMA counterpart of [`Self::blocking_raw`]. The transfer is cut into segments that each
+    /// have one source and one destination mode (the buffers, or a fixed 0 word to send / a
+    /// scratch word to receive into where one side is longer) and at most 65 535 frames. The last
+    /// frame of all is written by the CPU once the transmit FIFO is empty and the burst can end
+    /// there (as the blocking path). Dropping the future stops both channels and the SPI, and
+    /// empties the FIFOs.
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::blocking_raw`], for the whole (possibly dropped) transfer.
+    async unsafe fn dma_raw<W: Word>(
+        &mut self,
+        read: *mut W,
+        read_len: usize,
+        write: *const W,
+        write_len: usize,
+    ) -> Result<(), Error> {
+        use crate::dma::{bus_addr, dcache_clean, dcache_invalidate_after, dcache_invalidate_preserving};
+        let n = read_len.max(write_len);
+        if n == 0 {
+            return Ok(());
+        }
+        let size = core::mem::size_of::<W>();
+        // What the CPU wrote reaches SRAM before the receive buffer's lines leave the cache (in
+        // place, the same lines: cleaned first, so nothing is lost).
+        dcache_clean(write as usize, write_len * size);
+        dcache_invalidate_preserving(read as usize, read_len * size);
+
+        let r = self.regs;
+        self.prepare::<W>();
+        // The events pace the DMA only with their interrupt requests enabled (43.2.3).
+        r.spcr().modify(|v| v.0 |= SPCR_SPTIE | SPCR_SPRIE);
+        let guard = OnDrop::new(move || abort(r));
+        let spdr = bus_addr(r.spdr().as_ptr() as usize);
+        let (txi, rxi) = (self.txi, self.rxi);
+        let tx_dma = self.tx_dma.as_mut().unwrap();
+        let rx_dma = self.rx_dma.as_mut().unwrap();
+        // The two sides run as separate chains: in a burst the last frame a segment sends stays
+        // open until the next frame comes, so a segment's reception ends only once the transmit
+        // side has moved on to the next segment.
+        let tx_chain = async {
+            for (k, (start, end)) in segments(read_len, write_len).enumerate() {
+                let (addr, inc) = if start < write_len {
+                    (bus_addr(write.wrapping_add(start) as usize), true)
+                } else {
+                    (bus_addr(SCRATCH.zero() as usize), false)
+                };
+                // The last frame of all is the CPU's (below).
+                let count = end - start - (end == n) as usize;
+                // Safety: SPDR and this segment's part of `write` (or the 0 word).
+                let dma = unsafe { tx_dma.paced::<W>(txi, addr, inc, spdr, false, count) };
+                // Once the channel is armed: the SPI enabled (first segment), or the
+                // transmit-buffer-empty flag cleared so that it sets, and signals, again.
+                let kick = async {
+                    if k == 0 {
+                        r.spcr().modify(|v| v.0 |= SPCR_SPE);
+                    } else {
+                        r.spsrc().write_value(pac::spi::regs::Spsrc(SPSR_SPTEF));
+                    }
+                };
+                embassy_futures::join::join(dma, kick).await;
+            }
+            while r.sptfsr().read().0 & 7 != FIFO as u32 {
+                embassy_futures::yield_now().await;
+            }
+            r.spcmd(0).modify(|v| v.0 &= !SPCMD_SSLKP);
+            // Safety: n - 1 < write_len words of `write`.
+            let w = if n - 1 < write_len {
+                unsafe { write.add(n - 1).read() }.to_u32()
+            } else {
+                0
+            };
+            r.spdr().write_value(pac::spi::regs::Spdr(w));
+        };
+        let rx_chain = async {
+            for (k, (start, end)) in segments(read_len, write_len).enumerate() {
+                let (addr, inc) = if start < read_len {
+                    (bus_addr(read.wrapping_add(start) as usize), true)
+                } else {
+                    (bus_addr(SCRATCH.sink() as usize), false)
+                };
+                // Safety: SPDR and this segment's part of `read` (or the scratch word).
+                let dma = unsafe { rx_dma.paced::<W>(rxi, spdr, false, addr, inc, end - start) };
+                // Frames may already wait in the receive FIFO: clear its flag so that it sets,
+                // and signals, again for the newly armed channel.
+                let kick = async {
+                    if k > 0 {
+                        r.spsrc().write_value(pac::spi::regs::Spsrc(SPSR_SPRF));
+                    }
+                };
+                embassy_futures::join::join(dma, kick).await;
+            }
+        };
+        embassy_futures::join::join(rx_chain, tx_chain).await;
+        while r.spsr().read().0 & SPSR_IDLNF != 0 {
+            embassy_futures::yield_now().await;
+        }
+        guard.defuse();
+        r.spcr().modify(|v| v.0 &= !(SPCR_SPTIE | SPCR_SPRIE));
+        let res = self.end();
+        dcache_invalidate_after(read as usize, read_len * size);
+        res
+    }
+}
+
+/// A DMA transfer's segments: `[start, end)` ranges of at most 65 535 frames, split where the
+/// shorter of `read_len` and `write_len` ends (one source and one destination mode each).
+fn segments(read_len: usize, write_len: usize) -> impl Iterator<Item = (usize, usize)> {
+    let n = read_len.max(write_len);
+    let common = read_len.min(write_len);
+    let mut pos = 0;
+    core::iter::from_fn(move || {
+        if pos >= n {
+            return None;
+        }
+        let mut end = (pos + crate::dma::MAX_COUNT).min(n);
+        if pos < common {
+            end = end.min(common);
+        }
+        let s = (pos, end);
+        pos = end;
+        Some(s)
+    })
+}
+
+/// Stop a dropped transfer: SPI and its DMA requests off, FIFOs emptied, flags cleared. (The DMA
+/// channels stop themselves when their transfer futures drop.)
+fn abort(r: pac::spi::Spi) {
+    r.spcr().modify(|v| v.0 &= !(SPCR_SPE | SPCR_SPTIE | SPCR_SPRIE));
+    r.spfcr().write_value(pac::spi::regs::Spfcr(1));
+    r.spsrc().write_value(pac::spi::regs::Spsrc(0xFF80_0000));
+}
+
+/// A fixed 0 word to send and a word to receive into where one side of a DMA transfer is longer
+/// than the other. A cache line of its own: the CPU never touches it.
+#[repr(C, align(32))]
+struct Scratch(core::cell::UnsafeCell<[u32; 2]>);
+// Safety: only DMA reads word 0 (always 0) and writes word 1 (never read).
+unsafe impl Sync for Scratch {}
+static SCRATCH: Scratch = Scratch(core::cell::UnsafeCell::new([0; 2]));
+impl Scratch {
+    fn zero(&self) -> *const u32 {
+        self.0.get() as *const u32
+    }
+    fn sink(&self) -> *mut u32 {
+        (self.0.get() as *mut u32).wrapping_add(1)
+    }
+}
+
+impl embedded_hal_async::spi::SpiBus<u8> for Spi<'_, Async> {
+    async fn read(&mut self, words: &mut [u8]) -> Result<(), Error> {
+        Spi::read(self, words).await
+    }
+    async fn write(&mut self, words: &[u8]) -> Result<(), Error> {
+        Spi::write(self, words).await
+    }
+    async fn transfer(&mut self, read: &mut [u8], write: &[u8]) -> Result<(), Error> {
+        Spi::transfer(self, read, write).await
+    }
+    async fn transfer_in_place(&mut self, words: &mut [u8]) -> Result<(), Error> {
+        Spi::transfer_in_place(self, words).await
+    }
+    async fn flush(&mut self) -> Result<(), Error> {
+        Ok(())
     }
 }
 
@@ -625,6 +881,18 @@ mod tests {
         let v = spcmd(MODE_0, BitOrder::LsbFirst, 8, 3);
         assert_eq!(v, 3 << 2 | 1 << 7 | 1 << 12 | 0x07 << 16);
         assert_eq!(spcmd(MODE_0, BitOrder::MsbFirst, 32, 0), 1 << 7 | 0x1F << 16);
+    }
+
+    #[test]
+    fn dma_segments() {
+        let v = |r, w| segments(r, w).collect::<std::vec::Vec<_>>();
+        assert_eq!(v(10, 10), [(0, 10)]);
+        assert_eq!(v(10, 4), [(0, 4), (4, 10)]);
+        assert_eq!(v(4, 10), [(0, 4), (4, 10)]);
+        assert_eq!(v(0, 7), [(0, 7)]);
+        assert_eq!(v(100_000, 100_000), [(0, 65_535), (65_535, 100_000)]);
+        assert_eq!(v(70_000, 3), [(0, 3), (3, 65_538), (65_538, 70_000)]);
+        assert_eq!(v(0, 0), []);
     }
 
     #[test]
