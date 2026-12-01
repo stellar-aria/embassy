@@ -13,7 +13,7 @@ use panic_probe as _;
 
 #[embassy_executor::main]
 async fn main(_spawner: Spawner) {
-    let _p = embassy_ra::init(embassy_ra::Config::with_rcc(rcc::Config::pll_1ghz(Hertz::mhz(24))));
+    let _p = embassy_ra::init_primary(embassy_ra::Config::with_rcc(rcc::Config::pll_1ghz(Hertz::mhz(24))));
     embassy_ra_tests::start_cycle_counter();
 
     // 1 ms (62 500 ticks) before the counter wraps.

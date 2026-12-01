@@ -253,3 +253,22 @@ pub(crate) fn apply(config: &Config, clocks: &Clocks) {
         cp.SCB.enable_dcache(&mut cp.CPUID);
     }
 }
+
+// GTCLKCR.BPEN (User's Manual 22.2.47): the GPT core clock is PCLKD through the synchronous path.
+// It is common to every GPT channel and may only change while GPT0 is module-stopped, so the
+// primary sets it here, before any time driver starts a channel.
+const GTCLKCR_BPEN: u32 = 1 << 0;
+const MSTPE31: u32 = 1 << 31;
+
+pub(crate) fn gpt_sync_clock() {
+    // Safety: GPT_GTCLK is GTCLKCR's block (0x4032_3F10), a 32-bit register.
+    let gtclkcr = pac::GPT_GTCLK as *mut u32;
+    if unsafe { gtclkcr.read_volatile() } & GTCLKCR_BPEN != 0 {
+        return;
+    }
+    assert!(
+        pac::MSTP.mstpcre().read().0 & MSTPE31 != 0,
+        "GTCLKCR can't change: GPT320 is already running"
+    );
+    unsafe { gtclkcr.write_volatile(GTCLKCR_BPEN) };
+}

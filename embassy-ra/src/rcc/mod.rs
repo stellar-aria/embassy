@@ -6,29 +6,25 @@ mod plan;
 #[cfg(not(test))]
 mod ra8m2;
 
-use core::cell::UnsafeCell;
-
 pub use plan::*;
 
-struct ClocksCell(UnsafeCell<Option<Clocks>>);
-// Safety: written once by `init` before anything can read it; read-only afterwards.
-unsafe impl Sync for ClocksCell {}
-static CLOCKS: ClocksCell = ClocksCell(UnsafeCell::new(None));
-
-/// The clock frequencies set by [`crate::init`]. Panics if called before `init`.
+/// The clock frequencies `init_primary` set. Works on both cores (the M33 reads the primary's
+/// record in the shared state). Panics before `init_primary` / `init_secondary`.
+#[cfg(not(test))]
 pub fn clocks() -> &'static Clocks {
-    // Safety: see `ClocksCell`.
-    unsafe { (*CLOCKS.0.get()).as_ref() }.expect("embassy_ra::init has not run")
+    let s = crate::shared::state();
+    assert!(s.check(crate::LAYOUT_HASH).is_ok(), "embassy-ra: clocks() before init");
+    &s.clocks
 }
 
-/// Plan `config`, apply it to the hardware and record the result.
+/// Plan `config` and apply it to the hardware; returns the clocks.
 #[cfg(not(test))]
-pub(crate) fn init(config: Config) {
+pub(crate) fn init(config: Config) -> Clocks {
     let clocks = match plan(&config) {
         Ok(c) => c,
         Err(e) => panic!("impossible clock config: {:?}", e),
     };
     ra8m2::apply(&config, &clocks);
-    // Safety: init runs once (Peripherals::take guards it), before any reader.
-    unsafe { *CLOCKS.0.get() = Some(clocks) };
+    ra8m2::gpt_sync_clock();
+    clocks
 }

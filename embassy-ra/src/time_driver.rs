@@ -47,8 +47,6 @@ const GTCR_TPCS_DIV4: u32 = 0b0010 << 23;
 const GTUDDTYC_UP: u32 = 0b11;
 // MSTPCRE.MSTPE31: GPT320 module stop.
 const MSTPE31: u32 = 1 << 31;
-// GTCLKCR.BPEN: synchronous core clock (PCLKD). Written while the module is stopped (22.2.47).
-const GTCLKCR_BPEN: u32 = 1 << 0;
 
 fn gpt() -> pac::gpt32::Gpt32 {
     pac::GPT320
@@ -88,9 +86,7 @@ impl GptDriver {
             );
         }
 
-        // Synchronous core clock first, while GPT320 is still module-stopped; then start it.
-        // Safety: GPT_GTCLK is GTCLKCR's block (0x4032_3F10, 22.2.47), a 32-bit register.
-        unsafe { (pac::GPT_GTCLK as *mut u32).write_volatile(GTCLKCR_BPEN) };
+        // GTCLKCR.BPEN (synchronous PCLKD) was set by init_primary while GPT0 was still stopped.
         pac::MSTP.mstpcre().modify(|r| r.0 &= !MSTPE31);
         while pac::MSTP.mstpcre().read().0 & MSTPE31 != 0 {}
 

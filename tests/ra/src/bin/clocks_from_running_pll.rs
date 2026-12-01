@@ -43,7 +43,7 @@ fn start_other_pll() {
 #[entry]
 fn main() -> ! {
     start_other_pll();
-    let _p = embassy_ra::init(embassy_ra::Config::with_rcc(rcc::Config::pll_1ghz(Hertz::mhz(24))));
+    let _p = embassy_ra::init_primary(embassy_ra::Config::with_rcc(rcc::Config::pll_1ghz(Hertz::mhz(24))));
     embassy_ra_tests::check_1ghz();
     embassy_ra_tests::pass()
 }

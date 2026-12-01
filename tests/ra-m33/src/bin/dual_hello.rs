@@ -4,6 +4,7 @@
 //! M33 half of dual_hello: report CPUIDR and that it's alive.
 
 use cortex_m_rt::entry;
+use embassy_ra_tests_m33 as _;
 use ra_test_mailbox::{MAGIC_M33_ALIVE, mailbox};
 
 /// CPU_CTRL.CPUIDR (ch08 2.9.1.11): 0 on CPU0, 1 on CPU1.

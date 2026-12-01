@@ -19,6 +19,24 @@ const HAL_OWNED: &[&str] = &[
     "port_v2",
 ];
 
+/// Bump when `SharedState`'s layout changes.
+const SHARED_LAYOUT_VERSION: &str = "shared-v1";
+
+/// FNV-1a, 32 bit.
+struct Fnv(u32);
+
+impl Fnv {
+    fn new() -> Self {
+        Self(0x811c_9dc5)
+    }
+    fn str(&mut self, s: &str) {
+        for b in s.bytes().chain([0]) {
+            self.0 ^= b as u32;
+            self.0 = self.0.wrapping_mul(0x0100_0193);
+        }
+    }
+}
+
 fn main() {
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
     println!("cargo:rerun-if-changed=build.rs");
@@ -61,5 +79,39 @@ fn main() {
     }
     writeln!(g, "}} }}").unwrap();
 
+    // A hash of everything the two cores' images must agree on for the shared state: chip, HAL
+    // version, the ordered peripheral and pin lists (claim indices), and the shared layout's own
+    // version. init_secondary refuses a primary whose hash differs.
+    let mut h = Fnv::new();
+    h.str(METADATA.name);
+    h.str(env!("CARGO_PKG_VERSION"));
+    h.str(SHARED_LAYOUT_VERSION);
+    for p in METADATA.peripherals {
+        h.str(p.name);
+    }
+    for pin in METADATA.pins {
+        h.str(pin.name);
+    }
+    writeln!(
+        g,
+        "#[allow(dead_code)]\npub(crate) const LAYOUT_HASH: u32 = {:#010x};",
+        h.0
+    )
+    .unwrap();
+
     fs::write(out.join("_generated.rs"), g).unwrap();
+
+    // Linker fragment for binaries: the shared HAL state in the SHARED region, which both
+    // images' memory.x must define at the same address. Link with `-Tembassy-ra-shared.x`.
+    // It goes before `.vector_table`, whose address is explicit (ORIGIN(RAM) or ORIGIN(FLASH)), so
+    // nothing after it is placed or computed from the location counter it leaves. Inserted after
+    // `.bss`, cortex-m-rt's `__ebss` would end at SHARED and each core's reset handler would zero
+    // everything up to it, the other core's image included; after `.uninit`, link.x's stack end
+    // would land there.
+    fs::write(
+        out.join("embassy-ra-shared.x"),
+        "SECTIONS\n{\n  .shared_hal (NOLOAD) : ALIGN(32)\n  {\n    KEEP(*(.shared_hal));\n  } > SHARED\n}\nINSERT BEFORE .vector_table;\n",
+    )
+    .unwrap();
+    println!("cargo:rustc-link-search={}", out.display());
 }

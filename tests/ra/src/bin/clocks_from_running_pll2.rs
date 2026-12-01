@@ -33,7 +33,7 @@ fn start_pll2() {
 #[entry]
 fn main() -> ! {
     start_pll2();
-    let _p = embassy_ra::init(embassy_ra::Config::with_rcc(rcc::Config::pll_1ghz(Hertz::mhz(24))));
+    let _p = embassy_ra::init_primary(embassy_ra::Config::with_rcc(rcc::Config::pll_1ghz(Hertz::mhz(24))));
     // init owns PLL1, not PLL2: a PLL2 left running from MOSC must still be locked, so MOSC
     // must not have been stopped under it (prohibited by the MOSCCR description).
     let oscsf = pac::SYSC.oscsf().read().0;

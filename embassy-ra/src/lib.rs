@@ -23,9 +23,12 @@ pub(crate) use renesas_ra_metapac as pac;
 // that use its macros.
 include!(concat!(env!("OUT_DIR"), "/_generated.rs"));
 
+pub mod claim;
+pub mod cpu;
 pub mod gpio;
 pub mod interrupt;
 pub mod rcc;
+pub mod shared;
 pub mod time;
 #[cfg(feature = "_time-driver")]
 pub mod time_driver;
@@ -44,14 +47,43 @@ impl Config {
     }
 }
 
-/// Initialize the HAL: bring up the clocks, and return the peripheral singletons.
+/// Initialize the HAL on the primary core (the M85): bring up the clocks, initialize the state
+/// shared with the M33, start the time driver, and return the peripheral singletons.
 ///
-/// Panics if called more than once, or if `config.rcc` is impossible (see [`rcc::plan`]).
+/// Start the M33 afterwards with [`cpu::start_secondary`]. Panics if called more than once, if
+/// called on the M33, or if `config.rcc` is impossible (see [`rcc::plan`]).
 #[cfg(not(test))]
-pub fn init(config: Config) -> Peripherals {
+pub fn init_primary(config: Config) -> Peripherals {
+    assert!(
+        cpu::Core::current() == cpu::Core::Cpu0,
+        "embassy-ra: init_primary on the M33"
+    );
     let p = Peripherals::take();
-    rcc::init(config.rcc);
+    let clocks = rcc::init(config.rcc);
+    shared::init_primary(clocks);
     #[cfg(feature = "_time-driver")]
     critical_section::with(time_driver::init);
+    p
+}
+
+/// Initialize the HAL on the secondary core (the M33), after the M85 has run [`init_primary`]
+/// and started it: attach to the shared state, start the time driver, and return the peripheral
+/// singletons. It never touches the clocks.
+///
+/// Panics if called more than once or on the M85, with `"embassy-ra: no primary"` if no primary
+/// has initialized the shared state, and `"embassy-ra: layout mismatch"` if the primary was built
+/// from a different HAL or chip layout.
+#[cfg(not(test))]
+pub fn init_secondary() -> Peripherals {
+    assert!(
+        cpu::Core::current() == cpu::Core::Cpu1,
+        "embassy-ra: init_secondary on the M85"
+    );
+    let p = Peripherals::take();
+    match shared::attach() {
+        Ok(()) => {}
+        Err(shared::SharedError::NoPrimary) => panic!("embassy-ra: no primary"),
+        Err(shared::SharedError::LayoutMismatch) => panic!("embassy-ra: layout mismatch"),
+    }
     p
 }

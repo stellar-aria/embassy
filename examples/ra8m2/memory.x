@@ -4,4 +4,6 @@ MEMORY
 {
     FLASH : ORIGIN = 0x22000400, LENGTH = 511K
     RAM   : ORIGIN = 0x22080000, LENGTH = 1024K
+    /* embassy-ra's state shared between the cores (-Tembassy-ra-shared.x). */
+    SHARED : ORIGIN = 0x22180000, LENGTH = 4K
 }

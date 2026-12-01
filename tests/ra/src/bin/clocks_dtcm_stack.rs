@@ -16,7 +16,7 @@ fn main() -> ! {
     let sp = cortex_m::register::msp::read();
     defmt::info!("SP = {=u32:#010x}", sp);
     defmt::assert!((0x2000_0000..=0x2002_0000).contains(&sp), "stack is not in DTCM");
-    let _p = embassy_ra::init(embassy_ra::Config::with_rcc(rcc::Config::pll_1ghz(Hertz::mhz(24))));
+    let _p = embassy_ra::init_primary(embassy_ra::Config::with_rcc(rcc::Config::pll_1ghz(Hertz::mhz(24))));
     embassy_ra_tests::check_1ghz();
     embassy_ra_tests::pass()
 }

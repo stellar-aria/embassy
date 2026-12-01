@@ -4,6 +4,7 @@ use core::fmt::Display;
 
 /// A frequency in hertz.
 #[derive(Eq, PartialEq, Ord, PartialOrd, Clone, Copy, Debug, Default)]
+#[repr(transparent)]
 pub struct Hertz(pub u32);
 
 impl Display for Hertz {

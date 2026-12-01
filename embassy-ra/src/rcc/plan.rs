@@ -307,8 +307,10 @@ impl Config {
     }
 }
 
-/// The frequencies a [`Config`] produces.
+/// The frequencies a [`Config`] produces. `repr(C)`: it is part of the state shared between the
+/// cores' images.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Clocks {
     pub cpu0: Hertz,

@@ -24,7 +24,7 @@ fn main() -> ! {
     cp.SCB.enable_dcache(&mut cp.CPUID);
     defmt::assert_eq!(ccr() & (CCR_IC | CCR_DC), CCR_IC | CCR_DC);
 
-    let _p = embassy_ra::init(embassy_ra::Config::with_rcc(rcc::Config::pll_1ghz(Hertz::mhz(24))));
+    let _p = embassy_ra::init_primary(embassy_ra::Config::with_rcc(rcc::Config::pll_1ghz(Hertz::mhz(24))));
 
     defmt::info!("CCR after init: {=u32:#010x}", ccr());
     defmt::assert_eq!(ccr() & (CCR_IC | CCR_DC), CCR_IC | CCR_DC);
