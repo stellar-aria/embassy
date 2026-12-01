@@ -2,7 +2,8 @@
 #![no_main]
 
 use cortex_m_rt::entry;
-use {defmt_rtt as _, panic_probe as _};
+use defmt_rtt as _;
+use panic_probe as _;
 
 #[entry]
 fn main() -> ! {
