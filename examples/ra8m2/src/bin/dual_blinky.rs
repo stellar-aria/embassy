@@ -26,7 +26,7 @@ const M33_VECTORS: u32 = 0x2210_0000;
 async fn main(_spawner: Spawner) {
     let p = embassy_ra::init_primary(embassy_ra::Config::with_rcc(rcc::Config::pll_1ghz(Hertz::mhz(24))));
     let mut led1 = Output::new(p.P600, Level::Low, Drive::Low);
-    let ipc = Ipc::new(Irqs);
+    let ipc = Ipc::new(p.IPC, Irqs);
     defmt::unwrap!(start_secondary(M33_VECTORS));
 
     let mut count: u32 = 0;

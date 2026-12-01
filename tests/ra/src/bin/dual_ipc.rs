@@ -22,9 +22,9 @@ embassy_ra::bind_interrupts!(struct Irqs {
 async fn main(_spawner: Spawner) {
     let m = mailbox();
     m.clear();
-    let _p = embassy_ra::init_primary(embassy_ra::Config::with_rcc(rcc::Config::pll_1ghz(Hertz::mhz(24))));
+    let p = embassy_ra::init_primary(embassy_ra::Config::with_rcc(rcc::Config::pll_1ghz(Hertz::mhz(24))));
     embassy_ra_tests::start_cycle_counter();
-    let ipc = Ipc::new(Irqs);
+    let mut ipc = Ipc::new(p.IPC, Irqs);
     defmt::unwrap!(start_secondary(0x2210_0000));
 
     let c0 = embassy_ra_tests::cycles();

@@ -15,7 +15,7 @@ embassy_ra::bind_interrupts!(struct Irqs {
 #[embassy_executor::main]
 async fn main(_spawner: Spawner) {
     let p = embassy_ra::init_secondary();
-    let ipc = Ipc::new(Irqs);
+    let ipc = Ipc::new(p.IPC, Irqs);
     let mut led2 = Output::new(p.P303, Level::Low, Drive::Low);
     loop {
         ipc.wait(0).await;
