@@ -233,13 +233,185 @@ fn wait(what: &str, done: impl Fn() -> bool) {
     }
 }
 
+/// A streaming error. The next call resynchronises with the DMA and goes on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum Error {
+    /// The transmit DMA got ahead of what was written: samples went out that were never written
+    /// (stale ones, or zeros), or the transmit FIFO underflowed.
+    Underrun,
+    /// The receive DMA lapped the reader: samples were lost, or the receive FIFO overflowed.
+    Overrun,
+}
+
+/// Words left between the writer's resync point and the transmit DMA (zeros), so a write never
+/// lands where the DMA is reading.
+const TX_LEAD: u64 = 8;
+// SSISR error flags (46.2.2); cleared by writing 0.
+const SSISR_ROIRQ: u32 = 1 << 26;
+const SSISR_TUIRQ: u32 = 1 << 29;
+
+/// One direction of the stream: its DMA channel, ring, and the words written to (TX) or read from
+/// (RX) the ring since the stream started (`None` until the first call or after an error).
+struct Side<'d> {
+    dma: Dma<'d>,
+    ring: *mut u32,
+    len: usize,
+    pos: Option<u64>,
+}
+
+impl Side<'_> {
+    /// Write `samples` (one word per channel slot, frame after frame) into the transmit ring,
+    /// waiting for room as the DMA sends it. `Err(Underrun)` if the DMA has sent past what was
+    /// written since the last call (the samples are then not written; the next call starts again
+    /// just ahead of the DMA, with zeros in between).
+    async fn write(&mut self, samples: &[u32]) -> Result<(), Error> {
+        let (ring, len) = (self.ring, self.len);
+        let mut done = 0;
+        while done < samples.len() {
+            let count = self.dma.ring_count();
+            if take_flag(SSISR_TUIRQ) {
+                self.pos = None;
+                return Err(Error::Underrun);
+            }
+            let written = match self.pos {
+                Some(w) if count > w => {
+                    self.pos = None;
+                    return Err(Error::Underrun);
+                }
+                Some(w) => w,
+                None => {
+                    // Resync: zeros for the lead, then write from there.
+                    for k in count..count + TX_LEAD {
+                        // Safety: inside the ring, ahead of the DMA.
+                        unsafe { ring.add((k % len as u64) as usize).write_volatile(0) };
+                    }
+                    crate::dma::dcache_clean(ring as usize, len * 4);
+                    self.pos = Some(count + TX_LEAD);
+                    count + TX_LEAD
+                }
+            };
+            let free = len - (written - count) as usize;
+            if free == 0 {
+                self.wait_wrap().await;
+                continue;
+            }
+            let n = free.min(samples.len() - done);
+            for (k, &s) in samples[done..done + n].iter().enumerate() {
+                let i = ((written + k as u64) % len as u64) as usize;
+                // Safety: inside the ring, in the part the DMA has sent already.
+                unsafe { ring.add(i).write_volatile(s) };
+            }
+            let start = (written % len as u64) as usize;
+            let first = n.min(len - start);
+            crate::dma::dcache_clean(ring.wrapping_add(start) as usize, first * 4);
+            crate::dma::dcache_clean(ring as usize, (n - first) * 4);
+            self.pos = Some(written + n as u64);
+            done += n;
+        }
+        Ok(())
+    }
+
+    /// Read `samples.len()` words from the receive ring, waiting for the DMA to bring them.
+    /// `Err(Overrun)` if the DMA lapped the reader since the last call (the next call starts again
+    /// at the DMA's position).
+    async fn read(&mut self, samples: &mut [u32]) -> Result<(), Error> {
+        let (ring, len) = (self.ring, self.len);
+        let mut done = 0;
+        while done < samples.len() {
+            let count = self.dma.ring_count();
+            if take_flag(SSISR_ROIRQ) {
+                self.pos = None;
+                return Err(Error::Overrun);
+            }
+            let read = *self.pos.get_or_insert(count);
+            let avail = match crate::dma::ring_distance(count, read, len) {
+                Ok(a) => a,
+                Err(_) => {
+                    self.pos = None;
+                    return Err(Error::Overrun);
+                }
+            };
+            if avail == 0 {
+                self.wait_wrap().await;
+                continue;
+            }
+            let n = avail.min(samples.len() - done);
+            let start = (read % len as u64) as usize;
+            let first = n.min(len - start);
+            // The DMA wrote these words to SRAM; drop any cached copy (whole lines inside the ring,
+            // which the CPU never writes).
+            // Safety: lines of the RX ring only.
+            unsafe {
+                crate::cache::invalidate(ring.wrapping_add(start) as usize, first * 4);
+                crate::cache::invalidate(ring as usize, (n - first) * 4);
+            }
+            for (k, s) in samples[done..done + n].iter_mut().enumerate() {
+                let i = ((read + k as u64) % len as u64) as usize;
+                // Safety: inside the ring, in the part the DMA has written.
+                *s = unsafe { ring.add(i).read_volatile() };
+            }
+            // Lapped while copying: the oldest words were overwritten.
+            if crate::dma::ring_distance(self.dma.ring_count(), read, len).is_err() {
+                self.pos = None;
+                return Err(Error::Overrun);
+            }
+            self.pos = Some(read + n as u64);
+            done += n;
+        }
+        Ok(())
+    }
+
+    /// Wait for the ring's next wrap: room (TX) or data (RX) comes as the DMA moves on.
+    async fn wait_wrap(&self) {
+        let start = self.dma.ring_count();
+        let len = self.len as u64;
+        core::future::poll_fn(|cx| {
+            self.dma.ring_waker(cx);
+            if self.dma.ring_count() / len != start / len {
+                core::task::Poll::Ready(())
+            } else {
+                core::task::Poll::Pending
+            }
+        })
+        .await
+    }
+}
+
+/// The transmit half of a split [`Ssie`].
+pub struct Writer<'a, 'd> {
+    side: &'a mut Side<'d>,
+}
+
+impl Writer<'_, '_> {
+    /// Write `samples` (one word per channel slot, frame after frame) into the transmit ring,
+    /// waiting for room as the DMA sends it. `Err(Underrun)` if the DMA has sent past what was
+    /// written since the last call (the samples are then not written; the next call starts again
+    /// just ahead of the DMA, with zeros in between).
+    pub async fn write(&mut self, samples: &[u32]) -> Result<(), Error> {
+        self.side.write(samples).await
+    }
+}
+
+/// The receive half of a split [`Ssie`].
+pub struct Reader<'a, 'd> {
+    side: &'a mut Side<'d>,
+}
+
+impl Reader<'_, '_> {
+    /// Read `samples.len()` words from the receive ring, waiting for the DMA to bring them.
+    /// `Err(Overrun)` if the DMA lapped the reader since the last call (the next call starts again
+    /// at the DMA's position).
+    pub async fn read(&mut self, samples: &mut [u32]) -> Result<(), Error> {
+        self.side.read(samples).await
+    }
+}
+
 /// SSIE0 as an I²S/TDM master, streaming both ways through DMA rings: `tx_ring` is sent round and
 /// round (zeros until written), `rx_ring` filled round and round.
 pub struct Ssie<'d> {
-    tx_dma: Dma<'d>,
-    rx_dma: Dma<'d>,
-    tx_ring: (*mut u32, usize),
-    rx_ring: (*mut u32, usize),
+    tx: Side<'d>,
+    rx: Side<'d>,
     sample_rate: Hertz,
     // Dropped after `drop` halts SSIE: the clock (needed until idle), then the pins.
     _clock: AudioClock<'d>,
@@ -311,11 +483,10 @@ impl<'d> Ssie<'d> {
             .write_value(pac::ssie::regs::Ssicr(ssicr_v | (plan.ckdv as u32) << 4));
         r.ssiofr().write_value(pac::ssie::regs::Ssiofr(ssiofr(&config)));
         r.ssiscr().write_value(pac::ssie::regs::Ssiscr(0));
-        // Audio clock in, FIFOs emptied, then the DMA requests on.
+        // Audio clock in, FIFOs emptied; the DMA requests come on once the rings listen (below).
         r.ssifcr()
             .write_value(pac::ssie::regs::Ssifcr(SSIFCR_AUCKE | SSIFCR_TFRST | SSIFCR_RFRST));
-        r.ssifcr()
-            .write_value(pac::ssie::regs::Ssifcr(SSIFCR_AUCKE | SSIFCR_TIE | SSIFCR_RIE));
+        r.ssifcr().write_value(pac::ssie::regs::Ssifcr(SSIFCR_AUCKE));
 
         tx_ring.fill(0);
         let (tx, rx) = (
@@ -342,17 +513,44 @@ impl<'d> Ssie<'d> {
                 false,
             );
         }
+        // The requests on with both channels armed: an empty transmit FIFO requests at once.
+        r.ssifcr()
+            .write_value(pac::ssie::regs::Ssifcr(SSIFCR_AUCKE | SSIFCR_TIE | SSIFCR_RIE));
         r.ssicr().modify(|v| v.0 |= SSICR_TEN | SSICR_REN);
         Self {
-            tx_dma,
-            rx_dma,
-            tx_ring: tx,
-            rx_ring: rx,
+            tx: Side {
+                dma: tx_dma,
+                ring: tx.0,
+                len: tx.1,
+                pos: None,
+            },
+            rx: Side {
+                dma: rx_dma,
+                ring: rx.0,
+                len: rx.1,
+                pos: None,
+            },
             sample_rate: plan.actual_fs,
             _clock: clock,
             _pins: pins,
             _p: PhantomData,
         }
+    }
+
+    /// Write `samples` into the transmit ring (see [`Writer::write`]).
+    pub async fn write(&mut self, samples: &[u32]) -> Result<(), Error> {
+        self.tx.write(samples).await
+    }
+
+    /// Read from the receive ring (see [`Reader::read`]).
+    pub async fn read(&mut self, samples: &mut [u32]) -> Result<(), Error> {
+        self.rx.read(samples).await
+    }
+
+    /// The two directions apart, to stream them from separate tasks (a single task alternating
+    /// writes and reads can starve one ring while it waits for room in the other).
+    pub fn split(&mut self) -> (Writer<'_, 'd>, Reader<'_, 'd>) {
+        (Writer { side: &mut self.tx }, Reader { side: &mut self.rx })
     }
 
     /// The sample rate (frames per second) the audio clock gives.
@@ -368,6 +566,16 @@ impl<'d> Ssie<'d> {
     }
 }
 
+/// Take (read and clear) an SSISR error flag (46.6.6).
+fn take_flag(flag: u32) -> bool {
+    let r = pac::SSIE0;
+    if r.ssisr().read().0 & flag == 0 {
+        return false;
+    }
+    r.ssisr().write_value(pac::ssie::regs::Ssisr(!flag));
+    true
+}
+
 impl Drop for Ssie<'_> {
     /// Halt (46.6.5: TEN = REN = 0, then idle, with the audio clock still running), stop both rings,
     /// empty the FIFOs and stop the audio clock input (46.9.2.1), and module-stop SSIE0.
@@ -375,14 +583,13 @@ impl Drop for Ssie<'_> {
         let r = pac::SSIE0;
         r.ssicr().modify(|v| v.0 &= !(SSICR_TEN | SSICR_REN));
         wait("idle", || r.ssisr().read().0 & SSISR_IIRQ != 0);
-        self.tx_dma.stop_ring();
-        self.rx_dma.stop_ring();
+        self.tx.dma.stop_ring();
+        self.rx.dma.stop_ring();
         r.ssifcr()
             .write_value(pac::ssie::regs::Ssifcr(SSIFCR_AUCKE | SSIFCR_TFRST | SSIFCR_RFRST));
         r.ssifcr().write_value(pac::ssie::regs::Ssifcr(0));
         crate::shared::modify_mstp(crate::shared::MstpReg::C, |v| v | MSTPC_SSIE0);
         crate::claim::release_own(crate::claim::Resource::Peripheral(crate::peripheral_index::SSIE0));
-        let _ = (self.tx_ring, self.rx_ring);
     }
 }
 

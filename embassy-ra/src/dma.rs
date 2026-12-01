@@ -327,11 +327,6 @@ impl<'d> Dma<'d> {
         WAKERS[self.n as usize].register(cx.waker());
     }
 
-    /// Whether the channel is still running (DMCNT.DTE).
-    pub(crate) fn ring_running(&self) -> bool {
-        regs(self.n).dmcnt().read().0 & 1 != 0
-    }
-
     /// Stop the ring, if one runs.
     pub(crate) fn stop_ring(&mut self) {
         if self.ring.take().is_some() {

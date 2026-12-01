@@ -52,6 +52,14 @@ Only the RA8M2 (`r7ka8m2jf` feature), on both cores, running Secure:
   bus doesn't free; `Config::pullup` turns on the pins' (weak) internal pull-ups. On the EK-RA8M2, IIC1 (P512/P511)
   goes to Pmod 1 and Grove 2, and to on-board parts: a PI4IOE5V6408 I/O expander at 0x43 (which `i2c_device` reads)
   and a GreenPAK at 0x20 (answering 0x20–0x23).
+- **SSIE** (`ssie`): SSIE0 as an I²S or TDM (4/6/8 channels) master, 16-, 24- or 32-bit samples, streaming both ways
+  through DMA rings (repeat mode, up to 1024 words each). `Ssie::new(p.SSIE0, p.GPT322, bck, lrck, txd, rxd, tx_dma,
+  rx_dma, tx_ring, rx_ring, config)`; `write`/`read`, or `split()` into a `Writer` and a `Reader` for separate tasks.
+  A writer that falls behind gets `Error::Underrun`, a reader `Error::Overrun`; the next call resynchronises. The
+  master clock is GPT channel 2's output (GTIOC2A, taken internally): with no audio oscillator the sample rate is the
+  closest PCLKD allows (48 kHz → 47 637 Hz under `pll_1ghz`), reported by `sample_rate()`. A full ring is refilled
+  at its wraps, so latency is up to one ring. On the EK-RA8M2 the group B pins (P112–P115) are on the unpopulated J1
+  header; a jumper across J1-17/J1-18 (P115 TXD, P114 RXD) would loop TX into RX.
 - **ELC software events** (`elc::software_event(n)`): `icu::Event::ELC_SWEVT0`/`ELC_SWEVT1`, for starting a DTC or DMA
   transfer from software.
 
@@ -113,7 +121,8 @@ for t in hello clocks clocks_from_running_pll clocks_from_running_pll2 clocks_wi
          dma_memcpy dma_memcpy_dcache dma_memcpy_neighbour dma_recreate dma_dtcm dma_event dma_cancel \
          dma_chunk_events dma_event_claim dtc_swevt dtc_two peripherals_take ipc_recreate \
          spi_loopback spi_modes spi_rate spi_pins spi_dma spi_dma_cancel spi_dma_neighbour \
-         adc_diag adc_vref adc_temp adc_pin adc_async i2c_nack i2c_stuck i2c_pins i2c_async i2c_device; do
+         adc_diag adc_vref adc_temp adc_pin adc_async i2c_nack i2c_stuck i2c_pins i2c_async i2c_device \\
+         ssie_clocks ssie_pins ssie_stream ssie_errors; do
     cargo run --release --bin $t || break
 done
 for t in dual_hello dual_start dual_claim dual_claim_dcache dual_rmw_race dual_time dual_ipc dual_ipc_overflow \
