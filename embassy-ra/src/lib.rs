@@ -19,10 +19,13 @@ pub use renesas_ra_metapac as pac;
 #[cfg_attr(test, allow(unused_imports))]
 pub(crate) use renesas_ra_metapac as pac;
 
+// Generated from the metapac metadata: `peripherals!` and `foreach_pin!`. Before the modules
+// that use its macros.
+include!(concat!(env!("OUT_DIR"), "/_generated.rs"));
+
+pub mod gpio;
 pub mod rcc;
 pub mod time;
-
-include!(concat!(env!("OUT_DIR"), "/_generated.rs"));
 
 /// HAL configuration.
 #[derive(Clone, Copy, Debug, Default)]
