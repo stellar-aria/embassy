@@ -24,10 +24,11 @@ use crate::icu::{self, Event};
 use crate::interrupt::typelevel::{Binding, Handler, Interrupt};
 use crate::pac;
 
-/// One transfer's information, as the DTC reads it from memory (18.3.1): byte 1 MRC, byte 2 MRB,
-/// byte 3 MRA, then SAR, DAR, CRB (offset 0x0C) and CRA (0x0E). 16-byte aligned.
+/// One transfer, as the DTC reads it from memory (18.3.1): byte 1 MRC, byte 2 MRB, byte 3 MRA, then
+/// SAR, DAR, CRB (offset 0x0C) and CRA (0x0E), 16-byte aligned.
+#[derive(Clone, Copy)]
 #[repr(C, align(16))]
-pub struct TransferInfo {
+struct Info {
     _reserved: u8,
     mrc: u8,
     mrb: u8,
@@ -42,6 +43,15 @@ pub struct TransferInfo {
 // MRB (18.2.3): DM 3:2 (00 fixed, 10 incremented); DISEL 5 = 0 (interrupt after the last transfer).
 const ADDR_INC: u8 = 0b10;
 
+/// A transfer for [`Dtc::run`]: the 16 bytes the DTC uses and writes back (MRA.WBDIS = 0: SAR, DAR
+/// and CRA advance), and a pristine copy `run` restores them from, so a `TransferInfo` can be run
+/// again. 32 bytes, one whole cache line, so invalidating it after a transfer touches nothing else.
+#[repr(C, align(32))]
+pub struct TransferInfo {
+    live: Info,
+    pristine: Info,
+}
+
 impl TransferInfo {
     /// A normal-mode transfer of `count` (1–65 535) units of `W` from `src` to `dst`, one unit per
     /// event, each address incremented or fixed.
@@ -49,15 +59,19 @@ impl TransferInfo {
         assert!(count != 0, "DTC count 0 means 65 536 transfers; use 1..=65 535");
         let sm = if src_inc { ADDR_INC } else { 0 };
         let dm = if dst_inc { ADDR_INC } else { 0 };
-        Self {
+        let info = Info {
             _reserved: 0,
             mrc: 0,
             mrb: dm << 2,
             mra: (W::SIZE << 4) | (sm << 2),
-            sar: src as u32,
-            dar: dst as u32,
+            sar: crate::dma::bus_addr(src as usize),
+            dar: crate::dma::bus_addr(dst as usize),
             crb: 0,
             cra: count,
+        };
+        Self {
+            live: info,
+            pristine: info,
         }
     }
 }
@@ -119,9 +133,12 @@ impl<'d> Dtc<'d> {
     ) {
         let slot = I::IRQ;
         let n = slot as usize;
-        let info_ptr = &*info as *const TransferInfo;
+        // Safety: info is pinned and borrowed for the whole run; only its live copy is rewritten.
+        let info = unsafe { info.get_unchecked_mut() };
+        unsafe { core::ptr::write_volatile(&mut info.live, info.pristine) };
+        let info_ptr = info as *const TransferInfo;
         DONE[n].store(false, Ordering::Relaxed);
-        VECTORS.0[n].store(info_ptr as u32, Ordering::Relaxed);
+        VECTORS.0[n].store(crate::dma::bus_addr(info_ptr as usize), Ordering::Relaxed);
         dcache_clean(&VECTORS.0[n] as *const _ as usize, 4);
         dcache_clean(info_ptr as usize, core::mem::size_of::<TransferInfo>());
         cortex_m::asm::dsb();

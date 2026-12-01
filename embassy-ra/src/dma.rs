@@ -164,6 +164,8 @@ impl<T: Interrupt> Handler<T> for InterruptHandler {
 /// A DMA channel of this core.
 pub struct Dma<'d> {
     n: u8,
+    slot: crate::pac::Interrupt,
+    event: Event,
     _p: PhantomData<&'d ()>,
 }
 
@@ -180,27 +182,62 @@ impl<'d> Dma<'d> {
         pac::DMA0.dmast().write_value(pac::dma::regs::Dmast(1));
 
         SLOT_CHANNEL[I::IRQ as usize].store(n, Ordering::Relaxed);
-        icu::bind(I::IRQ, Event(0x040 + 8 * core as u16 + n as u16));
+        let event = Event(0x040 + 8 * core as u16 + n as u16);
+        icu::bind(I::IRQ, event);
         icu::clear(I::IRQ);
         cortex_m::peripheral::NVIC::unpend(I::IRQ);
         // Safety: InterruptHandler is bound to this slot.
         unsafe { cortex_m::peripheral::NVIC::unmask(I::IRQ) };
-        Self { n, _p: PhantomData }
+        Self {
+            n,
+            slot: I::IRQ,
+            event,
+            _p: PhantomData,
+        }
     }
 
     /// Copy `src` into `dst`. Panics if the lengths differ.
+    ///
+    /// With the M85 D-cache on, the CPU copies the units in cache lines `dst` only partly covers,
+    /// and the DMA copies the whole lines between: the DMA never writes a line that also holds
+    /// bytes outside `dst`, which other code may be writing meanwhile.
     pub async fn memcpy<W: Word>(&mut self, src: &[W], dst: &mut [W]) {
         assert_eq!(src.len(), dst.len(), "memcpy: lengths differ");
         let size = core::mem::size_of::<W>();
-        let mut done = 0;
-        for count in chunks(src.len()) {
-            let s = src[done..].as_ptr() as u32;
-            let d = dst[done..].as_mut_ptr() as u32;
-            dcache_clean(s as usize, count * size);
-            dcache_invalidate_preserving(d as usize, count * size);
+        let (lo, hi) = if dcache_on() {
+            let e = edge_lines(dst.as_ptr() as usize, dst.len() * size, LINE);
+            let base = dst.as_ptr() as usize;
+            if e.whole.is_empty() {
+                (dst.len(), dst.len())
+            } else {
+                ((e.whole.start - base) / size, (e.whole.end - base) / size)
+            }
+        } else {
+            (0, dst.len())
+        };
+        dst[..lo].copy_from_slice(&src[..lo]);
+        dst[hi..].copy_from_slice(&src[hi..]);
+
+        let mut done = lo;
+        for count in chunks(hi - lo) {
+            let s = src[done..].as_ptr() as usize;
+            let d = dst[done..].as_mut_ptr() as usize;
+            dcache_clean(s, count * size);
+            // Whole lines of dst only: nothing else lives in them.
+            dcache_invalidate_lines(d, count * size);
             // Safety: s and d are inside src and dst, borrowed for the whole transfer.
-            unsafe { self.transfer(W::SIZE, s, d, count, DMAMD_SM_INC | DMAMD_DM_INC, None) }.await;
-            dcache_invalidate_after(d as usize, count * size);
+            unsafe {
+                self.transfer(
+                    W::SIZE,
+                    bus_addr(s),
+                    bus_addr(d),
+                    count,
+                    DMAMD_SM_INC | DMAMD_DM_INC,
+                    None,
+                )
+            }
+            .await;
+            dcache_invalidate_lines(d, count * size);
             done += count;
         }
     }
@@ -209,14 +246,26 @@ impl<'d> Dma<'d> {
     ///
     /// # Safety
     ///
-    /// `src` must be a readable register (or memory) of width `W` for the whole transfer.
+    /// `src` must be a readable register (or memory) of width `W` for the whole transfer. With the
+    /// M85 D-cache on, nothing may write bytes that share a cache line with `dst` while it runs.
+    /// `request` must not be another channel's trigger, nor have IELSRn.DTCE set on this core.
     pub async unsafe fn read<W: Word>(&mut self, request: Event, src: *const W, dst: &mut [W]) {
         let size = core::mem::size_of::<W>();
         let mut done = 0;
         for count in chunks(dst.len()) {
             let d = dst[done..].as_mut_ptr() as u32;
             dcache_invalidate_preserving(d as usize, count * size);
-            unsafe { self.transfer(W::SIZE, src as u32, d, count, DMAMD_DM_INC, Some(request)) }.await;
+            unsafe {
+                self.transfer(
+                    W::SIZE,
+                    bus_addr(src as usize),
+                    bus_addr(d as usize),
+                    count,
+                    DMAMD_DM_INC,
+                    Some(request),
+                )
+            }
+            .await;
             dcache_invalidate_after(d as usize, count * size);
             done += count;
         }
@@ -227,13 +276,24 @@ impl<'d> Dma<'d> {
     /// # Safety
     ///
     /// `dst` must be a writable register (or memory) of width `W` for the whole transfer.
+    /// `request` must not be another channel's trigger, nor have IELSRn.DTCE set on this core.
     pub async unsafe fn write<W: Word>(&mut self, request: Event, src: &[W], dst: *mut W) {
         let size = core::mem::size_of::<W>();
         let mut done = 0;
         for count in chunks(src.len()) {
             let s = src[done..].as_ptr() as u32;
             dcache_clean(s as usize, count * size);
-            unsafe { self.transfer(W::SIZE, s, dst as u32, count, DMAMD_SM_INC, Some(request)) }.await;
+            unsafe {
+                self.transfer(
+                    W::SIZE,
+                    bus_addr(s as usize),
+                    bus_addr(dst as usize),
+                    count,
+                    DMAMD_SM_INC,
+                    Some(request),
+                )
+            }
+            .await;
             done += count;
         }
     }
@@ -278,8 +338,14 @@ impl<'d> Dma<'d> {
 }
 
 impl Drop for Dma<'_> {
+    /// Stop the channel and give back everything `new` took: the channel, the slot and its event.
     fn drop(&mut self) {
         stop(self.n);
+        cortex_m::peripheral::NVIC::mask(self.slot);
+        icu::unbind(self.slot, self.event);
+        icu::clear(self.slot);
+        cortex_m::peripheral::NVIC::unpend(self.slot);
+        SLOT_CHANNEL[self.slot as usize].store(0xFF, Ordering::Relaxed);
         crate::claim::release(crate::claim::Resource::DmaChannel(self.n));
     }
 }
@@ -297,8 +363,41 @@ fn stop(n: u8) {
 
 const LINE: usize = 32;
 
+/// The address a bus master (DMAC, DTC) uses for `addr` as this core sees it. The cores' TCMs are
+/// only reachable from other masters through their system-bus aliases (User's Manual Table 15.3):
+/// CPU0 ITCM 0x0000_0000 and DTCM 0x2000_0000 (128 KB each) at 0x2800_0000 and 0x2802_0000; CPU1
+/// CTCM 0x0000_0000 and STCM 0x2000_0000 (64 KB each) at 0x2A00_0000 and 0x2A01_0000. (The CPU1
+/// aliases are from the table and not yet exercised on hardware.)
+pub(crate) fn bus_addr(addr: usize) -> u32 {
+    let a = addr as u32;
+    let (tcm_size, itcm_alias, dtcm_alias) = match Core::current() {
+        Core::Cpu0 => (0x2_0000, 0x2800_0000, 0x2802_0000),
+        Core::Cpu1 => (0x1_0000, 0x2A00_0000, 0x2A01_0000),
+    };
+    if a < tcm_size {
+        itcm_alias + a
+    } else if (0x2000_0000..0x2000_0000 + tcm_size).contains(&a) {
+        dtcm_alias + (a - 0x2000_0000)
+    } else {
+        a
+    }
+}
+
+fn dcache_on() -> bool {
+    Core::current() == Core::Cpu0 && cortex_m::peripheral::SCB::dcache_enabled()
+}
+
+/// Invalidate `[addr, addr + len)`, which must be whole cache lines that nothing else uses.
+fn dcache_invalidate_lines(addr: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    // Safety: whole lines belonging to a DMA destination only.
+    with_scb(|scb| unsafe { scb.invalidate_dcache_by_address(addr, len) });
+}
+
 fn with_scb(f: impl FnOnce(&mut cortex_m::peripheral::SCB)) {
-    if Core::current() == Core::Cpu0 && cortex_m::peripheral::SCB::dcache_enabled() {
+    if dcache_on() {
         let mut cp = unsafe { cortex_m::Peripherals::steal() };
         f(&mut cp.SCB);
     }
@@ -309,7 +408,10 @@ pub(crate) fn dcache_clean(addr: usize, len: usize) {
     if len == 0 {
         return;
     }
-    with_scb(|scb| scb.clean_dcache_by_address(addr, len));
+    // Whole lines covering the range: cortex-m 0.7's by-address operations count lines from the
+    // size alone after aligning the start down, so an unaligned range would miss its last line.
+    let (start, end) = (addr & !(LINE - 1), (addr + len).next_multiple_of(LINE));
+    with_scb(|scb| scb.clean_dcache_by_address(start, end - start));
 }
 
 /// Before the DMA writes `[addr, addr + len)`: lines it only partly covers are cleaned and
