@@ -100,6 +100,47 @@ fn main() {
     }
     writeln!(g, "}} }}").unwrap();
 
+    // SPI pin functions (User's Manual 20.6): `RSPCKA_B` is SPI0's clock in pin group B. Channel
+    // letter A is SPI0_B, B is SPI1_B. Only for pins and instances this build has singletons for.
+    writeln!(
+        g,
+        "#[allow(unused_macros)]\nmacro_rules! foreach_spi_pin {{ ($m:ident) => {{"
+    )
+    .unwrap();
+    for f in METADATA.pin_functions {
+        if !pins.iter().any(|p| p.name == f.pin) {
+            continue;
+        }
+        let (signal, group) = match f.signal.rsplit_once('_') {
+            Some((s, g)) if g.len() == 1 => (s, format!("Some('{g}')")),
+            _ => (f.signal, "None".to_string()),
+        };
+        // `RSPCKA` → (SckPin, SPI0_B); `SSLB2` → (Cs, SPI1_B, SSL 2).
+        let line = ["RSPCK", "MOSI", "MISO", "SSL"].iter().find_map(|kind| {
+            let rest = signal.strip_prefix(kind)?;
+            let inst = match rest.chars().next()? {
+                'A' => "SPI0_B",
+                'B' => "SPI1_B",
+                _ => return None,
+            };
+            if !singletons.iter().any(|s| s == inst) {
+                return None;
+            }
+            let (pin, psel) = (f.pin, f.psel);
+            match (*kind, &rest[1..]) {
+                ("RSPCK", "") => Some(format!("$m!({pin}, {inst}, SckPin, {psel}, {group});")),
+                ("MOSI", "") => Some(format!("$m!({pin}, {inst}, MosiPin, {psel}, {group});")),
+                ("MISO", "") => Some(format!("$m!({pin}, {inst}, MisoPin, {psel}, {group});")),
+                ("SSL", n @ ("0" | "1" | "2" | "3")) => Some(format!("$m!({pin}, {inst}, Cs, {psel}, {group}, {n});")),
+                _ => None,
+            }
+        });
+        if let Some(l) = line {
+            writeln!(g, "    {l}").unwrap();
+        }
+    }
+    writeln!(g, "}} }}").unwrap();
+
     // Claim indices: every metadata peripheral, in metadata order.
     writeln!(
         g,

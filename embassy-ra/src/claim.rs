@@ -161,6 +161,7 @@ impl ClaimTable {
 impl Resource {
     /// Panic on a resource that doesn't exist, before the claim takes the cross-core lock (a panic
     /// while holding it would leave the other core spinning).
+    #[cfg_attr(not(target_os = "none"), allow(dead_code))] // only the target's try_claim calls it
     fn validate(self) {
         let ok = match self {
             Resource::Peripheral(i) => (i as usize) < PERIPHERAL_COUNT,

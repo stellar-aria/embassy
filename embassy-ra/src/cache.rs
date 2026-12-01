@@ -7,6 +7,8 @@
 //!
 //! The by-address operations always cover whole 32-byte lines: a range that doesn't start or end
 //! on a line boundary includes the lines at its edges.
+// Host builds (unit tests) have no caller of most of these: the callers are target-only.
+#![cfg_attr(not(target_os = "none"), allow(dead_code))]
 
 use cortex_m::asm::{dsb, isb};
 

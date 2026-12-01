@@ -95,6 +95,7 @@ macro_rules! bind_interrupts {
 }
 pub mod rcc;
 pub mod shared;
+pub mod spi;
 pub mod time;
 #[cfg(feature = "_time-driver")]
 pub mod time_driver;
