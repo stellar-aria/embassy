@@ -4,17 +4,40 @@ An [Embassy](https://embassy.dev) HAL for Renesas RA microcontrollers. Work in p
 
 ## Supported
 
-Only the RA8M2 (`r7ka8m2jf` feature), on its Cortex-M85, running Secure:
+Only the RA8M2 (`r7ka8m2jf` feature), on both cores, running Secure:
 
 - **Clocks** (`rcc`): a checked clock plan (`rcc::plan`, host-tested against the group A limits) and the bring-up
-  sequence from the User's Manual, up to `rcc::Config::pll_1ghz`: CPUCLK0 at 1 GHz from a 24 MHz crystal. The caches
-  are left as `init_primary` found them.
+  sequence from the User's Manual, up to `rcc::Config::pll_1ghz`: CPUCLK0 at 1 GHz from a 24 MHz crystal, CPUCLK1 at
+  250 MHz. The caches are left as `init_primary` found them.
 - **GPIO** (`gpio`): `Output`, `Input` and `Flex` over the PORT and PFS registers, with `embedded-hal` 1.0 traits.
-- **Interrupts** (`interrupt`): ICU event → NVIC slot binding (IELSRn).
-- **Time** (`time-driver-gpt320`): an `embassy-time` driver on GPT320 at 62.5 MHz. It needs PCLKD at 250 MHz, as
-  `pll_1ghz` gives, and takes NVIC slots `IEL0`..`IEL2`.
+- **Interrupts**: `bind_interrupts!` binds handlers to the NVIC slots `IEL0`..`IEL95`; `icu::bind` routes an ICU event
+  to a slot of the current core (IELSRn, and the event's ICU_COMMON.INTSELR bit for that core).
+- **Time**: an `embassy-time` driver at 62.5 MHz on GPT320 (`time-driver-gpt320`, for the M85) or GPT321
+  (`time-driver-gpt321`, for the M33). It needs PCLKD at 250 MHz, as `pll_1ghz` gives, and takes slots `IEL0`..`IEL2` of
+  its core.
+- **IPC** (`ipc`): signals 0–7 and 32-bit words through the message FIFO, both ways, async.
 
-The M33, the runtime peripheral claim and the other drivers come in later milestones.
+## Two cores
+
+One binary and one executor per core:
+
+1. The M85 runs `init_primary(config)`: clocks, the shared state, its time driver.
+2. It starts the M33 with `cpu::start_secondary(vector_address)`. Where the M33 image lives, and who puts it there, is up
+   to the application (the examples and tests load it into SRAM with `probe-rs download`).
+3. The M33 runs `init_secondary()`: it checks the shared state (panicking with `embassy-ra: no primary` or
+   `embassy-ra: layout mismatch`) and starts its own time driver. It never touches the clocks.
+
+Both images must:
+
+- define a `SHARED` memory region at the same address and link with `-Tembassy-ra-shared.x` (in the HAL's build
+  output), which places the HAL's shared state there;
+- leave IPC semaphore 0 to the HAL. It is the cross-core lock for the shared state and for the registers both cores
+  write (PFS/PWPR, a port's PCNTR1, MSTPCRx, INTSELR).
+
+**The runtime claim** (`claim`): both `init`s hand out every singleton, and drivers claim what they use when they are
+created: pins, the time driver's timer, IEL slots (per core), DMA channels (from the DMA drivers, later). A claim the
+other core holds makes the constructor panic, naming the owner; `claim::try_claim` asks without panicking. Dropping a
+driver releases its claims.
 
 ## Registers
 
@@ -45,9 +68,15 @@ for t in hello clocks clocks_from_running_pll clocks_from_running_pll2 clocks_wi
          gpio pfs_relocked timer alarm_across_wrap half_and_wrap; do
     cargo run --release --bin $t || break
 done
+for t in dual_hello dual_start dual_claim dual_rmw_race dual_time dual_ipc; do
+    ./run-dual.sh $t || break
+done
 ```
 
-The blinky example is in `examples/ra8m2`.
+The dual-core tests pair an M85 bin here with an M33 bin of the same name in `tests/ra-m33`; see `tests/ra/README.md`.
+
+The examples are in `examples/ra8m2`: `blinky` on the M85, and `dual_blinky` with its M33 half in `examples/ra8m2-m33`
+(`./run-dual.sh dual_blinky blinky_m33`).
 
 ## Licence
 

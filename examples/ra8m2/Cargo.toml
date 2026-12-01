@@ -6,7 +6,7 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [dependencies]
-embassy-ra = { version = "0.1.0", path = "../../embassy-ra", features = ["defmt", "r7ka8m2jf", "time-driver-gpt320"] }
+embassy-ra = { version = "0.1.0", path = "../../embassy-ra", features = ["defmt", "r7ka8m2jf", "time-driver-gpt320", "unstable-pac"] }
 embassy-executor = { version = "0.10.0", path = "../../embassy-executor", features = ["platform-cortex-m", "executor-thread", "defmt"] }
 embassy-time = { version = "0.5.1", path = "../../embassy-time", features = ["defmt", "defmt-timestamp-uptime"] }
 

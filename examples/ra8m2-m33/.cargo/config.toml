@@ -1,0 +1,4 @@
+# The M33 example is not run on its own: ../ra8m2/run-dual.sh downloads it, then runs the M85
+# example, which starts the M33.
+[build]
+target = "thumbv8m.main-none-eabihf" # Cortex-M33
