@@ -43,6 +43,14 @@ Only the RA8M2 (`r7ka8m2jf` feature), on both cores, running Secure:
   `Error::UnitMismatch`). Channels: analog pins (`AnalogPin::new(p.P000).channel()`, from the manual's ASEL rows),
   `Channel::vref()` (internal reference, 0.77–0.84 V), `Channel::temperature()` with a running `Temperature` (die
   temperature in °C from the factory calibration; pass the part's `CalPoint`), and `blocking_self_diagnosis`.
+- **I2C** (`i2c`): IIC0–IIC2 as masters with 7-bit addresses, `embedded-hal` 1.0 and `embedded-hal-async` `I2c`.
+  `I2c::new_blocking(p.IIC2, scl, sda, config)`, or `I2c::new(.., Irqs, config)` for async transfers, with the
+  instance's four events bound to four slots (`IELa => i2c::RxiHandler<IIC2>; IELb => i2c::TxiHandler<IIC2>;
+  IELc => i2c::TeiHandler<IIC2>; IELd => i2c::EeiHandler<IIC2>`). The bus speed is the fastest at or below
+  `Config::frequency` (up to 1 MHz) that meets its mode's SCL timing, from PCLKB. A NACK, a lost arbitration or a
+  stuck bus (the hardware timeout) ends a transfer with an error and a stop condition, resetting the module if the
+  bus doesn't free; `Config::pullup` turns on the pins' (weak) internal pull-ups. On the EK-RA8M2, IIC1 (P512/P511)
+  goes to Pmod 1 and Grove 2.
 - **ELC software events** (`elc::software_event(n)`): `icu::Event::ELC_SWEVT0`/`ELC_SWEVT1`, for starting a DTC or DMA
   transfer from software.
 
@@ -104,7 +112,7 @@ for t in hello clocks clocks_from_running_pll clocks_from_running_pll2 clocks_wi
          dma_memcpy dma_memcpy_dcache dma_memcpy_neighbour dma_recreate dma_dtcm dma_event dma_cancel \
          dma_chunk_events dma_event_claim dtc_swevt dtc_two peripherals_take ipc_recreate \
          spi_loopback spi_modes spi_rate spi_pins spi_dma spi_dma_cancel spi_dma_neighbour \
-         adc_diag adc_vref adc_temp adc_pin adc_async; do
+         adc_diag adc_vref adc_temp adc_pin adc_async i2c_nack i2c_stuck i2c_pins i2c_async; do
     cargo run --release --bin $t || break
 done
 for t in dual_hello dual_start dual_claim dual_claim_dcache dual_rmw_race dual_time dual_ipc dual_ipc_overflow \
