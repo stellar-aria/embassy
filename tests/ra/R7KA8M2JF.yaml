@@ -1,0 +1,37 @@
+# probe-rs target description for the Renesas RA8M2 (R7KA8M2JF).
+# Written by hand from the RA8M2 User's Manual (r01uh1066ej0130) memory map.
+# Code runs from SRAM, so there is no flash algorithm and the MRAM is non-boot.
+# Only the M85 is listed: the M33 is power-gated until CPU1ACTCSR.ACT is set, its AP
+# answers WAIT, and probe-rs fails to attach while it is listed. Milestone 2 adds it.
+name: RA8M2
+manufacturer:
+  id: 0x23
+  cc: 0x4
+generated_from_pack: false
+variants:
+  - name: R7KA8M2JF
+    cores:
+      - name: cm85
+        type: armv8m
+        core_access_options: !Arm
+          ap: !v1 0
+    memory_map:
+      - !Ram
+        name: SRAM
+        range:
+          start: 0x22000000
+          end: 0x221a0000
+        cores:
+          - cm85
+      - !Nvm
+        name: MRAM
+        range:
+          start: 0x02000000
+          end: 0x02100000
+        cores:
+          - cm85
+        access:
+          boot: false
+    flash_algorithms: []
+flash_algorithms: []
+

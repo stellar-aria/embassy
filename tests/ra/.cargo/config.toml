@@ -1,0 +1,9 @@
+[target.'cfg(all(target_arch = "arm", target_os = "none"))']
+# The EK-RA8M2's on-board J-Link (J-Link-OB-RA4M2). Override with PROBE_RS_PROBE if needed.
+runner = "probe-rs run --chip-description-path R7KA8M2JF.yaml --chip R7KA8M2JF --protocol swd --probe 1366:1024:001082214826"
+
+[build]
+target = "thumbv8m.main-none-eabihf" # Cortex-M85
+
+[env]
+DEFMT_LOG = "trace"
