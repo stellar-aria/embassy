@@ -18,11 +18,7 @@ fn check_m33(stage: u32) {
     if let Some((file, line)) = m.panic_location() {
         defmt::panic!("M33 panicked at {=str}:{=u32}", file, line);
     }
-    defmt::assert!(
-        m.stage.load(core::sync::atomic::Ordering::SeqCst) >= stage,
-        "the M33 never reached stage {=u32}",
-        stage
-    );
+    defmt::assert!(m.stage() >= stage, "the M33 never reached stage {=u32}", stage);
 }
 
 #[embassy_executor::main]

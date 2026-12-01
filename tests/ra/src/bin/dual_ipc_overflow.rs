@@ -33,10 +33,7 @@ async fn main(_spawner: Spawner) {
     let ipc = Ipc::new(p.IPC, Irqs);
     defmt::unwrap!(start_secondary(0x2210_0000));
     Timer::after_millis(50).await;
-    defmt::assert!(
-        m.stage.load(core::sync::atomic::Ordering::SeqCst) >= 1,
-        "the M33 never started"
-    );
+    defmt::assert!(m.stage() >= 1, "the M33 never started");
 
     for i in 0..20u32 {
         ipc.send(0x1000 + i).await;
@@ -60,7 +57,7 @@ async fn main(_spawner: Spawner) {
         m.value(0),
         m.value(1),
         m.value(2),
-        m.stage.load(core::sync::atomic::Ordering::SeqCst)
+        m.stage()
     );
     defmt::assert_eq!(m.value(0), 1, "signal 3 was lost while the ring was full");
     defmt::assert_eq!(m.value(1), 1, "the 20 words didn't come out in order");

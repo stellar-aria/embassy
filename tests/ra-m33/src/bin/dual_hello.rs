@@ -14,7 +14,7 @@ const CPUIDR: *const u8 = 0x4000_F078 as *const u8;
 fn main() -> ! {
     let m = mailbox();
     m.set_value(0, unsafe { CPUIDR.read_volatile() } as u32);
-    m.magic.store(MAGIC_M33_ALIVE, core::sync::atomic::Ordering::SeqCst);
+    m.set_magic(MAGIC_M33_ALIVE);
     m.set_stage(1);
     loop {
         cortex_m::asm::wfi();

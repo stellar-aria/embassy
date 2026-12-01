@@ -29,12 +29,12 @@ fn main() -> ! {
     defmt::info!(
         "stage {=?}, magic {=u32:#010x}, M33 CPUIDR {=u32}, CPU1ACTCSR {=u16:#06x}",
         r,
-        m.magic.load(core::sync::atomic::Ordering::SeqCst),
+        m.magic(),
         m.value(0),
         ctrl.actcsr(1).read().0
     );
     defmt::assert!(r.is_ok(), "the M33 never reported");
-    defmt::assert_eq!(m.magic.load(core::sync::atomic::Ordering::SeqCst), MAGIC_M33_ALIVE);
+    defmt::assert_eq!(m.magic(), MAGIC_M33_ALIVE);
     defmt::assert_eq!(m.value(0), 1);
     embassy_ra_tests::pass()
 }

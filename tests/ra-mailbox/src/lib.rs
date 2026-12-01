@@ -10,17 +10,45 @@ pub const ADDRESS: usize = 0x2218_1000;
 /// Written to `magic` by an M33 image that is up.
 pub const MAGIC_M33_ALIVE: u32 = 0x3333_A11E;
 
-#[repr(C)]
+/// The M85 may run with its D-cache on while the M33 (no D-cache) writes the mailbox: the M85
+/// invalidates the mailbox's lines before each read and cleans them after each write, through the
+/// Armv8-M cache maintenance registers (DCIMVAC 0xE000_EF5C, DCCMVAC 0xE000_EF68).
+fn sync(reg: usize) {
+    const CCR: *const u32 = 0xE000_ED14 as *const u32;
+    const CPUIDR: *const u8 = 0x4000_F078 as *const u8;
+    // Safety: SCB.CCR and CPU_CTRL.CPUIDR, read-only here.
+    let on = unsafe { CCR.read_volatile() & (1 << 16) != 0 && CPUIDR.read_volatile() & 1 == 0 };
+    if !on {
+        return;
+    }
+    for a in (ADDRESS..ADDRESS + core::mem::size_of::<Mailbox>()).step_by(32) {
+        // Safety: cache maintenance by address of the mailbox's own lines.
+        unsafe { (reg as *mut u32).write_volatile(a as u32) };
+    }
+    // DSB SY (encoded so this crate needs no cortex-m dependency).
+    #[cfg(target_arch = "arm")]
+    unsafe {
+        core::arch::asm!("dsb sy", "isb sy")
+    };
+}
+fn sync_in() {
+    sync(0xE000_EF5C);
+}
+fn sync_out() {
+    sync(0xE000_EF68);
+}
+
+#[repr(C, align(32))]
 pub struct Mailbox {
-    pub magic: AtomicU32,
+    magic: AtomicU32,
     /// The M33 bumps it at each checkpoint; the M85 may write it to step the M33 on.
-    pub stage: AtomicU32,
-    pub values: [AtomicU32; 16],
+    stage: AtomicU32,
+    values: [AtomicU32; 16],
     /// Non-zero once the M33 has panicked: the line, and the file name's address and length
     /// (readable from the M85, which sees the same SRAM).
-    pub panic_line: AtomicU32,
-    pub panic_file_ptr: AtomicU32,
-    pub panic_file_len: AtomicU32,
+    panic_line: AtomicU32,
+    panic_file_ptr: AtomicU32,
+    panic_file_len: AtomicU32,
 }
 
 /// The mailbox. Both images reserve `MAILBOX` in their memory maps and never link anything there.
@@ -31,6 +59,21 @@ pub fn mailbox() -> &'static Mailbox {
 
 impl Mailbox {
     /// Zero every field (the M85 does this before starting the M33).
+    pub fn magic(&self) -> u32 {
+        sync_in();
+        self.magic.load(Ordering::SeqCst)
+    }
+
+    pub fn set_magic(&self, v: u32) {
+        self.magic.store(v, Ordering::SeqCst);
+        sync_out();
+    }
+
+    pub fn stage(&self) -> u32 {
+        sync_in();
+        self.stage.load(Ordering::SeqCst)
+    }
+
     pub fn clear(&self) {
         self.magic.store(0, Ordering::SeqCst);
         self.stage.store(0, Ordering::SeqCst);
@@ -40,10 +83,12 @@ impl Mailbox {
         self.panic_line.store(0, Ordering::SeqCst);
         self.panic_file_ptr.store(0, Ordering::SeqCst);
         self.panic_file_len.store(0, Ordering::SeqCst);
+        sync_out();
     }
 
     /// The M33's panic location, if it panicked.
     pub fn panic_location(&self) -> Option<(&'static str, u32)> {
+        sync_in();
         let line = self.panic_line.load(Ordering::SeqCst);
         if line == 0 {
             return None;
@@ -56,15 +101,18 @@ impl Mailbox {
     }
 
     pub fn value(&self, n: usize) -> u32 {
+        sync_in();
         self.values[n].load(Ordering::SeqCst)
     }
 
     pub fn set_value(&self, n: usize, v: u32) {
-        self.values[n].store(v, Ordering::SeqCst)
+        self.values[n].store(v, Ordering::SeqCst);
+        sync_out();
     }
 
     pub fn set_stage(&self, n: u32) {
-        self.stage.store(n, Ordering::SeqCst)
+        self.stage.store(n, Ordering::SeqCst);
+        sync_out();
     }
 }
 
@@ -74,10 +122,10 @@ pub fn wait_stage(n: u32, timeout_cycles: u32, read_cycles: impl Fn() -> u32) ->
     let m = mailbox();
     let start = read_cycles();
     loop {
-        if m.panic_line.load(Ordering::SeqCst) != 0 {
+        if m.panic_location().is_some() {
             return Err(u32::MAX);
         }
-        let s = m.stage.load(Ordering::SeqCst);
+        let s = m.stage();
         if s >= n {
             return Ok(());
         }
@@ -98,6 +146,7 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     } else {
         m.panic_line.store(u32::MAX, Ordering::SeqCst);
     }
+    sync_out();
     loop {
         core::hint::spin_loop();
     }

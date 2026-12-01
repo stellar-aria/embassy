@@ -21,7 +21,7 @@ fn main() -> ! {
     defmt::unwrap!(start_secondary(0x2210_0000));
     let c0 = embassy_ra_tests::cycles();
     while embassy_ra_tests::cycles().wrapping_sub(c0) < 100_000_000 {}
-    let stage = m.stage.load(core::sync::atomic::Ordering::SeqCst);
+    let stage = m.stage();
     let panic = m.panic_location();
     defmt::info!("M33 stage {=u32}, panic at {=?}", stage, panic);
     defmt::assert_eq!(stage, 0, "the M33 used the shared state with its S-Cache on");

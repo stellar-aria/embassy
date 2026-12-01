@@ -24,7 +24,7 @@ fn main() -> ! {
     defmt::unwrap!(ra_test_mailbox::wait_stage(1, 100_000_000, embassy_ra_tests::cycles));
 
     m.set_value(15, 1);
-    while m.stage.load(core::sync::atomic::Ordering::SeqCst) < 2 {
+    while m.stage() < 2 {
         if m.panic_location().is_some() {
             break;
         }

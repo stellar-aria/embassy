@@ -36,11 +36,7 @@ async fn main(_spawner: Spawner) {
                 if let Some((file, line)) = m.panic_location() {
                     defmt::panic!("M33 panicked at {=str}:{=u32}", file, line);
                 }
-                defmt::panic!(
-                    "no answer to word {=u32} (M33 stage {=u32})",
-                    i,
-                    m.stage.load(core::sync::atomic::Ordering::SeqCst)
-                );
+                defmt::panic!("no answer to word {=u32} (M33 stage {=u32})", i, m.stage());
             }
         };
         defmt::assert_eq!(r, i * 3 + 1);
@@ -53,9 +49,6 @@ async fn main(_spawner: Spawner) {
         with_timeout(Duration::from_millis(100), ipc.wait(5)).await,
         "no signal 5 from the M33"
     );
-    defmt::info!(
-        "signals 2 -> 5 ok; M33 stage {=u32}",
-        m.stage.load(core::sync::atomic::Ordering::SeqCst)
-    );
+    defmt::info!("signals 2 -> 5 ok; M33 stage {=u32}", m.stage());
     embassy_ra_tests::pass()
 }

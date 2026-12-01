@@ -36,10 +36,7 @@ async fn main(_spawner: Spawner) {
     if let Some((file, line)) = m.panic_location() {
         defmt::panic!("M33 panicked at {=str}:{=u32}", file, line);
     }
-    defmt::assert!(
-        m.stage.load(core::sync::atomic::Ordering::SeqCst) >= 1,
-        "the M33 never got its channel"
-    );
+    defmt::assert!(m.stage() >= 1, "the M33 never got its channel");
 
     m.set_value(15, 1);
     dma.memcpy(&src[..], &mut dst[..]).await;
@@ -48,10 +45,7 @@ async fn main(_spawner: Spawner) {
     if let Some((file, line)) = m.panic_location() {
         defmt::panic!("M33 panicked at {=str}:{=u32}", file, line);
     }
-    defmt::assert!(
-        m.stage.load(core::sync::atomic::Ordering::SeqCst) >= 2,
-        "the M33's copy never finished"
-    );
+    defmt::assert!(m.stage() >= 2, "the M33's copy never finished");
     defmt::assert_eq!(m.value(0), 1, "the M33's copy differs");
     embassy_ra_tests::pass()
 }

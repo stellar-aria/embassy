@@ -23,10 +23,7 @@ async fn main(_spawner: Spawner) {
     if let Some((file, line)) = m.panic_location() {
         defmt::panic!("M33 panicked at {=str}:{=u32}", file, line);
     }
-    defmt::assert!(
-        m.stage.load(core::sync::atomic::Ordering::SeqCst) >= 1,
-        "the M33 never reported"
-    );
+    defmt::assert!(m.stage() >= 1, "the M33 never reported");
     defmt::assert_eq!(m.value(0), 1, "the M33's event-paced read never completed");
     defmt::assert_eq!(m.value(1), 1, "the M33's samples weren't taken at overflows");
     embassy_ra_tests::pass()
