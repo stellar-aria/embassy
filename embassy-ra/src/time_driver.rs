@@ -259,6 +259,13 @@ pub fn __test_set_counter(v: u32) {
     DRIVER.set_counter(v)
 }
 
+/// Test support: the driver's half-period count.
+#[cfg(feature = "_test")]
+#[doc(hidden)]
+pub fn __test_period() -> u32 {
+    DRIVER.period.load(Ordering::Relaxed)
+}
+
 #[cfg(feature = "rt")]
 mod handlers {
     use crate::pac::interrupt;

@@ -25,7 +25,6 @@ const CKSEL_MOCO: u8 = 1;
 
 const OSCSF_MOSCSF: u8 = 1 << 3;
 const OSCSF_PLLSF: u8 = 1 << 5;
-const VSCR_VSCMTSF: u8 = 1 << 4;
 
 /// MOMCR: MODRV0 (3:1) drive for the crystal frequency; bit 4 must be written 1; MOSEL (6) = 0,
 /// a resonator. 24 MHz on the EK-RA8M2 gives 0x1A.
@@ -50,8 +49,49 @@ const MSCR_DCACTIVE: u32 = 1 << 12;
 /// "MCU Version Register"): 1 on chip version A.
 const MCUVER: *const u8 = 0x02C1_EC48 as *const u8;
 
+const OSCSF_PLL2SF: u8 = 1 << 6;
+/// Polls before an oscillator, PLL or clock-switch wait gives up. Far longer than any
+/// stabilization time even at MOCO speed; reaching it means the hardware refused the setting.
+const CLOCK_POLLS: u32 = 50_000_000;
+
+/// Spin until `done`, or panic naming `what` after `CLOCK_POLLS` tries.
+fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+    if !(0..CLOCK_POLLS).any(|_| done()) {
+        panic!("clock bring-up timed out waiting for {}", what);
+    }
+}
+
 fn mhz_ceil(hz: u32) -> u32 {
     hz.div_ceil(1_000_000)
+}
+
+/// Write VSCR and wait for VSCMTSF to clear without any TCM access: the M85 must not touch its
+/// TCMs during the transition (User's Manual, operating power control, VSCR), and an
+/// application may keep its stack in DTCM. So the write and the poll are one register-only
+/// `asm!` block with interrupts masked (PRIMASK restored after). NMI and faults can still
+/// stack; nothing here can prevent that. This function must not be linked into ITCM.
+#[inline(never)]
+unsafe fn set_vscr_without_tcm(vscr: *mut u8, value: u8) {
+    unsafe {
+        core::arch::asm!(
+            "mrs {pm}, primask",
+            "cpsid i",
+            "dsb",
+            "isb",
+            "strb {v}, [{p}]",
+            "dsb",
+            "2:",
+            "ldrb {t}, [{p}]",
+            "tst {t}, #0x10", // VSCMTSF
+            "bne 2b",
+            "msr primask, {pm}",
+            p = in(reg) vscr,
+            v = in(reg) value as u32,
+            pm = out(reg) _,
+            t = out(reg) _,
+            options(nostack),
+        );
+    }
 }
 
 pub(crate) fn apply(config: &Config, clocks: &Clocks) {
@@ -65,24 +105,41 @@ pub(crate) fn apply(config: &Config, clocks: &Clocks) {
     sysc.mococr().write_value(sysc_regs::Mococr(0));
     if sysc.sckscr().read().0 != CKSEL_MOCO {
         sysc.sckscr().write_value(sysc_regs::Sckscr(CKSEL_MOCO));
-        while sysc.sckscr().read().0 != CKSEL_MOCO {}
+        wait_for("the switch to MOCO", || sysc.sckscr().read().0 == CKSEL_MOCO);
     }
     if sysc.pllcr().read().0 & 1 == 0 {
         sysc.pllcr().write_value(sysc_regs::Pllcr(1));
-        while sysc.oscsf().read().0 & OSCSF_PLLSF != 0 {}
+        wait_for("PLL1 to stop", || sysc.oscsf().read().0 & OSCSF_PLLSF == 0);
     }
 
-    // 3. Main oscillator.
+    // 3. Main oscillator. A MOSC that is already running and stable with the wanted settings is
+    //    kept: something else (PLL2, for USB) may be running from it, and MOSTP = 1 is
+    //    prohibited while PLL2 uses MOSC or while MOSC is still stabilizing (MOSCCR description).
     if let Some(mosc) = config.mosc {
-        if sysc.mosccr().read().0 & 1 == 0 {
-            // Running already: MOMCR and MOSCWTCR may only change while it is stopped.
-            sysc.mosccr().write_value(sysc_regs::Mosccr(1));
-            while sysc.oscsf().read().0 & OSCSF_MOSCSF != 0 {}
+        let running = sysc.mosccr().read().0 & 1 == 0;
+        let settings_match = sysc.momcr().read().0 == momcr(mosc.0) && sysc.moscwtcr().read().0 == MOSCWTCR;
+        if running {
+            wait_for("MOSC to stabilize", || sysc.oscsf().read().0 & OSCSF_MOSCSF != 0);
         }
-        sysc.momcr().write_value(sysc_regs::Momcr(momcr(mosc.0)));
-        sysc.moscwtcr().write_value(sysc_regs::Moscwtcr(MOSCWTCR));
-        sysc.mosccr().write_value(sysc_regs::Mosccr(0));
-        while sysc.oscsf().read().0 & OSCSF_MOSCSF == 0 {}
+        if !(running && settings_match) {
+            if running {
+                // MOMCR and MOSCWTCR may only change while MOSC is stopped; a PLL2 fed from MOSC
+                // has to stop first.
+                let pll2_on_mosc = sysc.pll2cr().read().0 & 1 == 0 && sysc.pll2ccr().read().0 & (1 << 4) == 0;
+                if pll2_on_mosc {
+                    sysc.pll2cr().write_value(sysc_regs::Pll2cr(1));
+                    wait_for("PLL2 to stop", || sysc.oscsf().read().0 & OSCSF_PLL2SF == 0);
+                }
+                sysc.mosccr().write_value(sysc_regs::Mosccr(1));
+                wait_for("MOSCCR write", || sysc.mosccr().read().0 & 1 == 1);
+                wait_for("MOSC to stop", || sysc.oscsf().read().0 & OSCSF_MOSCSF == 0);
+            }
+            sysc.momcr().write_value(sysc_regs::Momcr(momcr(mosc.0)));
+            sysc.moscwtcr().write_value(sysc_regs::Moscwtcr(MOSCWTCR));
+            sysc.mosccr().write_value(sysc_regs::Mosccr(0));
+            wait_for("MOSCCR write", || sysc.mosccr().read().0 & 1 == 0);
+            wait_for("MOSC to stabilize", || sysc.oscsf().read().0 & OSCSF_MOSCSF != 0);
+        }
     }
 
     // 4. Memory waits for the target clocks: SRAM wait above ICLK 125 MHz, MRAM frequencies.
@@ -108,6 +165,8 @@ pub(crate) fn apply(config: &Config, clocks: &Clocks) {
     //    from here until the switch is done, and on chip version A so are MSCR's
     //    ICACTIVE/DCACTIVE.
     let mut cp = unsafe { cortex_m::Peripherals::steal() };
+    let icache_was_on = cortex_m::peripheral::SCB::icache_enabled();
+    let dcache_was_on = cortex_m::peripheral::SCB::dcache_enabled();
     cp.SCB.disable_dcache(&mut cp.CPUID);
     cp.SCB.disable_icache();
     // Safety: MCUVER is a read-only byte in the device information area.
@@ -130,8 +189,8 @@ pub(crate) fn apply(config: &Config, clocks: &Clocks) {
         VoltageScale::Vscr2 => 2,
     };
     if sysc.vscr().read().0 & 0x07 != vscm {
-        sysc.vscr().write_value(sysc_regs::Vscr(vscm));
-        while sysc.vscr().read().0 & VSCR_VSCMTSF != 0 {}
+        // Safety: VSCR is SYSC's byte register at 0x014; PRCR is unlocked above.
+        unsafe { set_vscr_without_tcm(sysc.vscr().as_ptr() as *mut u8, vscm) };
     }
 
     // 6. PLL1, from the main oscillator (PLSRCSEL = 0).
@@ -141,7 +200,7 @@ pub(crate) fn apply(config: &Config, clocks: &Clocks) {
         let pllccr2 = pll.p.bits() as u16 | (pll.q.bits() as u16) << 4 | (pll.r.bits() as u16) << 8;
         sysc.pllccr2().write_value(sysc_regs::Pllccr2(pllccr2));
         sysc.pllcr().write_value(sysc_regs::Pllcr(0));
-        while sysc.oscsf().read().0 & OSCSF_PLLSF == 0 {}
+        wait_for("PLL1 to lock", || sysc.oscsf().read().0 & OSCSF_PLLSF != 0);
     }
 
     // 7. Dividers. SCKDIVCR2 bits 11:8 must equal MRICK (15:12).
@@ -171,19 +230,26 @@ pub(crate) fn apply(config: &Config, clocks: &Clocks) {
 
     // 8. Switch, then wait 30 µs for the new clock to settle.
     sysc.sckscr().write_value(sysc_regs::Sckscr(config.sys.bits()));
-    while sysc.sckscr().read().0 != config.sys.bits() {}
+    wait_for("the system clock switch", || {
+        sysc.sckscr().read().0 == config.sys.bits()
+    });
     cortex_m::asm::delay(30 * mhz_ceil(clocks.cpu0.0));
 
-    // 9. Lock, then turn the caches on.
+    // 9. Lock, then put the caches back as they were: cache policy belongs to the application
+    //    (and to the DMA drivers that need coherence), not to clock bring-up.
     sysc.prcr_s().write_value(sysc_regs::PrcrS(PRCR_LOCK));
     if let Some(v) = mscr_saved {
         // Safety: restores the MSCR value read above.
         unsafe {
-            MSCR.write_volatile(v | MSCR_ICACTIVE | MSCR_DCACTIVE);
+            MSCR.write_volatile(v);
             cortex_m::asm::dsb();
             cortex_m::asm::isb();
         }
     }
-    cp.SCB.enable_icache();
-    cp.SCB.enable_dcache(&mut cp.CPUID);
+    if icache_was_on {
+        cp.SCB.enable_icache();
+    }
+    if dcache_was_on {
+        cp.SCB.enable_dcache(&mut cp.CPUID);
+    }
 }

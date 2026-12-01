@@ -340,6 +340,9 @@ pub enum ConfigError {
     MixedDivisions,
     /// The system clock (or PLL1) source isn't configured.
     NoSource,
+    /// Clocks `a` and `b` break a frequency ratio rule: `a` must be an integer multiple of `b`
+    /// (`a:b = N:1`), `a` must be at least `b`, or (MRICLK:MRPCLK) the ratio is above 5.
+    BadRatio { a: &'static str, b: &'static str },
 }
 
 const MHZ: u64 = 1_000_000;
@@ -361,6 +364,63 @@ pub(crate) fn pll1_vco(mosc: Hertz, pll: &Pll) -> Result<u64, ConfigError> {
         return Err(ConfigError::VcoOutOfRange);
     }
     Ok(vco)
+}
+
+/// The divider ratio rules (User's Manual, clock generation circuit: SCKDIVCR notes 1–7,
+/// SCKDIVCR2 notes 1–3, and the "Restrictions on setting clock frequency" note; MRAM: MRCFREQ).
+/// All clocks share one source, so the rules are checked on the divisors.
+fn check_ratios(d: &Dividers) -> Result<(), ConfigError> {
+    let n = |c: ClkDiv| c.divisor();
+    // a:b = N:1 — a's divisor divides b's.
+    let n_to_1 = |a: (&'static str, ClkDiv), b: (&'static str, ClkDiv)| {
+        if n(b.1) % n(a.1) == 0 {
+            Ok(())
+        } else {
+            Err(ConfigError::BadRatio { a: a.0, b: b.0 })
+        }
+    };
+    // a:b = N:1 or 1:N.
+    let either = |a: (&'static str, ClkDiv), b: (&'static str, ClkDiv)| {
+        n_to_1(a, b)
+            .or_else(|_| n_to_1(b, a))
+            .map_err(|_| ConfigError::BadRatio { a: a.0, b: b.0 })
+    };
+    let cpu0 = ("cpu0", d.cpu0);
+    let cpu1 = ("cpu1", d.cpu1);
+    let iclk = ("iclk", d.iclk);
+    let mriclk = ("mriclk", d.mriclk);
+    let mrpclk = ("mrpclk", d.mrpclk);
+    let pclka = ("pclka", d.pclka);
+    let pclkb = ("pclkb", d.pclkb);
+    let pclkd = ("pclkd", d.pclkd);
+
+    n_to_1(cpu0, iclk)?;
+    n_to_1(cpu1, iclk)?;
+    n_to_1(mriclk, iclk)?;
+    n_to_1(cpu0, mriclk)?;
+    n_to_1(cpu1, mriclk)?;
+    n_to_1(iclk, mrpclk)?;
+    n_to_1(iclk, ("bclk", d.bclk))?;
+    n_to_1(iclk, pclka)?;
+    n_to_1(iclk, pclkb)?;
+    either(iclk, ("pclkc", d.pclkc))?;
+    either(iclk, pclkd)?;
+    either(iclk, ("pclke", d.pclke))?;
+    // PCLKD >= PCLKA >= PCLKB.
+    if n(d.pclkd) > n(d.pclka) {
+        return Err(ConfigError::BadRatio { a: pclkd.0, b: pclka.0 });
+    }
+    if n(d.pclka) > n(d.pclkb) {
+        return Err(ConfigError::BadRatio { a: pclka.0, b: pclkb.0 });
+    }
+    // Code MRAM : extra MRAM frequency at most 5.
+    if n(d.mrpclk) > 5 * n(d.mriclk) {
+        return Err(ConfigError::BadRatio {
+            a: mriclk.0,
+            b: mrpclk.0,
+        });
+    }
+    Ok(())
 }
 
 /// Work out the clock tree for `config`, or say why it's impossible. Touches no registers.
@@ -431,6 +491,7 @@ pub fn plan(config: &Config) -> Result<Clocks, ConfigError> {
             return Err(ConfigError::ClockTooFast { clock, hz: hz.0 });
         }
     }
+    check_ratios(&config.div)?;
 
     Ok(clocks)
 }
@@ -496,6 +557,56 @@ mod tests {
         assert!(matches!(
             plan(&cfg),
             Err(ConfigError::ClockTooFast { clock: "iclk", .. })
+        ));
+    }
+
+    // Ratio rules (User's Manual, SCKDIVCR / SCKDIVCR2 notes; MRAM, MRCFREQ): the hardware
+    // ignores a divider write that breaks them, so `plan` must refuse first.
+
+    #[test]
+    fn rejects_iclk_slower_than_pclka() {
+        let mut cfg = Config::default();
+        cfg.div.iclk = ClkDiv::Div4; // ICLK 2 MHz : PCLKA 8 MHz = 1:4
+        cfg.div.mrpclk = ClkDiv::Div4;
+        cfg.div.bclk = ClkDiv::Div4;
+        assert!(matches!(
+            plan(&cfg),
+            Err(ConfigError::BadRatio { a: "iclk", b: "pclka" })
+        ));
+    }
+
+    #[test]
+    fn rejects_cpu0_slower_than_iclk() {
+        let mut cfg = Config::pll_1ghz(Hertz::mhz(24));
+        cfg.div.cpu0 = ClkDiv::Div8;
+        cfg.div.cpu1 = ClkDiv::Div8;
+        cfg.div.mriclk = ClkDiv::Div8;
+        assert!(matches!(
+            plan(&cfg),
+            Err(ConfigError::BadRatio { a: "cpu0", b: "iclk" })
+        ));
+    }
+
+    #[test]
+    fn rejects_mriclk_over_5x_mrpclk() {
+        let mut cfg = Config::pll_1ghz(Hertz::mhz(24));
+        cfg.div.mrpclk = ClkDiv::Div64; // MRICLK 250 MHz : MRPCLK 15.6 MHz = 16
+        assert!(matches!(
+            plan(&cfg),
+            Err(ConfigError::BadRatio {
+                a: "mriclk",
+                b: "mrpclk"
+            })
+        ));
+    }
+
+    #[test]
+    fn rejects_pclka_faster_than_pclkd() {
+        let mut cfg = Config::pll_1ghz(Hertz::mhz(24));
+        cfg.div.pclkd = ClkDiv::Div16; // PCLKD 62.5 MHz < PCLKA 125 MHz
+        assert!(matches!(
+            plan(&cfg),
+            Err(ConfigError::BadRatio { a: "pclkd", b: "pclka" })
         ));
     }
 }

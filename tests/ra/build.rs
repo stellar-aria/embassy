@@ -12,4 +12,6 @@ fn main() {
     println!("cargo:rustc-link-arg-bins=--nmagic");
     println!("cargo:rustc-link-arg-bins=-Tlink_ram.x");
     println!("cargo:rustc-link-arg-bins=-Tdefmt.x");
+    // clocks_dtcm_stack: stack at the top of the M85's DTCM (0x2000_0000, 128 KB).
+    println!("cargo:rustc-link-arg-bin=clocks_dtcm_stack=--defsym=_stack_start=0x20020000");
 }

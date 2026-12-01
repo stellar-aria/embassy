@@ -8,7 +8,7 @@ Only the RA8M2 (`r7ka8m2jf` feature), on its Cortex-M85, running Secure:
 
 - **Clocks** (`rcc`): a checked clock plan (`rcc::plan`, host-tested against the group A limits) and the bring-up
   sequence from the User's Manual, up to `rcc::Config::pll_1ghz`: CPUCLK0 at 1 GHz from a 24 MHz crystal. The caches
-  are on after `init`.
+  are left as `init` found them.
 - **GPIO** (`gpio`): `Output`, `Input` and `Flex` over the PORT and PFS registers, with `embedded-hal` 1.0 traits.
 - **Interrupts** (`interrupt`): ICU event → NVIC slot binding (IELSRn).
 - **Time** (`time-driver-gpt320`): an `embassy-time` driver on GPT320 at 62.5 MHz. It needs PCLKD at 250 MHz, as
@@ -41,7 +41,8 @@ description in `tests/ra` (see `tests/ra/README.md`):
 
 ```sh
 cd ../tests/ra
-for t in hello clocks clocks_from_running_pll clocks_with_caches_on gpio pfs_relocked timer alarm_across_wrap; do
+for t in hello clocks clocks_from_running_pll clocks_from_running_pll2 clocks_with_caches_on clocks_dtcm_stack \
+         gpio pfs_relocked timer alarm_across_wrap half_and_wrap; do
     cargo run --release --bin $t || break
 done
 ```
