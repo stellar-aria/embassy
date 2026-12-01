@@ -62,6 +62,7 @@ impl Drive {
 }
 
 // PmnPFS fields.
+const PFS_PDR: u32 = 1 << 2;
 const PFS_PCR: u32 = 1 << 4;
 const PFS_NCODR: u32 = 1 << 6;
 const PFS_DSCR_SHIFT: u32 = 10;
@@ -187,18 +188,11 @@ impl<'d> Flex<'d> {
     }
 
     fn set_direction(&mut self, output: bool) {
-        let block = self.pin.block();
-        let bit = self.pin.bit();
-        // PCNTR1 holds the whole port's directions; the other core may own pins on it.
-        crate::shared::with_register_lock(|| {
-            block.pcntr1().modify(|r| {
-                if output {
-                    r.0 |= bit;
-                } else {
-                    r.0 &= !bit;
-                }
-            });
-        });
+        // Through the pin's own PmnPFS.PDR, not PCNTR1: PCNTR1 also holds every other pin's
+        // direction and output level on the port, and the other core may own and drive those
+        // (a read-modify-write of it undoes their PCNTR3 set/reset writes).
+        let (port, pin) = self.pin.port_pin();
+        modify_pfs(port, pin, |v| if output { v | PFS_PDR } else { v & !PFS_PDR });
     }
 
     /// Make the pin an input.

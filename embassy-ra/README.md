@@ -31,11 +31,13 @@ Both images must:
 
 - define a `SHARED` memory region at the same address and link with `-Tembassy-ra-shared.x` (in the HAL's build
   output), which places the HAL's shared state there;
+- keep the M33's S-Cache off (it would cache the shared state; the HAL panics if it finds it on);
 - leave IPC semaphore 0 to the HAL. It is the cross-core lock for the shared state and for the registers both cores
   write (PFS/PWPR, a port's PCNTR1, MSTPCRx, INTSELR).
 
 **The runtime claim** (`claim`): both `init`s hand out every singleton, and drivers claim what they use when they are
-created: pins, the time driver's timer, IEL slots (per core), DMA channels (from the DMA drivers, later). A claim the
+created: pins, the time driver's timer, IEL slots (per core), ICU events (an event interrupts one core, so binding it
+claims it), DMA channels (from the DMA drivers, later). A claim the
 other core holds makes the constructor panic, naming the owner; `claim::try_claim` asks without panicking. Dropping a
 driver releases its claims.
 

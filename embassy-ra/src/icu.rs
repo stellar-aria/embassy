@@ -35,16 +35,36 @@ impl Event {
 const IELSR_IR: u32 = 1 << 16;
 const IELSR_IELS: u32 = 0x3FF;
 
-/// Route `event` to NVIC slot `slot` of the current core, claiming the slot. Does not enable the
-/// slot in the NVIC. Panics if the slot is already bound on this core.
+/// Route `event` to NVIC slot `slot` of the current core, claiming both the slot and the event.
+/// Does not enable the slot in the NVIC. Panics with the [`ClaimError`](crate::claim::ClaimError)
+/// if either is taken (see [`try_bind`]).
+pub fn bind(slot: Iel, event: Event) {
+    if let Err(e) = try_bind(slot, event) {
+        panic!("embassy-ra: {:?} is owned by {:?}", e.resource, e.owner);
+    }
+}
+
+/// Route `event` to NVIC slot `slot` of the current core, or say who holds the event or slot.
 ///
 /// Two settings make the route: ICU_COMMON.INTSELRp sends the event's interrupt to CPU0 (bit 0)
 /// or CPU1 (bit 1) (User's Manual 14.2.22; a few per-CPU events such as IPC ignore it), and this
-/// core's IELSRn selects the event for the slot. INTSELR is shared by the cores, so its bit is
-/// changed under the HAL's cross-core lock. Binding an event on one core takes it away from the
-/// other.
-pub fn bind(slot: Iel, event: Event) {
-    crate::claim::claim_or_panic(crate::claim::Resource::Iel(slot as u8));
+/// core's IELSRn selects the event for the slot. Because the event can only interrupt one core,
+/// it is claimed: an event bound on the other core is refused, never rerouted from under it.
+/// INTSELR is shared by the cores, so its bit is changed under the HAL's cross-core lock.
+pub fn try_bind(slot: Iel, event: Event) -> Result<(), crate::claim::ClaimError> {
+    use crate::claim::{Resource, release, try_claim};
+    let ev = Resource::Event(event.0);
+    // IPC events are per CPU (each core's ICU sees its own); the other core binds them too.
+    let per_cpu = matches!(event.0, 88 | 89 | 91 | 92 | 101);
+    if !per_cpu {
+        try_claim(ev)?;
+    }
+    if let Err(e) = try_claim(Resource::Iel(slot as u8)) {
+        if !per_cpu {
+            release(ev);
+        }
+        return Err(e);
+    }
     let n = event.0 as usize;
     let reg = pac::ICU_COMMON.intselr(n / 32);
     let bit = 1u32 << (n % 32);
@@ -59,6 +79,7 @@ pub fn bind(slot: Iel, event: Event) {
         })
     });
     pac::ICU.ielsr(slot as usize).write_value(event.0 as u32 & IELSR_IELS);
+    Ok(())
 }
 
 /// Clear the slot's IR flag, as every handler must before returning (14.5.1). The read-back

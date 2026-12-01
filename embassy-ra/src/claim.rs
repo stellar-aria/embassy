@@ -14,6 +14,8 @@ use crate::cpu::Core;
 pub const PORTS: u8 = 14;
 /// DMAC channels.
 pub const DMA_CHANNELS: u8 = 8;
+/// ICU event numbers (IELSRn.IELS is 10 bits).
+pub const EVENTS: u16 = 1024;
 pub use crate::PERIPHERAL_COUNT;
 
 /// Something a core can own.
@@ -28,6 +30,9 @@ pub enum Resource {
     Iel(u8),
     /// A DMAC channel, 0–7.
     DmaChannel(u8),
+    /// An ICU event (Table 14.5). Its interrupt goes to one core (ICU_COMMON.INTSELR), so a core
+    /// that binds it owns it.
+    Event(u16),
 }
 
 /// A resource the other core (or this core, through another driver) already owns.
@@ -51,6 +56,7 @@ pub struct ClaimTable {
     peripherals: [u8; PERIPHERAL_COUNT],
     pins: [u8; PORTS as usize * 16],
     dma: [u8; DMA_CHANNELS as usize],
+    events: [u8; EVENTS as usize],
     /// IEL slot bitmaps, one per core.
     iel: [[u32; 3]; 2],
 }
@@ -61,6 +67,7 @@ impl ClaimTable {
             peripherals: [FREE; PERIPHERAL_COUNT],
             pins: [FREE; PORTS as usize * 16],
             dma: [FREE; DMA_CHANNELS as usize],
+            events: [FREE; EVENTS as usize],
             iel: [[0; 3]; 2],
         }
     }
@@ -74,6 +81,7 @@ impl ClaimTable {
                 &mut self.pins[port as usize * 16 + pin as usize]
             }
             Resource::DmaChannel(c) => &mut self.dma[c as usize],
+            Resource::Event(e) => &mut self.events[e as usize],
             Resource::Iel(_) => unreachable!(),
         }
     }
@@ -144,6 +152,10 @@ pub fn release(r: Resource) {
 // Host builds compile the drivers for the plan and claim-table tests, but never run them.
 #[cfg(test)]
 pub(crate) fn claim_or_panic(_r: Resource) {
+    unimplemented!("claims need the target")
+}
+#[cfg(test)]
+pub fn try_claim(_r: Resource) -> Result<(), ClaimError> {
     unimplemented!("claims need the target")
 }
 #[cfg(test)]
@@ -221,6 +233,19 @@ mod tests {
     }
 
     #[test]
+    fn events_are_chip_wide() {
+        let mut t = ClaimTable::new();
+        assert_eq!(t.claim(Resource::Event(0x187), Cpu0), Ok(()));
+        assert_eq!(
+            t.claim(Resource::Event(0x187), Cpu1),
+            Err(ClaimError {
+                resource: Resource::Event(0x187),
+                owner: Cpu0
+            })
+        );
+    }
+
+    #[test]
     fn every_resource_round_trips() {
         let mut all = std::vec::Vec::new();
         all.extend((0..PERIPHERAL_COUNT as u16).map(Resource::Peripheral));
@@ -229,6 +254,7 @@ mod tests {
         }
         all.extend((0..96).map(Resource::Iel));
         all.extend((0..DMA_CHANNELS).map(Resource::DmaChannel));
+        all.extend((0..EVENTS).map(Resource::Event));
         let mut t = ClaimTable::new();
         for r in all {
             assert_eq!(t.claim(r, Cpu0), Ok(()), "{r:?}");

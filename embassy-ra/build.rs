@@ -19,8 +19,10 @@ const HAL_OWNED: &[&str] = &[
     "port_v2",
 ];
 
-/// Bump when `SharedState`'s layout changes.
+/// Bump when `SharedState`'s layout changes in a way its sources below don't show.
 const SHARED_LAYOUT_VERSION: &str = "shared-v1";
+/// Files defining the types in the shared state (`SharedState`, `ClaimTable`, `Clocks`, `Hertz`).
+const SHARED_LAYOUT_SOURCES: &[&str] = &["src/shared.rs", "src/claim.rs", "src/rcc/plan.rs", "src/time.rs"];
 
 /// FNV-1a, 32 bit.
 struct Fnv(u32);
@@ -105,6 +107,12 @@ fn main() {
     h.str(METADATA.name);
     h.str(env!("CARGO_PKG_VERSION"));
     h.str(SHARED_LAYOUT_VERSION);
+    // The source of every type in the shared state: two images of the same version but different
+    // revisions disagree here if any of them changed.
+    for f in SHARED_LAYOUT_SOURCES {
+        println!("cargo:rerun-if-changed={f}");
+        h.str(&fs::read_to_string(f).unwrap_or_else(|e| panic!("reading {f}: {e}")));
+    }
     for p in METADATA.peripherals {
         h.str(p.name);
     }

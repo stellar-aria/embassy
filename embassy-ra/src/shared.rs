@@ -107,8 +107,28 @@ mod runtime {
         flush();
     }
 
+    // CACHE.SCACTL (User's Manual 2.16.3.12): ENS, the M33's S-Cache enable. The S-Cache covers
+    // 0x2000_0000-0xDFFF_FFFF, SHARED included, and is whole-cache maintained only.
+    const SCACTL: usize = 0x40;
+    const SCACTL_ENS: u32 = 1 << 0;
+
+    /// The shared state is read and written uncached on the M33: with its S-Cache on, the M33
+    /// would see a stale claim table. Refuse rather than share through it. Checked before the
+    /// semaphore is taken, so the panic doesn't leave the lock held.
+    fn assert_m33_uncached() {
+        if crate::cpu::Core::current() == crate::cpu::Core::Cpu1 {
+            // Safety: SCACTL is a 32-bit register of the CACHE block.
+            let scactl = unsafe { ((pac::CACHE.as_ptr() as usize + SCACTL) as *const u32).read_volatile() };
+            assert!(
+                scactl & SCACTL_ENS == 0,
+                "embassy-ra: the M33 S-Cache must stay off (it caches the shared state)"
+            );
+        }
+    }
+
     /// Check the state a primary left, for `init_secondary`.
     pub(crate) fn attach() -> Result<(), SharedError> {
+        assert_m33_uncached();
         dcache_op(false, true);
         // Safety: read-only; any bit pattern is a valid SharedState (plain integers).
         unsafe { (*ptr()).check(crate::LAYOUT_HASH) }
@@ -128,11 +148,16 @@ mod runtime {
     /// neither the other core nor an interrupt on this one is in a `with_lock` at the same time.
     /// Every HAL read-modify-write of a register both cores can write goes through here too.
     pub(crate) fn with_lock<R>(f: impl FnOnce(&mut SharedState) -> R) -> R {
+        assert_m33_uncached();
         critical_section::with(|_| {
             let sem = pac::IPC.ipcsem(HAL_SEMAPHORE);
             while sem.read().0 & 1 != 0 {
                 core::hint::spin_loop();
             }
+            // Acquire: no access to the shared state may be done (by the compiler or the core)
+            // before the semaphore read that took the lock. The asm barrier is also a compiler
+            // fence; the release side has its own dsb.
+            cortex_m::asm::dmb();
             dcache_op(false, true);
             // Safety: we hold the semaphore and this core's critical section.
             let r = f(unsafe { &mut *ptr() });
