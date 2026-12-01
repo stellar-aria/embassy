@@ -53,3 +53,15 @@ unstable-pac = []
 #! ## Chip selection
 ## RA8M2, 1 MB MRAM (EK-RA8M2, Rose)
 r7ka8m2jf = ["renesas-ra-metapac/r7ka8m2jf"]
+
+#! ## Package (optional)
+#! Without one, every port pin of the chip gets a singleton. With one, only the pins that package
+#! bonds out do (RA8M2 datasheet, Table 1.16). Both cores' images must use the same one.
+## 289-pin BGA (part numbers ending AC, e.g. the EK-RA8M2's R7KA8M2JFLCAC).
+pkg-bga289 = []
+## 224-pin BGA (...AB).
+pkg-bga224 = []
+## 169-pin BGA (...AM).
+pkg-bga169 = []
+## 176-pin HLQFP (...HC).
+pkg-hlqfp176 = []

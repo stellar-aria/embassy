@@ -61,7 +61,18 @@ fn main() {
         }
         singletons.push(p.name.to_string());
     }
-    for pin in METADATA.pins {
+    // Pins: all of the chip's, or with a package feature (`pkg-bga169`, ...) only the ones that
+    // package bonds out (from the datasheet's pin list, in the metadata).
+    let package = METADATA
+        .packages
+        .iter()
+        .find(|p| env::var_os(format!("CARGO_FEATURE_PKG_{}", p.name.to_uppercase())).is_some());
+    let pins: Vec<_> = METADATA
+        .pins
+        .iter()
+        .filter(|pin| package.is_none_or(|p| p.pins.contains(&pin.name)))
+        .collect();
+    for pin in &pins {
         singletons.push(pin.name.to_string());
     }
 
@@ -84,7 +95,7 @@ fn main() {
         "#[allow(unused_macros)]\nmacro_rules! foreach_pin {{ ($m:ident) => {{"
     )
     .unwrap();
-    for pin in METADATA.pins {
+    for pin in &pins {
         writeln!(g, "    $m!({}, {}, {});", pin.name, pin.port, pin.pin).unwrap();
     }
     writeln!(g, "}} }}").unwrap();
