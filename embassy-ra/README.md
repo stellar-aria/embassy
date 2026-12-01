@@ -50,7 +50,8 @@ Only the RA8M2 (`r7ka8m2jf` feature), on both cores, running Secure:
   `Config::frequency` (up to 1 MHz) that meets its mode's SCL timing, from PCLKB. A NACK, a lost arbitration or a
   stuck bus (the hardware timeout) ends a transfer with an error and a stop condition, resetting the module if the
   bus doesn't free; `Config::pullup` turns on the pins' (weak) internal pull-ups. On the EK-RA8M2, IIC1 (P512/P511)
-  goes to Pmod 1 and Grove 2.
+  goes to Pmod 1 and Grove 2, and to on-board parts: a PI4IOE5V6408 I/O expander at 0x43 (which `i2c_device` reads)
+  and a GreenPAK at 0x20 (answering 0x20–0x23).
 - **ELC software events** (`elc::software_event(n)`): `icu::Event::ELC_SWEVT0`/`ELC_SWEVT1`, for starting a DTC or DMA
   transfer from software.
 
@@ -112,7 +113,7 @@ for t in hello clocks clocks_from_running_pll clocks_from_running_pll2 clocks_wi
          dma_memcpy dma_memcpy_dcache dma_memcpy_neighbour dma_recreate dma_dtcm dma_event dma_cancel \
          dma_chunk_events dma_event_claim dtc_swevt dtc_two peripherals_take ipc_recreate \
          spi_loopback spi_modes spi_rate spi_pins spi_dma spi_dma_cancel spi_dma_neighbour \
-         adc_diag adc_vref adc_temp adc_pin adc_async i2c_nack i2c_stuck i2c_pins i2c_async; do
+         adc_diag adc_vref adc_temp adc_pin adc_async i2c_nack i2c_stuck i2c_pins i2c_async i2c_device; do
     cargo run --release --bin $t || break
 done
 for t in dual_hello dual_start dual_claim dual_claim_dcache dual_rmw_race dual_time dual_ipc dual_ipc_overflow \

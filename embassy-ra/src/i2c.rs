@@ -16,6 +16,7 @@ use core::task::Poll;
 use embassy_hal_internal::Peri;
 use embassy_hal_internal::drop::OnDrop;
 use embassy_sync::waitqueue::AtomicWaker;
+use embedded_hal_1::i2c::Operation;
 
 use crate::claim::Resource;
 use crate::gpio::{Drive, GroupMismatch, PeripheralPin, check_groups};
@@ -66,8 +67,16 @@ impl embedded_hal_1::i2c::Error for Error {
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub struct Config {
-    /// The fastest bus speed wanted (at most 1 MHz): the driver takes the fastest rate at or
-    /// below it that meets its mode's SCL timing ([`I2c::frequency`] reports it).
+    /// The fastest bus speed wanted: the driver takes the fastest rate at or below it that meets
+    /// its mode's SCL timing ([`I2c::frequency`] reports it). At most 1 MHz on the `_A` pins and
+    /// 400 kHz on the others (Fast-mode Plus is `_A`-only, 39.2.6); at least the slowest setting
+    /// (PCLKB / 128 / 68, about 7.2 kHz under `pll_1ghz`).
+    ///
+    /// The hardware timeout that ends a transfer on a stuck bus is 65 536 / IICφ: about 33.6 ms at
+    /// 100 kHz, 8.4 ms at 400 kHz and 2.1 ms at 1 MHz under `pll_1ghz`. It counts any SCL low
+    /// time, a device's clock stretching included, and, in async mode, the time the IIC holds SCL
+    /// while the executor is busy elsewhere: transfers that stretch (or wait) longer than that
+    /// end with `Error::Timeout`.
     pub frequency: Hertz,
     /// Turn on the pins' internal pull-ups (weak: for short buses and tests; real buses want
     /// external pull-ups).
@@ -155,6 +164,16 @@ pub(crate) struct BitRate {
     pub fast_plus: bool,
 }
 
+/// The fastest rate the pins allow: Fast-mode Plus (1 MHz) only on the `_A` pins (39.2.6 note 1),
+/// 400 kHz otherwise.
+pub(crate) fn max_rate(group: Option<char>) -> Hertz {
+    if group == Some('A') {
+        Hertz::mhz(1)
+    } else {
+        Hertz::khz(400)
+    }
+}
+
 /// SCL low and high minimums in ns per mode (I²C-bus specification UM10204, which 39.2.16 refers
 /// to): Standard (≤ 100 kHz), Fast (≤ 400 kHz), Fast-mode Plus (≤ 1 MHz).
 fn scl_minimums(rate: u32) -> (u64, u64) {
@@ -167,7 +186,11 @@ fn scl_minimums(rate: u32) -> (u64, u64) {
 
 /// The fastest setting at or below `want` (clamped to 1 MHz) whose SCL low and high times meet the
 /// mode's minimums, with SCLE = 1, NFE = 1 and one filter stage: SCL low = (BRL + c) / IICφ and high
-/// = (BRH + c) / IICφ, c = 4 for CKS = 0 and 3 otherwise (39.2.16 formulas (3), (5)).
+/// = (BRH + c) / IICφ, c = 4 for CKS = 0 and 3 otherwise (39.2.16 formulas (3), (5)); BRL and BRH
+/// both above the one filter stage (39.2.15, 39.2.16). Of the CKS values giving the same rate, the
+/// largest: the hardware timeout is 65 536 IICφ cycles (39.12.1), so the longest wins. A `want`
+/// below the slowest setting (CKS 7, BRL = BRH = 31; about 7.2 kHz from PCLKB 62.5 MHz) gets the
+/// slowest.
 pub(crate) fn bit_rate(pclkb: Hertz, want: Hertz) -> BitRate {
     let want = want.0.clamp(1, 1_000_000);
     let (min_low, min_high) = scl_minimums(want);
@@ -184,13 +207,13 @@ pub(crate) fn bit_rate(pclkb: Hertz, want: Hertz) -> BitRate {
         if low + high < total {
             high = total - low;
         }
-        low = low.max(c);
+        low = low.max(2 + c);
         let (brl, brh) = (low - c, high - c);
         if brl > 31 || brh > 31 || brh < 2 {
             continue;
         }
         let actual = Hertz((f / (low + high)) as u32);
-        if actual.0 <= want && best.is_none_or(|b| actual.0 > b.actual.0) {
+        if actual.0 <= want && best.is_none_or(|b| actual.0 >= b.actual.0) {
             best = Some(BitRate {
                 cks,
                 brh: brh as u8,
@@ -200,7 +223,13 @@ pub(crate) fn bit_rate(pclkb: Hertz, want: Hertz) -> BitRate {
             });
         }
     }
-    best.unwrap_or_else(|| panic!("embassy-ra: no I2C bit rate for {} Hz from PCLKB {} Hz", want, pclkb.0))
+    best.unwrap_or(BitRate {
+        cks: 7,
+        brh: 31,
+        brl: 31,
+        actual: Hertz(((pclkb.0 >> 7) as u64 / (31 + 3) / 2) as u32),
+        fast_plus: false,
+    })
 }
 
 /// [`crate::gpio::check_groups`], for the hardware tests.
@@ -295,7 +324,7 @@ pub struct I2c<'d, M: DriverMode> {
     polling: bool,
     /// Async mode's slots and the events bound to them: RXI, TXI, TEI, EEI.
     irqs: Option<[(crate::pac::Interrupt, Event); 4]>,
-    _pins: [PeripheralPin<'d>; 2],
+    _pins: [Option<PeripheralPin<'d>>; 2],
     _mode: PhantomData<(&'d (), M)>,
 }
 
@@ -347,8 +376,11 @@ macro_rules! handler {
 
         impl<T: Instance, I: Interrupt> Handler<I> for $name<T> {
             unsafe fn on_interrupt() {
-                icu::clear(I::IRQ);
+                // Mask the source and read ICIER back before clearing IR, so a still-asserted
+                // event doesn't raise the slot again (39.14 note).
                 modify_icier(T::regs(), |v| v & !($mask));
+                let _ = T::regs().icier().read();
+                icu::clear(I::IRQ);
                 WAKERS[T::INDEX].wake();
             }
         }
@@ -465,18 +497,15 @@ fn abort_guard(r: pac::iic::Iic, rate: BitRate) -> OnDrop<impl FnOnce()> {
         r.icier().write_value(pac::iic::regs::Icier(0));
         let cr2 = r.iccr2().read().0;
         let mut stopped = false;
-        if cr2 & ICCR2_MST != 0 {
-            r.icsr2().write_value(pac::iic::regs::Icsr2(!ICSR2_STOP));
-            r.iccr2().write_value(pac::iic::regs::Iccr2(ICCR2_SP));
-            if cr2 & ICCR2_TRS == 0 {
-                let _ = r.icdrr().read();
-            }
-            stopped = (0..POLLS).any(|_| {
-                let s = r.icsr2().read().0;
-                s & (ICSR2_STOP | ICSR2_TMOF) != 0
-            }) && r.icsr2().read().0 & ICSR2_TMOF == 0;
+        // A start or restart still pending (ST/RS) can't be stopped: only the reset below ends
+        // it. As master: a stop, with the device NACKed off the bus first in receive mode.
+        if cr2 & (ICCR2_ST | ICCR2_RS) == 0 && cr2 & ICCR2_MST != 0 {
+            request_stop(r, cr2 & ICCR2_TRS == 0, false);
+            stopped = poll_stop(r).is_ok();
         }
-        if !stopped && r.iccr2().read().0 & ICCR2_BBSY != 0 || r.icsr2().read().0 & ICSR2_TMOF != 0 {
+        // Anything not ended by our own stop condition: reset the module, so no request or held
+        // line of ours is left behind.
+        if !stopped {
             init_regs(r, rate);
         }
         r.icmr3().write_value(pac::iic::regs::Icmr3(ICMR3_ACKWP));
@@ -484,6 +513,46 @@ fn abort_guard(r: pac::iic::Iic, rate: BitRate) -> OnDrop<impl FnOnce()> {
         r.icsr2()
             .write_value(pac::iic::regs::Icsr2(!(ICSR2_NACKF | ICSR2_STOP)));
     })
+}
+
+/// Request a stop condition as master. In receive mode (`receiving`) the device has been ACKed and
+/// may be driving the next byte's first bit, so it is NACKed off the bus first: ACKBT, one more
+/// byte clocked (if the last one is waiting in ICDRR) and NACKed, then SP before its read (Fig
+/// 39.10 step 7). `nacked`: the address was NACKed (NACKE suspended the transfer): SP and a dummy
+/// read only (Fig 39.10).
+fn request_stop(r: pac::iic::Iic, receiving: bool, nacked: bool) {
+    if receiving && !nacked {
+        r.icmr3().write_value(pac::iic::regs::Icmr3(ICMR3_WAIT | ICMR3_ACKWP));
+        r.icmr3()
+            .write_value(pac::iic::regs::Icmr3(ICMR3_WAIT | ICMR3_ACKWP | ICMR3_ACKBT));
+        if r.icsr2().read().0 & ICSR2_RDRF != 0 {
+            let _ = r.icdrr().read();
+        }
+        let _ = (0..POLLS).any(|_| r.icsr2().read().0 & (ICSR2_RDRF | ICSR2_TMOF) != 0);
+    }
+    r.icsr2().write_value(pac::iic::regs::Icsr2(!ICSR2_STOP));
+    r.iccr2().write_value(pac::iic::regs::Iccr2(ICCR2_SP));
+    if receiving {
+        let _ = r.icdrr().read();
+    }
+}
+
+/// Poll (bounded by the hardware timeout) for the stop condition: `Err` with what ended it
+/// otherwise.
+fn poll_stop(r: pac::iic::Iic) -> Result<(), Error> {
+    for _ in 0..POLLS {
+        let s = r.icsr2().read().0;
+        if s & ICSR2_STOP != 0 {
+            return Ok(());
+        }
+        if s & ICSR2_TMOF != 0 {
+            return Err(Error::Timeout);
+        }
+        if s & ICSR2_AL != 0 {
+            return Err(Error::ArbitrationLost);
+        }
+    }
+    Err(Error::Timeout)
 }
 
 /// The initial settings (39.3.2): pins inactive, IIC reset, internal reset, the registers, release.
@@ -524,9 +593,10 @@ impl<'d, M: DriverMode> I2c<'d, M> {
         }
         crate::claim::claim_or_panic(Resource::Peripheral(T::CLAIM));
         let (sp, dp) = (scl.psel(), sda.psel());
+        let want = Hertz(config.frequency.0.min(max_rate(scl.group()).0));
         let pins = [
-            PeripheralPin::new_with_pull(scl, sp, Drive::Low, config.pullup),
-            PeripheralPin::new_with_pull(sda, dp, Drive::Low, config.pullup),
+            Some(PeripheralPin::new_with_pull(scl, sp, Drive::Low, config.pullup)),
+            Some(PeripheralPin::new_with_pull(sda, dp, Drive::Low, config.pullup)),
         ];
         crate::shared::modify_mstp(crate::shared::MstpReg::B, |v| v & !(1 << T::MSTPB));
         let this = Self {
@@ -534,7 +604,7 @@ impl<'d, M: DriverMode> I2c<'d, M> {
             index: T::INDEX,
             claim: T::CLAIM,
             mstpb: T::MSTPB,
-            rate: bit_rate(pclkb(), config.frequency),
+            rate: bit_rate(pclkb(), want),
             polling: true,
             irqs: None,
             _pins: pins,
@@ -602,17 +672,30 @@ impl<'d, M: DriverMode> I2c<'d, M> {
     }
 
     /// Wait for the bus to be free for up to 10 byte times, then request a start condition.
+    ///
+    /// BBSY stays set for the bus-free time after a stop, so it is polled in 1 µs steps. If it stays
+    /// set while both lines are idle high (a start with no stop: a glitch, a device reset part way),
+    /// the module is reset once to clear it.
     fn start(&mut self) -> Result<(), Error> {
         let r = self.regs;
-        let byte_cycles = (cpu_hz() as u64 * 9 / self.rate.actual.0 as u64) as u32;
-        if (0..10).all(|_| {
-            let busy = r.iccr2().read().0 & ICCR2_BBSY != 0;
-            if busy {
-                cortex_m::asm::delay(byte_cycles);
+        let us = (10 * 9 * 1_000_000 / self.rate.actual.0).max(1);
+        let step = (cpu_hz() / 1_000_000).max(1);
+        let free = || {
+            (0..us).any(|_| {
+                let free = r.iccr2().read().0 & ICCR2_BBSY == 0;
+                if !free {
+                    cortex_m::asm::delay(step);
+                }
+                free
+            })
+        };
+        if !free() {
+            if r.iccr1().read().0 & 0b11 != 0b11 || {
+                init_regs(r, self.rate);
+                !free()
+            } {
+                return Err(Error::BusBusy);
             }
-            busy
-        }) {
-            return Err(Error::BusBusy);
         }
         self.clear(0x7F);
         r.iccr2().write_value(pac::iic::regs::Iccr2(ICCR2_ST));
@@ -626,31 +709,26 @@ impl<'d, M: DriverMode> I2c<'d, M> {
         let r = self.regs;
         let cr2 = r.iccr2().read().0;
         let mut stopped = false;
-        if cr2 & ICCR2_MST != 0 {
-            r.icsr2().write_value(pac::iic::regs::Icsr2(!ICSR2_STOP));
-            r.iccr2().write_value(pac::iic::regs::Iccr2(ICCR2_SP));
-            if cr2 & ICCR2_TRS == 0 {
-                let _ = r.icdrr().read();
-            }
-            stopped = self.wait_stop().await;
+        if cr2 & (ICCR2_ST | ICCR2_RS) == 0 && cr2 & ICCR2_MST != 0 {
+            request_stop(r, cr2 & ICCR2_TRS == 0, matches!(e, Error::Nack(NackSource::Address)));
+            stopped = self.wait_stop().await.is_ok();
         }
-        if !stopped && r.iccr2().read().0 & ICCR2_BBSY != 0 || self.icsr2() & ICSR2_TMOF != 0 {
+        if !stopped {
             init_regs(r, self.rate);
         }
         self.finish_flags();
         e
     }
 
-    /// Wait (bounded by the hardware timeout) for the stop condition; false if it didn't come.
-    async fn wait_stop(&self) -> bool {
+    /// Wait (bounded by the hardware timeout) for the stop condition; what ended it otherwise.
+    async fn wait_stop(&self) -> Result<(), Error> {
         match self.wait(ICSR2_STOP, false).await {
-            Ok(()) => true,
             // A NACK flag left from the transfer doesn't stop the stop condition.
             Err(Error::Nack(_)) => {
                 self.clear(ICSR2_NACKF);
-                self.wait(ICSR2_STOP, false).await.is_ok()
+                self.wait(ICSR2_STOP, false).await
             }
-            Err(_) => false,
+            r => r,
         }
     }
 
@@ -680,8 +758,8 @@ impl<'d, M: DriverMode> I2c<'d, M> {
     async fn stop(&mut self) -> Result<(), Error> {
         self.clear(ICSR2_STOP);
         self.regs.iccr2().write_value(pac::iic::regs::Iccr2(ICCR2_SP));
-        if !self.wait_stop().await {
-            return Err(self.fail(Error::Timeout).await);
+        if let Err(e) = self.wait_stop().await {
+            return Err(self.fail(e).await);
         }
         self.finish_flags();
         Ok(())
@@ -711,41 +789,56 @@ impl<'d, M: DriverMode> I2c<'d, M> {
             .write_value(pac::iic::regs::Icmr3(ICMR3_WAIT | ICMR3_ACKWP | ICMR3_ACKBT));
     }
 
-    /// The address byte (read) after a (re)start, then the bytes of `bufs` as one receive.
-    /// WAIT holds SCL after each byte until ICDRR is read. With `last`, the final byte is NACKed
-    /// (ACKBT set before it is clocked) and SP requested before it is read, and the stop awaited
-    /// (39.3.4, Fig 39.11); otherwise every byte is ACKed and the bus held for a restart.
-    async fn receive(&mut self, addr: u8, bufs: &mut [&mut [u8]], last: bool) -> Result<(), Error> {
+    /// The address byte (read) after a (re)start, then the bytes of every `Read` in `ops` as one
+    /// receive. WAIT holds SCL after each byte until ICDRR is read; the last byte is NACKed (ACKBT
+    /// set before it is clocked), as embedded-hal requires before a stop or a restart. With
+    /// `end_stop`, SP is requested before the last byte is read and the stop awaited (39.3.4, Fig
+    /// 39.11); otherwise RS is requested there, and the restart awaited (39.11.2).
+    async fn receive(&mut self, addr: u8, ops: &mut [Operation<'_>], end_stop: bool) -> Result<(), Error> {
         let r = self.regs;
         self.wait(ICSR2_TDRE, true).await?;
         r.icdrt().write_value(pac::iic::regs::Icdrt(addr << 1 | 1));
         self.wait(ICSR2_RDRF, true).await?;
-        let total: usize = bufs.iter().map(|b| b.len()).sum();
+        let total: usize = ops
+            .iter()
+            .map(|o| if let Operation::Read(b) = o { b.len() } else { 0 })
+            .sum();
         r.icmr3().write_value(pac::iic::regs::Icmr3(ICMR3_WAIT));
-        if last && total == 1 {
+        if total == 1 {
             self.nack_next();
         }
         let _ = r.icdrr().read(); // dummy read: starts the first byte
         let mut k = 0;
-        for buf in bufs.iter_mut() {
+        for op in ops.iter_mut() {
+            let Operation::Read(buf) = op else { continue };
             for byte in buf.iter_mut() {
                 self.wait(ICSR2_RDRF, false).await?;
-                if last && k + 2 == total {
+                if k + 2 == total {
                     self.nack_next();
                 }
-                if last && k + 1 == total {
-                    r.icsr2().write_value(pac::iic::regs::Icsr2(!ICSR2_STOP));
-                    r.iccr2().write_value(pac::iic::regs::Iccr2(ICCR2_SP));
+                if k + 1 == total {
+                    if end_stop {
+                        self.clear(ICSR2_STOP);
+                        r.iccr2().write_value(pac::iic::regs::Iccr2(ICCR2_SP));
+                    } else {
+                        self.clear(ICSR2_START);
+                        r.iccr2().write_value(pac::iic::regs::Iccr2(ICCR2_RS));
+                    }
                 }
                 *byte = r.icdrr().read().0;
                 k += 1;
             }
         }
-        if last {
-            if !self.wait_stop().await {
-                return Err(Error::Timeout);
-            }
+        if end_stop {
+            self.wait_stop().await?;
             self.finish_flags();
+        } else {
+            self.wait(ICSR2_START, true).await?;
+            if !(0..POLLS).any(|_| r.iccr2().read().0 & ICCR2_RS == 0) {
+                panic!("embassy-ra: I2C restart stuck");
+            }
+            r.icmr3().write_value(pac::iic::regs::Icmr3(ICMR3_ACKWP));
+            r.icmr3().write_value(pac::iic::regs::Icmr3(0));
         }
         Ok(())
     }
@@ -769,7 +862,7 @@ impl<'d, M: DriverMode> I2c<'d, M> {
             return Err(Error::ZeroLengthRead);
         }
         self.start()?;
-        match self.receive(addr, &mut [buf], true).await {
+        match self.receive(addr, &mut [Operation::Read(buf)], true).await {
             Ok(()) => Ok(()),
             Err(e) => Err(self.fail(e).await),
         }
@@ -785,7 +878,7 @@ impl<'d, M: DriverMode> I2c<'d, M> {
             self.send_bytes(bytes).await?;
             self.wait(ICSR2_TEND, false).await?;
             self.restart().await?;
-            self.receive(addr, &mut [buf], true).await
+            self.receive(addr, &mut [Operation::Read(buf)], true).await
         }
         .await;
         match r {
@@ -796,12 +889,7 @@ impl<'d, M: DriverMode> I2c<'d, M> {
 
     /// A start, the operations with a restart where the direction changes (consecutive
     /// same-direction operations run as one), and a stop.
-    async fn transaction_outer(
-        &mut self,
-        addr: u8,
-        ops: &mut [embedded_hal_1::i2c::Operation<'_>],
-    ) -> Result<(), Error> {
-        use embedded_hal_1::i2c::Operation;
+    async fn transaction_outer(&mut self, addr: u8, ops: &mut [Operation<'_>]) -> Result<(), Error> {
         if ops.iter().any(|o| matches!(o, Operation::Read(b) if b.is_empty())) {
             return Err(Error::ZeroLengthRead);
         }
@@ -815,16 +903,14 @@ impl<'d, M: DriverMode> I2c<'d, M> {
         }
     }
 
-    async fn transaction_inner(
-        &mut self,
-        addr: u8,
-        ops: &mut [embedded_hal_1::i2c::Operation<'_>],
-    ) -> Result<(), Error> {
-        use embedded_hal_1::i2c::Operation;
+    async fn transaction_inner(&mut self, addr: u8, ops: &mut [Operation<'_>]) -> Result<(), Error> {
         let n = ops.len();
         let mut i = 0;
+        // A read run ends with its own restart (before its last byte is read); a write run needs
+        // one before the next operation.
+        let mut restart_due = false;
         while i < n {
-            if i != 0 {
+            if restart_due {
                 self.restart().await?;
             }
             if matches!(ops[i], Operation::Write(_)) {
@@ -838,24 +924,14 @@ impl<'d, M: DriverMode> I2c<'d, M> {
                 if i == n {
                     return self.stop().await;
                 }
+                restart_due = true;
             } else {
                 let start = i;
                 while i < n && matches!(ops[i], Operation::Read(_)) {
                     i += 1;
                 }
-                // At most 4 read buffers in a row as one receive (embedded-hal operations are
-                // rarely more); a longer run panics.
-                let mut bufs: [&mut [u8]; 4] = [&mut [], &mut [], &mut [], &mut []];
-                assert!(
-                    i - start <= 4,
-                    "embassy-ra: more than 4 consecutive I2C reads in a transaction"
-                );
-                for (slot, op) in bufs.iter_mut().zip(ops[start..i].iter_mut()) {
-                    if let Operation::Read(b) = op {
-                        *slot = b;
-                    }
-                }
-                self.receive(addr, &mut bufs[..i - start], i == n).await?;
+                self.receive(addr, &mut ops[start..i], i == n).await?;
+                restart_due = false;
             }
         }
         Ok(())
@@ -906,6 +982,9 @@ impl<M: DriverMode> Drop for I2c<'_, M> {
         r.iccr1().write_value(pac::iic::regs::Iccr1(0));
         crate::shared::modify_mstp(crate::shared::MstpReg::B, |v| v | (1 << self.mstpb));
         // The pins go back to their reset state (PeripheralPin's drop), then the channel is free.
+        for p in &mut self._pins {
+            *p = None;
+        }
         crate::claim::release_own(Resource::Peripheral(self.claim));
     }
 }
@@ -976,7 +1055,7 @@ mod tests {
         let (lo, hi) = times(b, pclkb);
         assert!(b.actual.0 <= want, "{want}: {:?}", b);
         assert!(lo >= min_low && hi >= min_high, "{want}: low {lo} high {hi} {:?}", b);
-        assert!(b.brl <= 31 && b.brh <= 31 && b.brh >= 2, "{:?}", b);
+        assert!(b.brl <= 31 && b.brh <= 31 && b.brh >= 2 && b.brl >= 2, "{:?}", b);
         let f = (pclkb.0 >> b.cks) as u64;
         let c = if b.cks == 0 { 4 } else { 3 };
         assert_eq!(b.actual.0 as u64, f / (b.brl as u64 + b.brh as u64 + 2 * c));
@@ -1017,6 +1096,35 @@ mod tests {
                 assert!(b.actual.0 <= want, "{pclkb:?} {want}: {:?}", b);
             }
         }
+    }
+
+    #[test]
+    fn bit_rate_longest_timeout() {
+        // Of the CKS values giving the same rate, the largest (the hardware timeout is 65536 IICφ
+        // cycles): at 100 kHz, CKS 5 (33.6 ms) rather than CKS 4 (16.8 ms).
+        assert_eq!(bit_rate(PCLKB, Hertz::khz(100)).cks, 5);
+    }
+
+    #[test]
+    fn bit_rate_brl_minimum() {
+        // BRL > nf as well as BRH (39.2.15): a slow PCLKB at a high rate.
+        let b = bit_rate(Hertz::mhz(4), Hertz::mhz(1));
+        assert!(b.brl >= 2 && b.brh >= 2, "{:?}", b);
+    }
+
+    #[test]
+    fn bit_rate_slowest() {
+        // Below the slowest setting: the slowest (CKS 7, BRL = BRH = 31), not a panic.
+        let b = bit_rate(PCLKB, Hertz::khz(1));
+        assert_eq!((b.cks, b.brl, b.brh), (7, 31, 31));
+    }
+
+    #[test]
+    fn fast_plus_needs_group_a() {
+        // Fm+ is only on the _A pins (39.2.6 note 1).
+        assert_eq!(super::max_rate(Some('A')), Hertz::mhz(1));
+        assert_eq!(super::max_rate(Some('B')), Hertz::khz(400));
+        assert_eq!(super::max_rate(None), Hertz::khz(400));
     }
 
     #[test]

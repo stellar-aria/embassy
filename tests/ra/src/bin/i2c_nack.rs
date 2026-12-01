@@ -30,6 +30,13 @@ async fn main(_spawner: Spawner) {
     let ns = embassy_ra_tests::cycles().wrapping_sub(c0);
     defmt::info!("NACK in {=u32} ns", ns);
     defmt::assert!(ns < 1_000_000, "{} ns", ns);
+    // Back to back: the second start waits only out the bus-free time, not a byte time.
+    let c0 = embassy_ra_tests::cycles();
+    defmt::assert_eq!(i2c.blocking_write(0x55, &[]), NACK);
+    defmt::assert_eq!(i2c.blocking_write(0x55, &[]), NACK);
+    let ns2 = embassy_ra_tests::cycles().wrapping_sub(c0);
+    defmt::info!("two probes in {=u32} ns", ns2);
+    defmt::assert!(ns2 < 2 * ns + 30_000, "{} ns for two (one: {} ns)", ns2, ns);
     defmt::assert_eq!(i2c.blocking_read(0x55, &mut [0; 2]), NACK);
     defmt::assert_eq!(i2c.blocking_write_read(0x55, &[1], &mut [0; 2]), NACK);
     defmt::assert_eq!(i2c.blocking_write(0x55, &[]), NACK);
