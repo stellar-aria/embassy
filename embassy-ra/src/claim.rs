@@ -5,8 +5,9 @@
 //! other core has it, Embassy's convention for misuse) and release it when dropped. The table
 //! lives in the shared state, under the HAL's cross-core lock.
 //!
-//! IEL slots are per core (each core has its own ICU), so both cores can hold `Iel(0)`. Everything
-//! else is one resource for the chip.
+//! IEL slots and DMA channels are per core (each core has its own ICU and DMAC, User's Manual
+//! 14.2 and 17.2), so both cores can hold `Iel(0)` or `DmaChannel(0)`. Everything else is one
+//! resource for the chip.
 
 use crate::cpu::Core;
 
@@ -28,7 +29,7 @@ pub enum Resource {
     Pin { port: u8, pin: u8 },
     /// One of the current core's NVIC slots, IEL0–IEL95.
     Iel(u8),
-    /// A DMAC channel, 0–7.
+    /// One of the current core's DMAC channels, 0–7.
     DmaChannel(u8),
     /// An ICU event (Table 14.5). Its interrupt goes to one core (ICU_COMMON.INTSELR), so a core
     /// that binds it owns it.
@@ -55,7 +56,8 @@ const fn owner_code(c: Core) -> u8 {
 pub struct ClaimTable {
     peripherals: [u8; PERIPHERAL_COUNT],
     pins: [u8; PORTS as usize * 16],
-    dma: [u8; DMA_CHANNELS as usize],
+    /// DMA channel bitmaps, one per core.
+    dma: [u32; 2],
     events: [u8; EVENTS as usize],
     /// IEL slot bitmaps, one per core.
     iel: [[u32; 3]; 2],
@@ -66,7 +68,7 @@ impl ClaimTable {
         Self {
             peripherals: [FREE; PERIPHERAL_COUNT],
             pins: [FREE; PORTS as usize * 16],
-            dma: [FREE; DMA_CHANNELS as usize],
+            dma: [0; 2],
             events: [FREE; EVENTS as usize],
             iel: [[0; 3]; 2],
         }
@@ -80,18 +82,29 @@ impl ClaimTable {
                 assert!(port < PORTS && pin < 16, "no such pin");
                 &mut self.pins[port as usize * 16 + pin as usize]
             }
-            Resource::DmaChannel(c) => &mut self.dma[c as usize],
             Resource::Event(e) => &mut self.events[e as usize],
-            Resource::Iel(_) => unreachable!(),
+            Resource::Iel(_) | Resource::DmaChannel(_) => unreachable!(),
+        }
+    }
+
+    /// The bitmap word and bit of a per-core resource, or None for a chip-wide one.
+    fn per_core(&mut self, r: Resource, core: Core) -> Option<(&mut u32, u32)> {
+        match r {
+            Resource::Iel(n) => {
+                assert!(n < 96, "no such IEL slot");
+                Some((&mut self.iel[core as usize][n as usize / 32], 1 << (n % 32)))
+            }
+            Resource::DmaChannel(c) => {
+                assert!(c < DMA_CHANNELS, "no such DMA channel");
+                Some((&mut self.dma[core as usize], 1 << c))
+            }
+            _ => None,
         }
     }
 
     /// Record `core` as the owner of `r`, or say who owns it.
     pub fn claim(&mut self, r: Resource, core: Core) -> Result<(), ClaimError> {
-        if let Resource::Iel(n) = r {
-            assert!(n < 96, "no such IEL slot");
-            let word = &mut self.iel[core as usize][n as usize / 32];
-            let bit = 1 << (n % 32);
+        if let Some((word, bit)) = self.per_core(r, core) {
             if *word & bit != 0 {
                 return Err(ClaimError {
                     resource: r,
@@ -116,8 +129,8 @@ impl ClaimTable {
 
     /// Release `r` if `core` owns it; otherwise do nothing.
     pub fn release(&mut self, r: Resource, core: Core) {
-        if let Resource::Iel(n) = r {
-            self.iel[core as usize][n as usize / 32] &= !(1 << (n % 32));
+        if let Some((word, bit)) = self.per_core(r, core) {
+            *word &= !bit;
             return;
         }
         let s = self.slot(r);
@@ -220,11 +233,13 @@ mod tests {
     }
 
     #[test]
-    fn dma_channels_are_shared() {
+    fn dma_channels_are_per_core() {
+        // Each core has its own DMAC (User's Manual 17.2): channel 3 is a different channel on each.
         let mut t = ClaimTable::new();
         assert_eq!(t.claim(Resource::DmaChannel(3), Cpu0), Ok(()));
+        assert_eq!(t.claim(Resource::DmaChannel(3), Cpu1), Ok(()));
         assert_eq!(
-            t.claim(Resource::DmaChannel(3), Cpu1),
+            t.claim(Resource::DmaChannel(3), Cpu0),
             Err(ClaimError {
                 resource: Resource::DmaChannel(3),
                 owner: Cpu0
@@ -260,7 +275,7 @@ mod tests {
             assert_eq!(t.claim(r, Cpu0), Ok(()), "{r:?}");
             t.release(r, Cpu0);
             assert_eq!(t.claim(r, Cpu1), Ok(()), "{r:?}");
-            if !matches!(r, Resource::Iel(_)) {
+            if !matches!(r, Resource::Iel(_) | Resource::DmaChannel(_)) {
                 assert_eq!(
                     t.claim(r, Cpu0),
                     Err(ClaimError {

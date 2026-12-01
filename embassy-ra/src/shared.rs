@@ -197,7 +197,6 @@ pub enum MstpReg {
 
 /// Read-modify-write a module stop register. Both cores write these, so every HAL write goes
 /// through here.
-#[cfg(not(test))]
 pub fn modify_mstp(reg: MstpReg, f: impl FnOnce(u32) -> u32) {
     let mstp = crate::pac::MSTP;
     let r = match reg {

@@ -25,6 +25,7 @@ include!(concat!(env!("OUT_DIR"), "/_generated.rs"));
 
 pub mod claim;
 pub mod cpu;
+pub mod dma;
 pub mod gpio;
 pub mod icu;
 pub mod ipc;

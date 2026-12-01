@@ -16,6 +16,11 @@ Only the RA8M2 (`r7ka8m2jf` feature), on both cores, running Secure:
   (`time-driver-gpt321`, for the M33). It needs PCLKD at 250 MHz, as `pll_1ghz` gives, and takes slots `IEL0`..`IEL2` of
   its core.
 - **IPC** (`ipc`): signals 0–7 and 32-bit words through the message FIFO, both ways, async.
+- **DMA** (`dma`): each core has its own 8-channel DMAC, so `DMAC00`..`DMAC07` are this core's channels on either
+  core. `Dma::new(p.DMAC00, Irqs)` takes a channel and its completion slot (`IELn => dma::InterruptHandler`);
+  `memcpy`, and event-paced `read`/`write` (unsafe: raw register pointers) are async. Dropping a transfer stops the
+  channel. With the M85 D-cache on, sources are cleaned and destinations invalidated around each transfer; don't write
+  bytes that share a cache line with a DMA destination while it runs.
 
 ## Two cores
 
