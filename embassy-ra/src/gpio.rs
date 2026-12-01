@@ -63,6 +63,22 @@ impl Drive {
 
 // PmnPFS fields.
 const PFS_PDR: u32 = 1 << 2;
+const PFS_EOFR_MASK: u32 = 0b11 << 12;
+const PFS_ISEL: u32 = 1 << 14;
+const PFS_ASEL: u32 = 1 << 15;
+
+/// PmnPFS's value after reset (User's Manual 20.2.5, note 1): 0 except for these pins.
+pub(crate) const fn pfs_reset_value(port: u8, pin: u8) -> u32 {
+    match (port, pin) {
+        (2, 1) => 0x0000_0010,
+        (2, 8) => 0x0001_0010,
+        (2, 9) => 0x0001_0400,
+        (2, 10) => 0x0001_0410,
+        (2, 11) => 0x0001_0010,
+        (8, 14) | (8, 15) => 0x1301_0000,
+        _ => 0,
+    }
+}
 const PFS_PCR: u32 = 1 << 4;
 const PFS_NCODR: u32 = 1 << 6;
 const PFS_DSCR_SHIFT: u32 = 10;
@@ -181,7 +197,11 @@ impl<'d> Flex<'d> {
         let pin: Peri<'d, AnyPin> = pin.into();
         let (port, n) = pin.port_pin();
         crate::claim::claim_or_panic(crate::claim::Resource::Pin { port, pin: n });
-        modify_pfs(port, n, |v| v & !(PFS_PMR | PFS_PSEL_MASK));
+        // Plain digital I/O, whatever a previous program left: no peripheral function, no analog
+        // input, no IRQ input, no event output.
+        modify_pfs(port, n, |v| {
+            v & !(PFS_PMR | PFS_PSEL_MASK | PFS_ASEL | PFS_ISEL | PFS_EOFR_MASK)
+        });
         let mut flex = Self { pin };
         flex.set_as_input(Pull::None);
         flex
@@ -290,13 +310,13 @@ impl<'d> Flex<'d> {
 }
 
 impl Drop for Flex<'_> {
-    /// Return the pin to its reset state: input, no pull-up, low drive, general I/O.
+    /// Return the pin to its reset state (an input for most pins; the documented reset function
+    /// for P201, P208–P211, P814 and P815).
     fn drop(&mut self) {
         self.set_direction(false);
         let (port, pin) = self.pin.port_pin();
-        modify_pfs(port, pin, |v| {
-            v & !(PFS_PCR | PFS_NCODR | PFS_DSCR_MASK | PFS_PMR | PFS_PSEL_MASK)
-        });
+        // The PDR bit (2) mirrors the port's direction; keep it as set_direction left it.
+        modify_pfs(port, pin, |v| (v & PFS_PDR) | pfs_reset_value(port, pin));
         crate::claim::release(crate::claim::Resource::Pin { port, pin });
     }
 }
@@ -451,5 +471,17 @@ mod eh1 {
         fn is_set_low(&mut self) -> Result<bool, Infallible> {
             Ok(Output::is_set_low(self))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn pfs_reset_values() {
+        use super::pfs_reset_value as r;
+        assert_eq!(r(2, 1), 0x0000_0010);
+        assert_eq!(r(2, 10), 0x0001_0410);
+        assert_eq!(r(8, 15), 0x1301_0000);
+        assert_eq!(r(6, 0), 0);
     }
 }

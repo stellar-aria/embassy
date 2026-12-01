@@ -92,18 +92,62 @@ impl PllOutDiv {
     }
 }
 
+/// PLL1 output divider for the Q and R outputs (PLLCCR2.PLODIVQ/PLODIVR): a different set from P's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum PllQrDiv {
+    Div1_5,
+    Div2,
+    Div3,
+    Div4,
+    Div5,
+    Div6,
+    Div8,
+    Div9,
+}
+
+impl PllQrDiv {
+    /// The divisor × 2 (so 1.5 is exact).
+    pub(crate) const fn twice_divisor(self) -> u64 {
+        match self {
+            Self::Div1_5 => 3,
+            Self::Div2 => 4,
+            Self::Div3 => 6,
+            Self::Div4 => 8,
+            Self::Div5 => 10,
+            Self::Div6 => 12,
+            Self::Div8 => 16,
+            Self::Div9 => 18,
+        }
+    }
+    /// PLLCCR2.PLODIVQ/R: the divisor minus one for 2..9, and 9 for 1.5.
+    pub(crate) const fn bits(self) -> u8 {
+        match self {
+            Self::Div1_5 => 9,
+            Self::Div2 => 1,
+            Self::Div3 => 2,
+            Self::Div4 => 3,
+            Self::Div5 => 4,
+            Self::Div6 => 5,
+            Self::Div8 => 7,
+            Self::Div9 => 8,
+        }
+    }
+}
+
 /// PLL1 configuration. VCO = MOSC / `div` × (`mul` + `frac`); the P output (PLL1P) can feed the
 /// system clock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Pll {
     pub div: PllDiv,
-    /// Integer multiplier, 26..=512 in practice (PLLCCR.PLLMUL holds `mul - 1`).
+    /// Integer multiplier, 40..=300 (Table 9.1; PLLCCR.PLLMUL holds `mul - 1`). Out-of-range values
+    /// always put the VCO out of range, so [`plan`] reports them as `VcoOutOfRange`.
     pub mul: u16,
     pub frac: PllFrac,
     pub p: PllOutDiv,
-    pub q: PllOutDiv,
-    pub r: PllOutDiv,
+    pub q: PllQrDiv,
+    pub r: PllQrDiv,
 }
 
 /// System clock source (SCKSCR.CKSEL).
@@ -285,8 +329,8 @@ impl Config {
                 mul: 250,
                 frac: PllFrac::None,
                 p: PllOutDiv::Div2,
-                q: PllOutDiv::Div6,
-                r: PllOutDiv::Div6,
+                q: PllQrDiv::Div6,
+                r: PllQrDiv::Div6,
             }),
             sys: SysClkSrc::Pll1P,
             div: Dividers {
@@ -342,6 +386,8 @@ pub enum ConfigError {
     MixedDivisions,
     /// The system clock (or PLL1) source isn't configured.
     NoSource,
+    /// The main oscillator frequency is outside 8–48 MHz.
+    MoscOutOfRange,
     /// Clocks `a` and `b` break a frequency ratio rule: `a` must be an integer multiple of `b`
     /// (`a:b = N:1`), `a` must be at least `b`, or (MRICLK:MRPCLK) the ratio is above 5.
     BadRatio { a: &'static str, b: &'static str },
@@ -353,6 +399,12 @@ const VCO_MAX: u64 = 2400 * MHZ;
 const PLL_IN_MIN: u64 = 8 * MHZ;
 const PLL_IN_MAX: u64 = 24 * MHZ;
 const PLL1P_MAX: u64 = 1000 * MHZ;
+/// PLL1 Q and R outputs (Table 9.1): up to 1200 MHz. (Their 106.6 MHz floor is VCO / 9 at the
+/// lowest VCO, so it can't be broken.)
+const PLL1QR_MAX: u64 = 1200 * MHZ;
+/// Main oscillator range (Table 9.1).
+const MOSC_MIN: u64 = 8 * MHZ;
+const MOSC_MAX: u64 = 48 * MHZ;
 const CPU0_MAX_VSCR2: u32 = 600_000_000;
 
 /// The PLL1 VCO frequency in Hz, checked.
@@ -427,6 +479,11 @@ fn check_ratios(d: &Dividers) -> Result<(), ConfigError> {
 
 /// Work out the clock tree for `config`, or say why it's impossible. Touches no registers.
 pub fn plan(config: &Config) -> Result<Clocks, ConfigError> {
+    if let Some(mosc) = config.mosc {
+        if !(MOSC_MIN..=MOSC_MAX).contains(&(mosc.0 as u64)) {
+            return Err(ConfigError::MoscOutOfRange);
+        }
+    }
     let sys: u64 = match config.sys {
         SysClkSrc::Moco => MOCO.0 as u64,
         SysClkSrc::Mosc => config.mosc.ok_or(ConfigError::NoSource)?.0 as u64,
@@ -442,9 +499,15 @@ pub fn plan(config: &Config) -> Result<Clocks, ConfigError> {
             p
         }
     };
-    // A PLL that is configured but not selected must still be valid.
+    // A PLL that is configured but not selected must still be valid, outputs included.
     if let (Some(mosc), Some(pll)) = (config.mosc, config.pll1) {
-        pll1_vco(mosc, &pll)?;
+        let vco = pll1_vco(mosc, &pll)?;
+        for (clock, div) in [("pll1q", pll.q), ("pll1r", pll.r)] {
+            let hz = vco * 2 / div.twice_divisor();
+            if hz > PLL1QR_MAX {
+                return Err(ConfigError::ClockTooFast { clock, hz: hz as u32 });
+            }
+        }
     } else if config.pll1.is_some() {
         return Err(ConfigError::NoSource);
     }
@@ -610,5 +673,35 @@ mod tests {
             plan(&cfg),
             Err(ConfigError::BadRatio { a: "pclkd", b: "pclka" })
         ));
+    }
+
+    #[test]
+    fn rejects_mosc_out_of_range() {
+        // The main oscillator runs from 8 to 48 MHz (Table 9.1).
+        let mut cfg = Config::default();
+        cfg.mosc = Some(Hertz::mhz(4));
+        cfg.sys = SysClkSrc::Mosc;
+        assert_eq!(plan(&cfg), Err(ConfigError::MoscOutOfRange));
+        cfg.mosc = Some(Hertz::mhz(50));
+        assert_eq!(plan(&cfg), Err(ConfigError::MoscOutOfRange));
+    }
+
+    #[test]
+    fn rejects_pll_q_over_1200() {
+        // PLL1Q and PLL1R run up to 1200 MHz (Table 9.1): 2 GHz / 1.5 is too fast.
+        let mut cfg = Config::pll_1ghz(Hertz::mhz(24));
+        cfg.pll1.as_mut().unwrap().q = PllQrDiv::Div1_5;
+        assert!(matches!(
+            plan(&cfg),
+            Err(ConfigError::ClockTooFast { clock: "pll1q", .. })
+        ));
+    }
+
+    #[test]
+    fn pll_q_r_dividers_encode() {
+        // PLLCCR2.PLODIVQ/R (9.2.x): divisor - 1 for 2..9, and 9 for 1.5.
+        assert_eq!(PllQrDiv::Div1_5.bits(), 9);
+        assert_eq!(PllQrDiv::Div5.bits(), 4);
+        assert_eq!(PllQrDiv::Div9.bits(), 8);
     }
 }

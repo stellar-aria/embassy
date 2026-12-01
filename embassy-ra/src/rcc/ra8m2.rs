@@ -102,7 +102,12 @@ pub(crate) fn apply(config: &Config, clocks: &Clocks) {
 
     // 2. Fall back to MOCO, so PLL1 and MOSC can be stopped and reprogrammed whatever the last
     //    program left running.
-    sysc.mococr().write_value(sysc_regs::Mococr(0));
+    if sysc.mococr().read().0 & 1 != 0 {
+        // A previous program stopped MOCO: start it and wait tMOCOWT (3.5 µs, Table 62.x) before
+        // switching to it. 4 000 cycles is at least 3.5 µs at any CPU clock up to 1 GHz.
+        sysc.mococr().write_value(sysc_regs::Mococr(0));
+        cortex_m::asm::delay(4_000);
+    }
     if sysc.sckscr().read().0 != CKSEL_MOCO {
         sysc.sckscr().write_value(sysc_regs::Sckscr(CKSEL_MOCO));
         wait_for("the switch to MOCO", || sysc.sckscr().read().0 == CKSEL_MOCO);

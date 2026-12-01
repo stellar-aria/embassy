@@ -99,16 +99,44 @@ pub mod time;
 pub mod time_driver;
 
 /// HAL configuration.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub struct Config {
     pub rcc: rcc::Config,
+    /// NVIC priority of the time driver's interrupts (IEL0..IEL2). The default, P0, is the highest.
+    pub time_interrupt_priority: interrupt::Priority,
 }
 
 impl Config {
     /// The default configuration with `rcc` replaced.
     pub const fn with_rcc(rcc: rcc::Config) -> Self {
-        Self { rcc }
+        Self {
+            rcc,
+            time_interrupt_priority: interrupt::Priority::P0,
+        }
+    }
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self::with_rcc(rcc::Config::default())
+    }
+}
+
+/// HAL configuration for the M33 ([`init_secondary_with`]). The clocks are the primary's.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub struct SecondaryConfig {
+    /// NVIC priority of the time driver's interrupts (IEL0..IEL2 of the M33). The default, P0, is
+    /// the highest.
+    pub time_interrupt_priority: interrupt::Priority,
+}
+
+impl Default for SecondaryConfig {
+    fn default() -> Self {
+        Self {
+            time_interrupt_priority: interrupt::Priority::P0,
+        }
     }
 }
 
@@ -127,7 +155,7 @@ pub fn init_primary(config: Config) -> Peripherals {
     let clocks = rcc::init(config.rcc);
     shared::init_primary(clocks);
     #[cfg(feature = "_time-driver")]
-    critical_section::with(time_driver::init);
+    critical_section::with(|cs| time_driver::init(cs, config.time_interrupt_priority));
     p
 }
 
@@ -140,6 +168,12 @@ pub fn init_primary(config: Config) -> Peripherals {
 /// from a different HAL or chip layout.
 #[cfg(not(test))]
 pub fn init_secondary() -> Peripherals {
+    init_secondary_with(SecondaryConfig::default())
+}
+
+/// [`init_secondary`] with a configuration.
+#[cfg(not(test))]
+pub fn init_secondary_with(config: SecondaryConfig) -> Peripherals {
     assert!(
         cpu::Core::current() == cpu::Core::Cpu1,
         "embassy-ra: init_secondary on the M85"
@@ -151,6 +185,6 @@ pub fn init_secondary() -> Peripherals {
         Err(shared::SharedError::LayoutMismatch) => panic!("embassy-ra: layout mismatch"),
     }
     #[cfg(feature = "_time-driver")]
-    critical_section::with(time_driver::init);
+    critical_section::with(|cs| time_driver::init(cs, config.time_interrupt_priority));
     p
 }

@@ -4,12 +4,12 @@
 //! The channel counts up over the full 32 bits at PCLKD / 4 = 62.5 MHz (GTCR.TPCS = GTCLK/4, GTCLK =
 //! PCLKD through the synchronous path). A `period` counter is kept beside it, the usual Embassy
 //! two-half-period scheme (as in `embassy-stm32`'s timer driver):
-//! - `period` goes up at overflow (counter wraps to 0; `GPT0_OVF` on `IEL0`) and at the half
-//!   (counter reaches 0x8000_0000; compare B, `GPT0_CCMPB` on `IEL1`);
+//! - `period` goes up at overflow (counter wraps to 0; the channel's `GPTn_OVF` on `IEL0`) and at
+//!   the half (counter reaches 0x8000_0000; compare B, `GPTn_CCMPB` on `IEL1`);
 //! - so the counter is in the lower half when `period` is even and the upper half when odd, and
 //!   `now()` can tell whether a period start raced its read.
 //!
-//! Compare A (`GPT0_CCMPA` on `IEL2`) is the alarm. Its NVIC slot is unmasked only when the alarm
+//! Compare A (`GPTn_CCMPA` on `IEL2`) is the alarm. The slots are the running core's own. Its NVIC slot is unmasked only when the alarm
 //! falls within the next 3/4 of a counter lap, so its 32-bit compare value is unambiguous.
 
 use core::cell::{Cell, RefCell};
@@ -97,8 +97,6 @@ struct AlarmState {
     timestamp: Cell<u64>,
 }
 
-unsafe impl Send for AlarmState {}
-
 pub(crate) struct GptDriver {
     period: AtomicU32,
     alarm: Mutex<CriticalSectionRawMutex, AlarmState>,
@@ -112,7 +110,7 @@ embassy_time_driver::time_driver_impl!(static DRIVER: GptDriver = GptDriver {
 });
 
 impl GptDriver {
-    fn init(&'static self, _cs: CriticalSection) {
+    fn init(&'static self, _cs: CriticalSection, priority: crate::interrupt::Priority) {
         let pclkd = crate::rcc::clocks().pclkd.0;
         if pclkd != PCLKD_HZ {
             panic!(
@@ -135,6 +133,11 @@ impl GptDriver {
         g.gtccrb().write_value(pac::gpt32::regs::Gtccrb(HALF_COUNTER));
         g.gtccra().write_value(pac::gpt32::regs::Gtccra(0));
         g.gtst().write_value(pac::gpt32::regs::Gtst(0));
+        // Only software (GTCR.CST) starts, stops and clears this counter: no hardware sources a
+        // previous program may have set (GTSSR/GTPSR/GTCSR, 22.2.5-22.2.7).
+        g.gtssr().write_value(pac::gpt32::regs::Gtssr(0));
+        g.gtpsr().write_value(pac::gpt32::regs::Gtpsr(0));
+        g.gtcsr().write_value(pac::gpt32::regs::Gtcsr(0));
 
         icu::bind(SLOT_OVF, CH.ovf);
         icu::bind(SLOT_HALF, CH.ccmpb);
@@ -142,6 +145,8 @@ impl GptDriver {
         for slot in [SLOT_OVF, SLOT_HALF, SLOT_ALARM] {
             icu::clear(slot);
             cortex_m::peripheral::NVIC::unpend(slot);
+            use crate::interrupt::InterruptExt;
+            slot.set_priority(priority);
         }
         // Safety: the handlers below are installed; no critical section relies on them masked.
         unsafe {
@@ -238,6 +243,12 @@ impl GptDriver {
         critical_section::with(|cs| {
             let g = gpt();
             g.gtcr().write_value(pac::gpt32::regs::Gtcr(GTCR_TPCS_DIV4));
+            // An overflow or half event already on its way through the ICU must land before its
+            // flags are cleared, or it would count a period a second time: the IELSR read-backs
+            // order the stop before the clears.
+            cortex_m::asm::dsb();
+            let _ = pac::ICU.ielsr(SLOT_OVF as usize).read();
+            let _ = pac::ICU.ielsr(SLOT_HALF as usize).read();
             let upper = (v >= HALF_COUNTER) as u32;
             let mut period = self.period.load(Ordering::Relaxed) + 1;
             if period & 1 != upper {
@@ -280,8 +291,8 @@ impl Driver for GptDriver {
     }
 }
 
-pub(crate) fn init(cs: CriticalSection) {
-    DRIVER.init(cs)
+pub(crate) fn init(cs: CriticalSection, priority: crate::interrupt::Priority) {
+    DRIVER.init(cs, priority)
 }
 
 /// Test support: set the timer's counter to `v` and re-sync the driver's period count to it.

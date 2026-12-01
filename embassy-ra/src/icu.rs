@@ -4,8 +4,8 @@
 //! event its IELSRn selects (RA8M2 User's Manual r01uh1066ej0130, 14.2.17). ICU0 and ICU1 share
 //! one address and each serves its own core, so code on the M85 programs the M85's slots.
 //!
-//! Version 1 allocates slots statically: the time driver takes `IEL0`..`IEL2`. A runtime claim
-//! across cores comes in milestone 2.
+//! Binding a slot claims it for the running core, and binding an event claims the event (its
+//! interrupt goes to one core). The time driver uses `IEL0`..`IEL2` of its core.
 
 use crate::pac;
 /// An NVIC slot, `IEL0`..`IEL95`.
