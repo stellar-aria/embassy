@@ -9,6 +9,9 @@ use core::marker::PhantomData;
 
 use embassy_hal_internal::Peri;
 
+use crate::dma::Dma;
+use crate::gpio::{Drive, GroupMismatch, PeripheralPin, check_groups};
+use crate::icu::Event;
 use crate::pac;
 use crate::time::Hertz;
 
@@ -197,6 +200,191 @@ macro_rules! impl_ssie_pin {
     };
 }
 foreach_ssie_pin!(impl_ssie_pin);
+
+// SSIFCR (46.2.3).
+const SSIFCR_RFRST: u32 = 1 << 0;
+const SSIFCR_TFRST: u32 = 1 << 1;
+const SSIFCR_RIE: u32 = 1 << 2;
+const SSIFCR_TIE: u32 = 1 << 3;
+const SSIFCR_SSIRST: u32 = 1 << 16;
+const SSIFCR_AUCKE: u32 = 1 << 31;
+// SSISR (46.2.2).
+const SSISR_IIRQ: u32 = 1 << 25;
+/// SSI0_SSITXI, SSI0_SSIRXI (Table 14.5).
+const EVENT_TXI: Event = Event(0x0B3);
+const EVENT_RXI: Event = Event(0x0B4);
+/// MSTPCRC.MSTPC8: SSIE0 (11.2).
+const MSTPC_SSIE0: u32 = 1 << 8;
+/// Polls before a wait on SSIE (reset release, idle) is declared stuck.
+const POLLS: u32 = 10_000_000;
+
+#[cfg(not(test))]
+fn pclkd() -> Hertz {
+    crate::rcc::clocks().pclkd
+}
+#[cfg(test)]
+fn pclkd() -> Hertz {
+    unreachable!("host tests construct no SSIE")
+}
+
+fn wait(what: &str, done: impl Fn() -> bool) {
+    if !(0..POLLS).any(|_| done()) {
+        panic!("embassy-ra: SSIE {} timed out", what);
+    }
+}
+
+/// SSIE0 as an I²S/TDM master, streaming both ways through DMA rings: `tx_ring` is sent round and
+/// round (zeros until written), `rx_ring` filled round and round.
+pub struct Ssie<'d> {
+    tx_dma: Dma<'d>,
+    rx_dma: Dma<'d>,
+    tx_ring: (*mut u32, usize),
+    rx_ring: (*mut u32, usize),
+    sample_rate: Hertz,
+    // Dropped after `drop` halts SSIE: the clock (needed until idle), then the pins.
+    _clock: AudioClock<'d>,
+    _pins: [PeripheralPin<'d>; 4],
+    _p: PhantomData<&'d mut [u32]>,
+}
+
+impl<'d> Ssie<'d> {
+    /// Start SSIE0 as master in `config`'s format at the closest achievable sample rate, its master
+    /// clock from GPT322 (GTIOC2A), with both rings running (46.6.1). The rings must be 32-byte
+    /// aligned, a multiple of 8 words, and at most 1024 words (one DMA repeat area).
+    ///
+    /// Panics if the pins come from different pin groups (20.6), the format or rate can't be had,
+    /// a ring is unsuitable, or the other core holds SSIE0, GPT322, a pin or a DMA event.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        _peri: Peri<'d, crate::peripherals::SSIE0>,
+        gpt: Peri<'d, crate::peripherals::GPT322>,
+        bck: Peri<'d, impl BckPin>,
+        lrck: Peri<'d, impl LrckPin>,
+        txd: Peri<'d, impl TxdPin>,
+        rxd: Peri<'d, impl RxdPin>,
+        mut tx_dma: Dma<'d>,
+        mut rx_dma: Dma<'d>,
+        tx_ring: &'d mut [u32],
+        rx_ring: &'d mut [u32],
+        config: Config,
+    ) -> Self {
+        let groups = [
+            ("BCK", bck.group()),
+            ("LRCK", lrck.group()),
+            ("TXD", txd.group()),
+            ("RXD", rxd.group()),
+        ];
+        if let Err(GroupMismatch { a, b }) = check_groups(&groups) {
+            panic!(
+                "embassy-ra: SSIE {} is in pin group _{} but {} in _{}; one SSIE's pins must share a group (User's Manual 20.6)",
+                a.0, a.1, b.0, b.1
+            );
+        }
+        for ring in [&*tx_ring, &*rx_ring] {
+            assert!(
+                ring.as_ptr() as usize % crate::cache::LINE == 0
+                    && ring.len() % 8 == 0
+                    && (8..=1024).contains(&ring.len()),
+                "embassy-ra: an SSIE ring must be 32-byte aligned, a multiple of 8 words, 8 to 1024 words"
+            );
+        }
+        let ssicr_v = ssicr(&config, 0).unwrap_or_else(|e| panic!("embassy-ra: SSIE config: {}", e));
+        let plan = clock_plan(pclkd(), config.sample_rate, bits_per_frame(&config))
+            .unwrap_or_else(|fs| panic!("embassy-ra: SSIE can't run at {} Hz", fs.0));
+        crate::claim::claim_or_panic(crate::claim::Resource::Peripheral(crate::peripheral_index::SSIE0));
+        let pins = [
+            PeripheralPin::new_with_pull(bck, 0b10010, Drive::Low, false),
+            PeripheralPin::new_with_pull(lrck, 0b10010, Drive::Low, false),
+            PeripheralPin::new_with_pull(txd, 0b10010, Drive::Low, false),
+            PeripheralPin::new_with_pull(rxd, 0b10010, Drive::Low, config.rx_pullup),
+        ];
+        crate::shared::modify_mstp(crate::shared::MstpReg::C, |v| v & !MSTPC_SSIE0);
+        let clock = AudioClock::new(gpt, &plan);
+
+        let r = pac::SSIE0;
+        // Software reset (46.8.1): set, clear, and see it clear.
+        r.ssifcr().write_value(pac::ssie::regs::Ssifcr(SSIFCR_SSIRST));
+        r.ssifcr().write_value(pac::ssie::regs::Ssifcr(0));
+        wait("reset", || r.ssifcr().read().0 & SSIFCR_SSIRST == 0);
+        // Format, then LRCONT (46.6.1 note 1); one free / filled stage per DMA request.
+        r.ssicr()
+            .write_value(pac::ssie::regs::Ssicr(ssicr_v | (plan.ckdv as u32) << 4));
+        r.ssiofr().write_value(pac::ssie::regs::Ssiofr(ssiofr(&config)));
+        r.ssiscr().write_value(pac::ssie::regs::Ssiscr(0));
+        // Audio clock in, FIFOs emptied, then the DMA requests on.
+        r.ssifcr()
+            .write_value(pac::ssie::regs::Ssifcr(SSIFCR_AUCKE | SSIFCR_TFRST | SSIFCR_RFRST));
+        r.ssifcr()
+            .write_value(pac::ssie::regs::Ssifcr(SSIFCR_AUCKE | SSIFCR_TIE | SSIFCR_RIE));
+
+        tx_ring.fill(0);
+        let (tx, rx) = (
+            (tx_ring.as_mut_ptr(), tx_ring.len()),
+            (rx_ring.as_mut_ptr(), rx_ring.len()),
+        );
+        crate::dma::dcache_clean(tx.0 as usize, tx.1 * 4);
+        crate::dma::dcache_invalidate_preserving(rx.0 as usize, rx.1 * 4);
+        let bus = crate::dma::bus_addr;
+        // Safety: the rings are borrowed for 'd, as are the DMA channels; SSIFTDR/SSIFRDR are 32-bit.
+        unsafe {
+            tx_dma.start_ring::<u32>(
+                EVENT_TXI,
+                bus(r.ssiftdr().as_ptr() as usize),
+                bus(tx.0 as usize),
+                tx.1,
+                true,
+            );
+            rx_dma.start_ring::<u32>(
+                EVENT_RXI,
+                bus(r.ssifrdr().as_ptr() as usize),
+                bus(rx.0 as usize),
+                rx.1,
+                false,
+            );
+        }
+        r.ssicr().modify(|v| v.0 |= SSICR_TEN | SSICR_REN);
+        Self {
+            tx_dma,
+            rx_dma,
+            tx_ring: tx,
+            rx_ring: rx,
+            sample_rate: plan.actual_fs,
+            _clock: clock,
+            _pins: pins,
+            _p: PhantomData,
+        }
+    }
+
+    /// The sample rate (frames per second) the audio clock gives.
+    pub fn sample_rate(&self) -> Hertz {
+        self.sample_rate
+    }
+
+    /// SSISR, for the hardware tests.
+    #[cfg(feature = "_test")]
+    #[doc(hidden)]
+    pub fn __test_ssisr(&self) -> u32 {
+        pac::SSIE0.ssisr().read().0
+    }
+}
+
+impl Drop for Ssie<'_> {
+    /// Halt (46.6.5: TEN = REN = 0, then idle, with the audio clock still running), stop both rings,
+    /// empty the FIFOs and stop the audio clock input (46.9.2.1), and module-stop SSIE0.
+    fn drop(&mut self) {
+        let r = pac::SSIE0;
+        r.ssicr().modify(|v| v.0 &= !(SSICR_TEN | SSICR_REN));
+        wait("idle", || r.ssisr().read().0 & SSISR_IIRQ != 0);
+        self.tx_dma.stop_ring();
+        self.rx_dma.stop_ring();
+        r.ssifcr()
+            .write_value(pac::ssie::regs::Ssifcr(SSIFCR_AUCKE | SSIFCR_TFRST | SSIFCR_RFRST));
+        r.ssifcr().write_value(pac::ssie::regs::Ssifcr(0));
+        crate::shared::modify_mstp(crate::shared::MstpReg::C, |v| v | MSTPC_SSIE0);
+        crate::claim::release_own(crate::claim::Resource::Peripheral(crate::peripheral_index::SSIE0));
+        let _ = (self.tx_ring, self.rx_ring);
+    }
+}
 
 // GPT32 registers (22.2): GTWP key, GTCR (CST, TPCS = PCLKD/1), GTUDDTYC up-counting, GTIOR.
 const GTWP_UNLOCK: u32 = 0xA500;

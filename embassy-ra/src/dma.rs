@@ -17,7 +17,7 @@
 use core::future::poll_fn;
 use core::marker::PhantomData;
 use core::ops::Range;
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use core::task::Poll;
 
 use embassy_hal_internal::drop::OnDrop;
@@ -130,6 +130,11 @@ channel!(DMAC07, 7);
 
 // DMTMD (17.2.10): MD 15:14 (00 normal), SZ 9:8, DCTG 1:0 (00 software, 01 interrupt/event).
 const DMTMD_DCTG_EVENT: u16 = 0b01;
+// DMTMD repeat mode (17.2.10): MD 01, DTS 00 destination / 01 source as the repeat area, TKP.
+const DMTMD_MD_REPEAT: u16 = 0b01 << 14;
+const DMTMD_DTS_DEST: u16 = 0b00 << 12;
+const DMTMD_DTS_SOURCE: u16 = 0b01 << 12;
+const DMTMD_TKP: u16 = 1 << 10;
 // DMAMD (17.2.12): SM 15:14 and DM 7:6, 00 fixed, 10 incremented.
 const DMAMD_SM_INC: u16 = 0b10 << 14;
 const DMAMD_DM_INC: u16 = 0b10 << 6;
@@ -166,7 +171,11 @@ impl<T: Interrupt> Handler<T> for InterruptHandler {
         let n = SLOT_CHANNEL[T::IRQ as usize].load(Ordering::Relaxed);
         if n < 8 {
             let r = regs(n);
-            r.dmsts().modify(|s| s.0 &= !DMSTS_DTIF);
+            if r.dmsts().read().0 & DMSTS_DTIF != 0 {
+                r.dmsts().modify(|s| s.0 &= !DMSTS_DTIF);
+                // A ring wrapped (repeat mode with TKP: the transfer end of each repeat).
+                WRAPS[n as usize].fetch_add(1, Ordering::Release);
+            }
             WAKERS[n as usize].wake();
         }
         icu::clear(T::IRQ);
@@ -178,7 +187,34 @@ pub struct Dma<'d> {
     n: u8,
     slot: crate::pac::Interrupt,
     event: Event,
+    /// A running ring: its event claim, the ring's bus address, length, unit size, and whether the
+    /// ring is the source (TX) or the destination (RX).
+    ring: Option<RingState>,
     _p: PhantomData<&'d ()>,
+}
+
+struct RingState {
+    _event: EventClaim,
+    base: u32,
+    len: usize,
+    size: usize,
+    source: bool,
+}
+
+/// Ring wraps per channel, counted by the handler.
+static WRAPS: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+
+/// A ring side fell behind the other by more than the ring.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Overflow;
+
+/// The data between a ring's writer and its reader, from their total unit counts: at most `len`,
+/// and never negative, else the faster side lapped the slower one.
+pub(crate) fn ring_distance(writer: u64, reader: u64, len: usize) -> Result<usize, Overflow> {
+    match writer.checked_sub(reader) {
+        Some(d) if d <= len as u64 => Ok(d as usize),
+        _ => Err(Overflow),
+    }
 }
 
 impl<'d> Dma<'d> {
@@ -204,7 +240,102 @@ impl<'d> Dma<'d> {
             n,
             slot: I::IRQ,
             event,
+            ring: None,
             _p: PhantomData,
+        }
+    }
+
+    /// Start a free-running ring: `len` (1–1024) units of `W` moved one per `request` event between
+    /// the fixed register at `reg` and the ring at `ring` (both bus addresses), forever. Repeat mode
+    /// (17.3.1.2) with the ring as the repeat area and TKP (17.3.3.2): the address goes back to the
+    /// ring's start after each `len` units and the transfer never stops; the transfer-end interrupt
+    /// of each repeat counts a wrap.
+    ///
+    /// # Safety
+    ///
+    /// The ring and the register stay valid while it runs (until [`Self::stop_ring`] or drop); the
+    /// caller keeps the D-cache coherent with the ring.
+    pub(crate) unsafe fn start_ring<W: Word>(
+        &mut self,
+        request: Event,
+        reg: u32,
+        ring: u32,
+        len: usize,
+        ring_is_source: bool,
+    ) {
+        assert!(
+            (1..=1024).contains(&len),
+            "embassy-ra: a DMA ring holds 1 to 1024 units"
+        );
+        self.stop_ring();
+        let n = self.n;
+        let r = regs(n);
+        stop(n);
+        let claim = EventClaim::new(request);
+        WRAPS[n as usize].store(0, Ordering::Relaxed);
+        let (src, dst) = if ring_is_source { (ring, reg) } else { (reg, ring) };
+        r.dmsar().write_value(src);
+        r.dmdar().write_value(dst);
+        let l = (len & 0x3FF) as u32; // 1024 is 0x000 (17.2.8)
+        r.dmcra().write_value(pac::dmac::regs::Dmcra(l << 16 | l));
+        r.dmcrb().write_value(pac::dmac::regs::Dmcrb(1 << 16 | 1));
+        let dts = if ring_is_source {
+            DMTMD_DTS_SOURCE
+        } else {
+            DMTMD_DTS_DEST
+        };
+        r.dmtmd().write_value(pac::dmac::regs::Dmtmd(
+            DMTMD_MD_REPEAT | dts | DMTMD_TKP | ((W::SIZE as u16) << 8) | DMTMD_DCTG_EVENT,
+        ));
+        let amd = if ring_is_source { DMAMD_SM_INC } else { DMAMD_DM_INC };
+        r.dmamd().write_value(pac::dmac::regs::Dmamd(amd));
+        r.dmint().write_value(pac::dmac::regs::Dmint(DMINT_DTIE));
+        r.dmsts().write_value(pac::dmac::regs::Dmsts(0));
+        // Safety: this core's DELSRn for this channel.
+        unsafe { delsr(n).write_volatile(request.0 as u32 & 0x3FF) };
+        cortex_m::asm::dsb();
+        r.dmcnt().write_value(pac::dmac::regs::Dmcnt(1));
+        self.ring = Some(RingState {
+            _event: claim,
+            base: ring,
+            len,
+            size: core::mem::size_of::<W>(),
+            source: ring_is_source,
+        });
+    }
+
+    /// The units the running ring has moved since it started: wraps × len + the index it is at.
+    /// Read so that a wrap between the reads (or one the handler hasn't counted yet) is seen.
+    pub(crate) fn ring_count(&self) -> u64 {
+        let Some(s) = &self.ring else { return 0 };
+        let r = regs(self.n);
+        loop {
+            let w = WRAPS[self.n as usize].load(Ordering::Acquire);
+            let f1 = r.dmsts().read().0 & DMSTS_DTIF != 0;
+            let addr = if s.source { r.dmsar().read() } else { r.dmdar().read() };
+            let f2 = r.dmsts().read().0 & DMSTS_DTIF != 0;
+            if f1 != f2 || WRAPS[self.n as usize].load(Ordering::Acquire) != w {
+                continue;
+            }
+            let pos = (addr.wrapping_sub(s.base) as usize / s.size) % s.len;
+            return (w as u64 + f1 as u64) * s.len as u64 + pos as u64;
+        }
+    }
+
+    /// Register `cx`'s waker for the ring's wraps.
+    pub(crate) fn ring_waker(&self, cx: &core::task::Context<'_>) {
+        WAKERS[self.n as usize].register(cx.waker());
+    }
+
+    /// Whether the channel is still running (DMCNT.DTE).
+    pub(crate) fn ring_running(&self) -> bool {
+        regs(self.n).dmcnt().read().0 & 1 != 0
+    }
+
+    /// Stop the ring, if one runs.
+    pub(crate) fn stop_ring(&mut self) {
+        if self.ring.take().is_some() {
+            stop(self.n);
         }
     }
 
@@ -531,6 +662,16 @@ pub(crate) fn dcache_invalidate_after(addr: usize, len: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ring_distance_counts() {
+        assert_eq!(super::ring_distance(10, 4, 8), Ok(6));
+        assert_eq!(super::ring_distance(4, 4, 8), Ok(0));
+        assert_eq!(super::ring_distance(12, 4, 8), Ok(8));
+        assert_eq!(super::ring_distance(13, 4, 8), Err(Overflow));
+        // A reader ahead of the writer: the other side lapped it.
+        assert_eq!(super::ring_distance(3, 4, 8), Err(Overflow));
+    }
 
     #[test]
     fn chunking() {
