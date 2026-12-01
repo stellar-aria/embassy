@@ -141,6 +141,26 @@ fn main() {
     }
     writeln!(g, "}} }}").unwrap();
 
+    // Analog inputs (User's Manual 20.6, the ASEL rows, recorded as PSEL 0): `AN014` on P014.
+    writeln!(
+        g,
+        "#[allow(unused_macros)]\nmacro_rules! foreach_adc_pin {{ ($m:ident) => {{"
+    )
+    .unwrap();
+    for f in METADATA.pin_functions {
+        let n = f
+            .signal
+            .strip_prefix("AN")
+            .filter(|d| d.len() == 3)
+            .and_then(|d| d.parse::<u8>().ok());
+        if let (0, Some(n)) = (f.psel, n) {
+            if pins.iter().any(|p| p.name == f.pin) {
+                writeln!(g, "    $m!({}, {n});", f.pin).unwrap();
+            }
+        }
+    }
+    writeln!(g, "}} }}").unwrap();
+
     // Claim indices: every metadata peripheral, in metadata order.
     writeln!(
         g,

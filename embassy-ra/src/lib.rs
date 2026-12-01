@@ -23,6 +23,7 @@ pub(crate) use renesas_ra_metapac as pac;
 // that use its macros.
 include!(concat!(env!("OUT_DIR"), "/_generated.rs"));
 
+pub mod adc;
 mod cache;
 pub mod claim;
 pub mod cpu;
