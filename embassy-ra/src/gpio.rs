@@ -206,6 +206,21 @@ impl<'d> PeripheralPin<'d> {
     }
 }
 
+impl<'d> PeripheralPin<'d> {
+    /// Claim `pin` (panics if the other core holds it) and hand it to the analog input it carries:
+    /// PMR = 0, PDR = 0, PSEL = 0, no IRQ input or event output, then ASEL = 1 (20.6 note 4).
+    pub(crate) fn new_analog(pin: Peri<'d, impl Pin>) -> Self {
+        let pin: Peri<'d, AnyPin> = pin.into();
+        let (port, n) = pin.port_pin();
+        crate::claim::claim_or_panic(crate::claim::Resource::Pin { port, pin: n });
+        modify_pfs(port, n, |v| {
+            v & !(PFS_PMR | PFS_PSEL_MASK | PFS_ASEL | PFS_ISEL | PFS_EOFR_MASK | PFS_PDR)
+        });
+        modify_pfs(port, n, |v| v | PFS_ASEL);
+        Self { pin }
+    }
+}
+
 impl Drop for PeripheralPin<'_> {
     fn drop(&mut self) {
         let (port, pin) = self.pin.port_pin();
