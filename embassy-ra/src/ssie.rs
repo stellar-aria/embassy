@@ -60,6 +60,144 @@ pub(crate) fn clock_plan(pclkd: Hertz, fs: Hertz, bits_per_frame: u32) -> Result
     best.filter(|(e, _)| e * 20 <= want).map(|(_, p)| p).ok_or(fs)
 }
 
+/// An audio frame format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum Format {
+    /// I²S (46.3.1): two channels, LRCK low for the left, data one bit clock after the LRCK edge.
+    I2s,
+    /// TDM (46.3.3): 4, 6 or 8 channels per frame, a frame-sync pulse per frame.
+    Tdm { channels: u8 },
+}
+
+/// Bits per sample. The system word (slot) is 16 bits for 16-bit data and 32 bits otherwise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum DataBits {
+    B16,
+    B24,
+    B32,
+}
+
+/// SSIE configuration.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub struct Config {
+    pub format: Format,
+    pub data_bits: DataBits,
+    /// The wanted sample rate (frames per second); the closest achievable one is used
+    /// ([`Ssie::sample_rate`]).
+    pub sample_rate: Hertz,
+    /// Turn on the RXD pin's internal pull-up (an unconnected input then reads ones).
+    pub rx_pullup: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            format: Format::I2s,
+            data_bits: DataBits::B32,
+            sample_rate: Hertz(48_000),
+            rx_pullup: false,
+        }
+    }
+}
+
+/// System word length in bits.
+fn system_word(c: &Config) -> u32 {
+    match c.data_bits {
+        DataBits::B16 => 16,
+        DataBits::B24 | DataBits::B32 => 32,
+    }
+}
+
+/// Channels (system words) per frame.
+fn channels(c: &Config) -> u32 {
+    match c.format {
+        Format::I2s => 2,
+        Format::Tdm { channels } => channels as u32,
+    }
+}
+
+/// Bits per frame: channels × system word.
+pub(crate) fn bits_per_frame(c: &Config) -> u32 {
+    channels(c) * system_word(c)
+}
+
+// SSICR (46.2.1).
+const SSICR_REN: u32 = 1 << 0;
+const SSICR_TEN: u32 = 1 << 1;
+const SSICR_MST: u32 = 1 << 14;
+const SSICR_CKS: u32 = 1 << 30;
+
+/// SSICR for `c` with bit-clock divider code `ckdv`: master mode on GTIOC2A, standard I²S timing
+/// (DEL = 0: data one bit clock after the LRCK/FS edge; LRCKP = 0: the frame starts on the falling
+/// edge; BCKP = 0: data changes on falling BCK edges), SWL/DWL from the data bits (16/16, 32/24,
+/// 32/32), FRM from the channel count (00 for I²S, 01/10/11 for 4/6/8 TDM channels, Fig 46.13).
+/// TEN/REN are left 0.
+pub(crate) fn ssicr(c: &Config, ckdv: u8) -> Result<u32, &'static str> {
+    let (swl, dwl) = match c.data_bits {
+        DataBits::B16 => (0b001, 0b001),
+        DataBits::B24 => (0b011, 0b101),
+        DataBits::B32 => (0b011, 0b110),
+    };
+    let frm = match c.format {
+        Format::I2s => 0b00,
+        Format::Tdm { channels: 4 } => 0b01,
+        Format::Tdm { channels: 6 } => 0b10,
+        Format::Tdm { channels: 8 } => 0b11,
+        Format::Tdm { .. } => return Err("TDM takes 4, 6 or 8 channels (SSICR.FRM, Fig 46.13)"),
+    };
+    Ok(SSICR_MST | SSICR_CKS | (ckdv as u32 & 0xF) << 4 | swl << 16 | dwl << 19 | frm << 22)
+}
+
+/// SSIOFR (46.2.7): OMOD 00 for I²S, 01 for TDM; LRCK/FS keeps running while idle (LRCONT, 46.9.2).
+pub(crate) fn ssiofr(c: &Config) -> u32 {
+    let omod = match c.format {
+        Format::I2s => 0b00,
+        Format::Tdm { .. } => 0b01,
+    };
+    omod | SSIOFR_LRCONT
+}
+const SSIOFR_LRCONT: u32 = 1 << 8;
+
+/// [`crate::gpio::check_groups`], for the hardware tests.
+#[cfg(feature = "_test")]
+#[doc(hidden)]
+pub fn __test_check_groups(pins: &[(&'static str, Option<char>)]) -> Result<(), crate::gpio::GroupMismatch> {
+    crate::gpio::check_groups(pins)
+}
+
+macro_rules! pin_trait {
+    ($trait:ident, $what:literal) => {
+        #[doc = concat!("A pin that can carry SSIE0's ", $what, ".")]
+        pub trait $trait: crate::gpio::Pin {
+            /// PmnPFS.PSEL for the function.
+            fn psel(&self) -> u8;
+            /// The pin group (`_A`, `_B`), if the function has one.
+            fn group(&self) -> Option<char>;
+        }
+    };
+}
+pin_trait!(BckPin, "bit clock (SSIBCK0)");
+pin_trait!(LrckPin, "LR clock / frame sync (SSILRCK0 / SSIFS0)");
+pin_trait!(TxdPin, "transmit data (SSITXD0)");
+pin_trait!(RxdPin, "receive data (SSIRXD0)");
+
+macro_rules! impl_ssie_pin {
+    ($pin:ident, $trait:ident, $psel:expr, $group:expr) => {
+        impl $trait for crate::peripherals::$pin {
+            fn psel(&self) -> u8 {
+                $psel
+            }
+            fn group(&self) -> Option<char> {
+                $group
+            }
+        }
+    };
+}
+foreach_ssie_pin!(impl_ssie_pin);
+
 // GPT32 registers (22.2): GTWP key, GTCR (CST, TPCS = PCLKD/1), GTUDDTYC up-counting, GTIOR.
 const GTWP_UNLOCK: u32 = 0xA500;
 const GTCR_CST: u32 = 1 << 0;
@@ -158,6 +296,68 @@ mod tests {
                 }
             }
         }
+    }
+
+    // SSICR fields (46.2.1).
+    const MST: u32 = 1 << 14;
+    const CKS: u32 = 1 << 30;
+    fn swl(v: u32) -> u32 {
+        v << 16
+    }
+    fn dwl(v: u32) -> u32 {
+        v << 19
+    }
+
+    #[test]
+    fn ssicr_i2s_32() {
+        // Standard I²S (46.3.1): data one BCK after the LRCK edge (DEL = 0), LRCK falling edge starts
+        // the frame (LRCKP = 0), data changes on the falling BCK edge (BCKP = 0).
+        let v = ssicr(&Config::default(), 2).unwrap();
+        assert_eq!(v, MST | CKS | swl(0b011) | dwl(0b110) | 2 << 4);
+    }
+
+    #[test]
+    fn ssicr_i2s_16() {
+        let mut c = Config::default();
+        c.data_bits = DataBits::B16;
+        assert_eq!(ssicr(&c, 0).unwrap(), MST | CKS | swl(0b001) | dwl(0b001));
+    }
+
+    #[test]
+    fn ssicr_tdm8() {
+        let mut c = Config::default();
+        c.format = Format::Tdm { channels: 8 };
+        assert_eq!(
+            ssicr(&c, 1).unwrap(),
+            MST | CKS | swl(0b011) | dwl(0b110) | 1 << 4 | 0b11 << 22
+        );
+        assert_eq!(bits_per_frame(&c), 256);
+        assert_eq!(ssiofr(&c) & 0b11, 0b01);
+        assert_eq!(ssiofr(&Config::default()) & 0b11, 0b00);
+    }
+
+    #[test]
+    fn config_rejects() {
+        let mut c = Config::default();
+        for ch in [3u8, 5, 7, 2] {
+            c.format = Format::Tdm { channels: ch };
+            assert!(ssicr(&c, 0).is_err(), "{ch} channels");
+        }
+        c.format = Format::Tdm { channels: 8 };
+        c.data_bits = DataBits::B24;
+        assert!(ssicr(&c, 0).is_ok());
+    }
+
+    #[test]
+    fn bits_per_frame_sizes() {
+        let mut c = Config::default();
+        c.data_bits = DataBits::B16;
+        assert_eq!(bits_per_frame(&c), 32);
+        c.data_bits = DataBits::B24;
+        assert_eq!(bits_per_frame(&c), 64);
+        c.data_bits = DataBits::B32;
+        c.format = Format::Tdm { channels: 4 };
+        assert_eq!(bits_per_frame(&c), 128);
     }
 
     #[test]

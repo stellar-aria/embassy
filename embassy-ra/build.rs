@@ -141,6 +141,33 @@ fn main() {
     }
     writeln!(g, "}} }}").unwrap();
 
+    // SSIE0 pins (User's Manual 20.6, PSEL 18): `SSIBCK0_B`, `SSIFS0_B` (the same pin also lists
+    // the ungrouped `SSILRCK0`, skipped so it isn't implemented twice), `SSITXD0_B`, `SSIRXD0_B`.
+    writeln!(
+        g,
+        "#[allow(unused_macros)]\nmacro_rules! foreach_ssie_pin {{ ($m:ident) => {{"
+    )
+    .unwrap();
+    if singletons.iter().any(|s| s == "SSIE0") {
+        for f in METADATA.pin_functions {
+            if f.psel != 18 || !pins.iter().any(|p| p.name == f.pin) {
+                continue;
+            }
+            let Some((signal, grp)) = f.signal.rsplit_once('_').filter(|(_, g)| g.len() == 1) else {
+                continue;
+            };
+            let tr = match signal {
+                "SSIBCK0" => "BckPin",
+                "SSIFS0" => "LrckPin",
+                "SSITXD0" => "TxdPin",
+                "SSIRXD0" => "RxdPin",
+                _ => continue,
+            };
+            writeln!(g, "    $m!({}, {tr}, {}, Some('{grp}'));", f.pin, f.psel).unwrap();
+        }
+    }
+    writeln!(g, "}} }}").unwrap();
+
     // IIC pins (User's Manual 20.6): `SCL1_A` at PSEL 7 is IIC1's SCL in pin group A. (The SCI's
     // simple-I2C functions use the same names at PSEL 4 and 5.)
     writeln!(
