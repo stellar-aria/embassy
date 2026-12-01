@@ -86,6 +86,7 @@ impl GptDriver {
             );
         }
 
+        crate::claim::claim_or_panic(crate::claim::Resource::Peripheral(crate::peripheral_index::GPT320));
         // GTCLKCR.BPEN (synchronous PCLKD) was set by init_primary while GPT0 was still stopped.
         pac::MSTP.mstpcre().modify(|r| r.0 &= !MSTPE31);
         while pac::MSTP.mstpcre().read().0 & MSTPE31 != 0 {}

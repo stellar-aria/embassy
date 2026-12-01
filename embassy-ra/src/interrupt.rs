@@ -29,8 +29,10 @@ impl Event {
 const IELSR_IR: u32 = 1 << 16;
 const IELSR_IELS: u32 = 0x3FF;
 
-/// Route `event` to NVIC slot `slot` (IELSRn.IELS). Does not enable the slot in the NVIC.
+/// Route `event` to NVIC slot `slot` (IELSRn.IELS), claiming the slot for this core. Does not
+/// enable the slot in the NVIC. Panics if the slot is already bound on this core.
 pub fn bind(slot: Iel, event: Event) {
+    crate::claim::claim_or_panic(crate::claim::Resource::Iel(slot as u8));
     pac::ICU.ielsr(slot as usize).write_value(event.0 as u32 & IELSR_IELS);
 }
 

@@ -79,6 +79,19 @@ fn main() {
     }
     writeln!(g, "}} }}").unwrap();
 
+    // Claim indices: every metadata peripheral, in metadata order.
+    writeln!(
+        g,
+        "/// Peripheral instances in the claim table.\npub const PERIPHERAL_COUNT: usize = {};",
+        METADATA.peripherals.len()
+    )
+    .unwrap();
+    writeln!(g, "/// Each peripheral's index in the claim table (`claim::Resource::Peripheral`).\n#[allow(dead_code)]\npub mod peripheral_index {{").unwrap();
+    for (i, p) in METADATA.peripherals.iter().enumerate() {
+        writeln!(g, "    pub const {}: u16 = {};", p.name, i).unwrap();
+    }
+    writeln!(g, "}}").unwrap();
+
     // A hash of everything the two cores' images must agree on for the shared state: chip, HAL
     // version, the ordered peripheral and pin lists (claim indices), and the shared layout's own
     // version. init_secondary refuses a primary whose hash differs.

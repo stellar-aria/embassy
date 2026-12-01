@@ -23,6 +23,10 @@ impl Core {
         }
     }
 
+    pub(crate) const fn from_bits(b: u8) -> Core {
+        if b & 1 == 0 { Core::Cpu0 } else { Core::Cpu1 }
+    }
+
     /// The other core.
     pub const fn other(self) -> Core {
         match self {

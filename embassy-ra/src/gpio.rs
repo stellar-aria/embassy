@@ -173,9 +173,12 @@ pub struct Flex<'d> {
 
 impl<'d> Flex<'d> {
     /// Take `pin` as a general I/O pin. It starts as an input, no pull-up, as after reset.
+    ///
+    /// Panics if the other core holds the pin (see [`crate::claim`]).
     pub fn new(pin: Peri<'d, impl Pin>) -> Self {
         let pin: Peri<'d, AnyPin> = pin.into();
         let (port, n) = pin.port_pin();
+        crate::claim::claim_or_panic(crate::claim::Resource::Pin { port, pin: n });
         modify_pfs(port, n, |v| v & !(PFS_PMR | PFS_PSEL_MASK));
         let mut flex = Self { pin };
         flex.set_as_input(Pull::None);
@@ -298,6 +301,7 @@ impl Drop for Flex<'_> {
         modify_pfs(port, pin, |v| {
             v & !(PFS_PCR | PFS_NCODR | PFS_DSCR_MASK | PFS_PMR | PFS_PSEL_MASK)
         });
+        crate::claim::release(crate::claim::Resource::Pin { port, pin });
     }
 }
 

@@ -1,13 +1,249 @@
 //! The runtime claim: which core owns each peripheral, pin, IEL slot and DMA channel.
+//!
+//! Both cores' `init` hand out every singleton; ownership is decided when a driver takes one.
+//! Drivers claim what they use in their constructors (and panic with the [`ClaimError`] if the
+//! other core has it, Embassy's convention for misuse) and release it when dropped. The table
+//! lives in the shared state, under the HAL's cross-core lock.
+//!
+//! IEL slots are per core (each core has its own ICU), so both cores can hold `Iel(0)`. Everything
+//! else is one resource for the chip.
 
-/// The claim table, in the shared state.
+use crate::cpu::Core;
+
+/// Ports 0–9 and A–D.
+pub const PORTS: u8 = 14;
+/// DMAC channels.
+pub const DMA_CHANNELS: u8 = 8;
+pub use crate::PERIPHERAL_COUNT;
+
+/// Something a core can own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum Resource {
+    /// A peripheral instance, by its index in the chip metadata (`crate::peripheral_index`).
+    Peripheral(u16),
+    /// A pin.
+    Pin { port: u8, pin: u8 },
+    /// One of the current core's NVIC slots, IEL0–IEL95.
+    Iel(u8),
+    /// A DMAC channel, 0–7.
+    DmaChannel(u8),
+}
+
+/// A resource the other core (or this core, through another driver) already owns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct ClaimError {
+    pub resource: Resource,
+    pub owner: Core,
+}
+
+const FREE: u8 = 0;
+
+const fn owner_code(c: Core) -> u8 {
+    c as u8 + 1
+}
+
+/// The claim table, in the shared state. `#[repr(C)]` and plain bytes, so both images agree on
+/// it and an all-zero table is "nothing claimed".
 #[repr(C)]
 pub struct ClaimTable {
-    _reserved: u32,
+    peripherals: [u8; PERIPHERAL_COUNT],
+    pins: [u8; PORTS as usize * 16],
+    dma: [u8; DMA_CHANNELS as usize],
+    /// IEL slot bitmaps, one per core.
+    iel: [[u32; 3]; 2],
 }
 
 impl ClaimTable {
     pub(crate) const fn new() -> Self {
-        Self { _reserved: 0 }
+        Self {
+            peripherals: [FREE; PERIPHERAL_COUNT],
+            pins: [FREE; PORTS as usize * 16],
+            dma: [FREE; DMA_CHANNELS as usize],
+            iel: [[0; 3]; 2],
+        }
+    }
+
+    /// The owner byte of a chip-wide resource; panics on an index that doesn't exist.
+    fn slot(&mut self, r: Resource) -> &mut u8 {
+        match r {
+            Resource::Peripheral(i) => &mut self.peripherals[i as usize],
+            Resource::Pin { port, pin } => {
+                assert!(port < PORTS && pin < 16, "no such pin");
+                &mut self.pins[port as usize * 16 + pin as usize]
+            }
+            Resource::DmaChannel(c) => &mut self.dma[c as usize],
+            Resource::Iel(_) => unreachable!(),
+        }
+    }
+
+    /// Record `core` as the owner of `r`, or say who owns it.
+    pub fn claim(&mut self, r: Resource, core: Core) -> Result<(), ClaimError> {
+        if let Resource::Iel(n) = r {
+            assert!(n < 96, "no such IEL slot");
+            let word = &mut self.iel[core as usize][n as usize / 32];
+            let bit = 1 << (n % 32);
+            if *word & bit != 0 {
+                return Err(ClaimError {
+                    resource: r,
+                    owner: core,
+                });
+            }
+            *word |= bit;
+            return Ok(());
+        }
+        let s = self.slot(r);
+        match *s {
+            FREE => {
+                *s = owner_code(core);
+                Ok(())
+            }
+            o => Err(ClaimError {
+                resource: r,
+                owner: Core::from_bits(o - 1),
+            }),
+        }
+    }
+
+    /// Release `r` if `core` owns it; otherwise do nothing.
+    pub fn release(&mut self, r: Resource, core: Core) {
+        if let Resource::Iel(n) = r {
+            self.iel[core as usize][n as usize / 32] &= !(1 << (n % 32));
+            return;
+        }
+        let s = self.slot(r);
+        if *s == owner_code(core) {
+            *s = FREE;
+        }
+    }
+}
+
+/// Claim `r` for the current core.
+#[cfg(not(test))]
+pub fn try_claim(r: Resource) -> Result<(), ClaimError> {
+    let core = Core::current();
+    crate::shared::with_lock(|s| s.claims.claim(r, core))
+}
+
+/// Claim `r` for the current core, panicking if it's taken (for driver constructors).
+#[cfg(not(test))]
+pub(crate) fn claim_or_panic(r: Resource) {
+    if let Err(e) = try_claim(r) {
+        panic!("embassy-ra: {:?} is owned by {:?}", e.resource, e.owner);
+    }
+}
+
+/// Release `r` if the current core owns it.
+#[cfg(not(test))]
+pub fn release(r: Resource) {
+    let core = Core::current();
+    crate::shared::with_lock(|s| s.claims.release(r, core))
+}
+
+// Host builds compile the drivers for the plan and claim-table tests, but never run them.
+#[cfg(test)]
+pub(crate) fn claim_or_panic(_r: Resource) {
+    unimplemented!("claims need the target")
+}
+#[cfg(test)]
+pub fn release(_r: Resource) {
+    unimplemented!("claims need the target")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cpu::Core::{Cpu0, Cpu1};
+
+    const P600: Resource = Resource::Pin { port: 6, pin: 0 };
+
+    #[test]
+    fn claim_then_other_core_fails() {
+        let mut t = ClaimTable::new();
+        assert_eq!(t.claim(P600, Cpu0), Ok(()));
+        assert_eq!(
+            t.claim(P600, Cpu1),
+            Err(ClaimError {
+                resource: P600,
+                owner: Cpu0
+            })
+        );
+    }
+
+    #[test]
+    fn release_then_other_core_succeeds() {
+        let mut t = ClaimTable::new();
+        t.claim(P600, Cpu0).unwrap();
+        t.release(P600, Cpu0);
+        assert_eq!(t.claim(P600, Cpu1), Ok(()));
+    }
+
+    #[test]
+    fn release_by_non_owner_is_ignored() {
+        let mut t = ClaimTable::new();
+        t.claim(P600, Cpu0).unwrap();
+        t.release(P600, Cpu1);
+        assert_eq!(
+            t.claim(P600, Cpu1),
+            Err(ClaimError {
+                resource: P600,
+                owner: Cpu0
+            })
+        );
+    }
+
+    #[test]
+    fn iel_slots_are_per_core() {
+        let mut t = ClaimTable::new();
+        assert_eq!(t.claim(Resource::Iel(0), Cpu0), Ok(()));
+        assert_eq!(t.claim(Resource::Iel(0), Cpu1), Ok(()));
+        assert_eq!(
+            t.claim(Resource::Iel(0), Cpu0),
+            Err(ClaimError {
+                resource: Resource::Iel(0),
+                owner: Cpu0
+            })
+        );
+    }
+
+    #[test]
+    fn dma_channels_are_shared() {
+        let mut t = ClaimTable::new();
+        assert_eq!(t.claim(Resource::DmaChannel(3), Cpu0), Ok(()));
+        assert_eq!(
+            t.claim(Resource::DmaChannel(3), Cpu1),
+            Err(ClaimError {
+                resource: Resource::DmaChannel(3),
+                owner: Cpu0
+            })
+        );
+    }
+
+    #[test]
+    fn every_resource_round_trips() {
+        let mut all = std::vec::Vec::new();
+        all.extend((0..PERIPHERAL_COUNT as u16).map(Resource::Peripheral));
+        for port in 0..PORTS {
+            all.extend((0..16).map(|pin| Resource::Pin { port, pin }));
+        }
+        all.extend((0..96).map(Resource::Iel));
+        all.extend((0..DMA_CHANNELS).map(Resource::DmaChannel));
+        let mut t = ClaimTable::new();
+        for r in all {
+            assert_eq!(t.claim(r, Cpu0), Ok(()), "{r:?}");
+            t.release(r, Cpu0);
+            assert_eq!(t.claim(r, Cpu1), Ok(()), "{r:?}");
+            if !matches!(r, Resource::Iel(_)) {
+                assert_eq!(
+                    t.claim(r, Cpu0),
+                    Err(ClaimError {
+                        resource: r,
+                        owner: Cpu1
+                    }),
+                    "{r:?}"
+                );
+            }
+        }
     }
 }

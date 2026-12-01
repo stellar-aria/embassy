@@ -56,7 +56,6 @@ impl SharedState {
 }
 
 #[cfg(not(test))]
-#[allow(dead_code)] // `with_lock` gets its users with the claim and the cross-core RMWs.
 mod runtime {
     use core::cell::UnsafeCell;
     use core::mem::MaybeUninit;
@@ -121,7 +120,8 @@ mod runtime {
         unsafe { &*ptr() }
     }
 
-    // IPCSEMn (User's Manual 3.2.3): a word read returns LOCK and sets it; writing 0 releases.
+    // IPCSEMn (User's Manual 3.2.3): a word read returns LOCK and sets it; writing 1 to LOCK
+    // clears it.
     const HAL_SEMAPHORE: usize = 0;
 
     /// Run `f` with the shared state, holding the local critical section and IPC semaphore 0, so
@@ -138,7 +138,7 @@ mod runtime {
             let r = f(unsafe { &mut *ptr() });
             dcache_op(true, false);
             cortex_m::asm::dsb();
-            sem.write_value(pac::ipc::regs::Ipcsem(0));
+            sem.write_value(pac::ipc::regs::Ipcsem(1));
             r
         })
     }
