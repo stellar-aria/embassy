@@ -23,6 +23,7 @@ pub(crate) use renesas_ra_metapac as pac;
 // that use its macros.
 include!(concat!(env!("OUT_DIR"), "/_generated.rs"));
 
+mod cache;
 pub mod claim;
 pub mod cpu;
 pub mod dma;
@@ -153,6 +154,11 @@ pub fn init_primary(config: Config) -> Peripherals {
     );
     let p = Peripherals::take();
     let clocks = rcc::init(config.rcc);
+    // A running M33 (a CPU0-only reset) is still using the shared state: don't rewrite it.
+    assert!(
+        pac::CPU_CTRL.actcsr(1).read().0 & (1 << 7) == 0,
+        "embassy-ra: init_primary while the M33 is running"
+    );
     shared::init_primary(clocks);
     #[cfg(feature = "_time-driver")]
     critical_section::with(|cs| time_driver::init(cs, config.time_interrupt_priority));
@@ -183,6 +189,7 @@ pub fn init_secondary_with(config: SecondaryConfig) -> Peripherals {
         Ok(()) => {}
         Err(shared::SharedError::NoPrimary) => panic!("embassy-ra: no primary"),
         Err(shared::SharedError::LayoutMismatch) => panic!("embassy-ra: layout mismatch"),
+        Err(shared::SharedError::NotStarted) => panic!("embassy-ra: not started by start_secondary"),
     }
     #[cfg(feature = "_time-driver")]
     critical_section::with(|cs| time_driver::init(cs, config.time_interrupt_priority));

@@ -169,11 +169,10 @@ pub(crate) fn apply(config: &Config, clocks: &Clocks) {
     // 5. Voltage. No cache or TCM access by the M85 during the transition: the caches are off
     //    from here until the switch is done, and on chip version A so are MSCR's
     //    ICACTIVE/DCACTIVE.
-    let mut cp = unsafe { cortex_m::Peripherals::steal() };
-    let icache_was_on = cortex_m::peripheral::SCB::icache_enabled();
-    let dcache_was_on = cortex_m::peripheral::SCB::dcache_enabled();
-    cp.SCB.disable_dcache(&mut cp.CPUID);
-    cp.SCB.disable_icache();
+    let icache_was_on = crate::cache::icache_enabled();
+    let dcache_was_on = crate::cache::dcache_enabled();
+    crate::cache::disable_dcache();
+    crate::cache::disable_icache();
     // Safety: MCUVER is a read-only byte in the device information area.
     let version_a = unsafe { MCUVER.read_volatile() } == 1;
     let mscr_saved = if version_a {
@@ -252,10 +251,10 @@ pub(crate) fn apply(config: &Config, clocks: &Clocks) {
         }
     }
     if icache_was_on {
-        cp.SCB.enable_icache();
+        crate::cache::enable_icache();
     }
     if dcache_was_on {
-        cp.SCB.enable_dcache(&mut cp.CPUID);
+        crate::cache::enable_dcache();
     }
 }
 

@@ -65,7 +65,7 @@ pub fn try_bind(slot: Iel, event: Event) -> Result<(), crate::claim::ClaimError>
 /// [`try_bind`] with extra IELSRn bits (DTCE), set in the same write as the event so no event can
 /// arrive between routing it and handing it to the DTC (18.5).
 fn try_bind_with(slot: Iel, event: Event, extra: u32) -> Result<(), crate::claim::ClaimError> {
-    use crate::claim::{Resource, release, try_claim};
+    use crate::claim::{Resource, release_own as release, try_claim};
     let ev = Resource::Event(event.0);
     // IPC events are per CPU (each core's ICU sees its own); the other core binds them too.
     let per_cpu = is_per_cpu(event);
@@ -107,7 +107,7 @@ pub fn bind_dtc(slot: Iel, event: Event) {
 
 /// Undo [`bind`] / [`bind_dtc`]: the slot takes no event, and the slot and event claims are released.
 pub(crate) fn unbind(slot: Iel, event: Event) {
-    use crate::claim::{Resource, release};
+    use crate::claim::{Resource, release_own as release};
     pac::ICU.ielsr(slot as usize).write_value(0);
     release(Resource::Iel(slot as u8));
     if !is_per_cpu(event) {

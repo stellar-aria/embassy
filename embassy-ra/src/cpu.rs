@@ -48,6 +48,10 @@ pub enum StartError {
     AlreadyRunning,
     /// The M33 didn't report active after the request.
     TimedOut,
+    /// `init_primary` hasn't run: there is no shared state for the M33 to attach to.
+    NotInitialized,
+    /// CPU1WAITCR.CPUWAIT is set, so the M33 would stall out of reset (2.9.1.8).
+    CpuWait,
 }
 
 // CPUnACTCSR (2.9.1.9): KEY 0xA5 in 15:8, ACTREQ bit 0; ACT bit 7 reads the state.
@@ -76,6 +80,13 @@ pub fn start_secondary(vector_address: u32) -> Result<(), StartError> {
     if ctrl.actcsr(1).read().0 & ACTCSR_ACT != 0 {
         return Err(StartError::AlreadyRunning);
     }
+    if !crate::shared::primary_initialized() {
+        return Err(StartError::NotInitialized);
+    }
+    if ctrl.waitcr(1).read().0 & 1 != 0 {
+        return Err(StartError::CpuWait);
+    }
+    crate::shared::with_lock(|s| s.arm_start());
     // Everything the M33 will read (its image, the shared state) must be in SRAM first.
     crate::shared::flush();
     cortex_m::asm::dsb();

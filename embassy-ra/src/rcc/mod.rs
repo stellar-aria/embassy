@@ -12,9 +12,7 @@ pub use plan::*;
 /// record in the shared state). Panics before `init_primary` / `init_secondary`.
 #[cfg(not(test))]
 pub fn clocks() -> &'static Clocks {
-    let s = crate::shared::state();
-    assert!(s.check(crate::LAYOUT_HASH).is_ok(), "embassy-ra: clocks() before init");
-    &s.clocks
+    crate::shared::clocks().expect("embassy-ra: clocks() before init")
 }
 
 /// Plan `config` and apply it to the hardware; returns the clocks.

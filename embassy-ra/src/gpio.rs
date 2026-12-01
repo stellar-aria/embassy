@@ -317,7 +317,7 @@ impl Drop for Flex<'_> {
         let (port, pin) = self.pin.port_pin();
         // The PDR bit (2) mirrors the port's direction; keep it as set_direction left it.
         modify_pfs(port, pin, |v| (v & PFS_PDR) | pfs_reset_value(port, pin));
-        crate::claim::release(crate::claim::Resource::Pin { port, pin });
+        crate::claim::release_own(crate::claim::Resource::Pin { port, pin });
     }
 }
 

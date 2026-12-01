@@ -139,7 +139,7 @@ fn main() {
     // would land there.
     fs::write(
         out.join("embassy-ra-shared.x"),
-        "SECTIONS\n{\n  .shared_hal (NOLOAD) : ALIGN(32)\n  {\n    KEEP(*(.shared_hal));\n  } > SHARED\n}\nINSERT BEFORE .vector_table;\n",
+        "SECTIONS\n{\n  .shared_hal (NOLOAD) : ALIGN(32)\n  {\n    KEEP(*(.shared_hal));\n  } > SHARED\n  __embassy_ra_shared = ADDR(.shared_hal);\n}\nINSERT BEFORE .vector_table;\n",
     )
     .unwrap();
     println!("cargo:rustc-link-search={}", out.display());

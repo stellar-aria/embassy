@@ -390,7 +390,7 @@ impl EventClaim {
 
 impl Drop for EventClaim {
     fn drop(&mut self) {
-        crate::claim::release(crate::claim::Resource::Event(self.0.0));
+        crate::claim::release_own(crate::claim::Resource::Event(self.0.0));
     }
 }
 
@@ -403,7 +403,7 @@ impl Drop for Dma<'_> {
         icu::clear(self.slot);
         cortex_m::peripheral::NVIC::unpend(self.slot);
         SLOT_CHANNEL[self.slot as usize].store(0xFF, Ordering::Relaxed);
-        crate::claim::release(crate::claim::Resource::DmaChannel(self.n));
+        crate::claim::release_own(crate::claim::Resource::DmaChannel(self.n));
     }
 }
 
@@ -421,7 +421,7 @@ fn stop(n: u8) {
     r.dmsts().write_value(pac::dmac::regs::Dmsts(0));
 }
 
-const LINE: usize = 32;
+use crate::cache::LINE;
 
 /// The address a bus master (DMAC, DTC) uses for `addr` as this core sees it. The cores' TCMs are
 /// only reachable from other masters through their system-bus aliases (User's Manual Table 15.3):
@@ -444,65 +444,50 @@ pub(crate) fn bus_addr(addr: usize) -> u32 {
 }
 
 fn dcache_on() -> bool {
-    Core::current() == Core::Cpu0 && cortex_m::peripheral::SCB::dcache_enabled()
+    Core::current() == Core::Cpu0 && crate::cache::dcache_enabled()
 }
 
 /// Invalidate `[addr, addr + len)`, which must be whole cache lines that nothing else uses.
 fn dcache_invalidate_lines(addr: usize, len: usize) {
-    if len == 0 {
-        return;
-    }
-    // Safety: whole lines belonging to a DMA destination only.
-    with_scb(|scb| unsafe { scb.invalidate_dcache_by_address(addr, len) });
-}
-
-fn with_scb(f: impl FnOnce(&mut cortex_m::peripheral::SCB)) {
     if dcache_on() {
-        let mut cp = unsafe { cortex_m::Peripherals::steal() };
-        f(&mut cp.SCB);
+        // Safety: whole lines belonging to a DMA destination only.
+        unsafe { crate::cache::invalidate(addr, len) };
     }
 }
 
-/// Write `[addr, addr + len)` back from the M85 D-cache so the DMA reads what the CPU wrote.
+/// Write `[addr, addr + len)` (whole lines covering it) back from the M85 D-cache so the DMA
+/// reads what the CPU wrote.
 pub(crate) fn dcache_clean(addr: usize, len: usize) {
-    if len == 0 {
-        return;
+    if dcache_on() {
+        crate::cache::clean(addr, len);
     }
-    // Whole lines covering the range: cortex-m 0.7's by-address operations count lines from the
-    // size alone after aligning the start down, so an unaligned range would miss its last line.
-    let (start, end) = (addr & !(LINE - 1), (addr + len).next_multiple_of(LINE));
-    with_scb(|scb| scb.clean_dcache_by_address(start, end - start));
 }
 
 /// Before the DMA writes `[addr, addr + len)`: lines it only partly covers are cleaned and
 /// invalidated (their other bytes reach SRAM first), whole lines invalidated.
 pub(crate) fn dcache_invalidate_preserving(addr: usize, len: usize) {
-    if len == 0 {
+    if len == 0 || !dcache_on() {
         return;
     }
     let e = edge_lines(addr, len, LINE);
-    with_scb(|scb| {
-        for l in [e.head, e.tail].into_iter().flatten() {
-            scb.clean_invalidate_dcache_by_address(l, LINE);
-        }
-        if !e.whole.is_empty() {
-            // Safety: whole lines inside the destination, which the DMA overwrites.
-            unsafe { scb.invalidate_dcache_by_address(e.whole.start, e.whole.len()) };
-        }
-    });
+    for l in [e.head, e.tail].into_iter().flatten() {
+        crate::cache::clean_invalidate(l, LINE);
+    }
+    // Safety: whole lines inside the destination, which the DMA overwrites.
+    unsafe { crate::cache::invalidate(e.whole.start, e.whole.len()) };
 }
 
 /// After the DMA wrote `[addr, addr + len)`: drop any line the CPU may have speculatively fetched
 /// during the transfer. The edge lines' other bytes are in SRAM (cleaned before the transfer).
 pub(crate) fn dcache_invalidate_after(addr: usize, len: usize) {
-    if len == 0 {
+    if len == 0 || !dcache_on() {
         return;
     }
     let e = edge_lines(addr, len, LINE);
     let start = e.head.unwrap_or(e.whole.start);
     let end = e.tail.map(|t| t + LINE).unwrap_or(e.whole.end.max(start));
     // Safety: the destination's lines; their bytes outside it were written back before the transfer.
-    with_scb(|scb| unsafe { scb.invalidate_dcache_by_address(start, end - start) });
+    unsafe { crate::cache::invalidate(start, end - start) };
 }
 
 #[cfg(test)]

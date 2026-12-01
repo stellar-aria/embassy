@@ -13,6 +13,8 @@ use crate::rcc::Clocks;
 
 /// "RAHL": the primary has initialized the shared state.
 pub(crate) const MAGIC: u32 = 0x5241_484C;
+/// "STRT": `start_secondary` has started the M33 and its `init_secondary` hasn't attached yet.
+const START: u32 = 0x5354_5254;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -21,6 +23,8 @@ pub enum SharedError {
     NoPrimary,
     /// The shared state was written by an image built from a different HAL or chip layout.
     LayoutMismatch,
+    /// The M33 wasn't started by this boot's `start_secondary` (or has already attached once).
+    NotStarted,
 }
 
 /// The state shared by the cores. `align(32)`: it occupies whole cache lines, so the M85 can clean
@@ -29,6 +33,8 @@ pub enum SharedError {
 pub struct SharedState {
     pub(crate) magic: u32,
     pub(crate) layout_hash: u32,
+    /// `START` from `start_secondary` until `init_secondary` takes it.
+    pub(crate) start: u32,
     pub(crate) clocks: Clocks,
     pub(crate) claims: ClaimTable,
 }
@@ -38,6 +44,7 @@ impl SharedState {
         Self {
             magic: MAGIC,
             layout_hash,
+            start: 0,
             clocks,
             claims: ClaimTable::new(),
         }
@@ -51,6 +58,21 @@ impl SharedState {
         if self.layout_hash != expected_hash {
             return Err(SharedError::LayoutMismatch);
         }
+        Ok(())
+    }
+
+    /// Mark the M33 as started by `start_secondary` (primary, before activating it).
+    pub(crate) fn arm_start(&mut self) {
+        self.start = START;
+    }
+
+    /// For `init_secondary`: check the state, and take this boot's start (once).
+    pub(crate) fn take_start(&mut self, expected_hash: u32) -> Result<(), SharedError> {
+        self.check(expected_hash)?;
+        if self.start != START {
+            return Err(SharedError::NotStarted);
+        }
+        self.start = 0;
         Ok(())
     }
 }
@@ -77,20 +99,17 @@ mod runtime {
     /// Cache maintenance for the shared state on the M85 (the M33 has no D-cache here): the other
     /// core reads and writes SRAM, not our cache lines.
     fn dcache_op(clean: bool, invalidate: bool) {
-        if !cortex_m::peripheral::SCB::dcache_enabled() {
+        if !crate::cache::dcache_enabled() {
             return;
         }
-        let mut cp = unsafe { cortex_m::Peripherals::steal() };
         let addr = ptr() as usize;
         let size = core::mem::size_of::<SharedState>();
-        // Safety: the range is exactly the shared state, whole cache lines (align(32)).
-        unsafe {
-            match (clean, invalidate) {
-                (true, true) => cp.SCB.clean_invalidate_dcache_by_address(addr, size),
-                (true, false) => cp.SCB.clean_dcache_by_address(addr, size),
-                (false, true) => cp.SCB.invalidate_dcache_by_address(addr, size),
-                (false, false) => {}
-            }
+        match (clean, invalidate) {
+            (true, true) => crate::cache::clean_invalidate(addr, size),
+            (true, false) => crate::cache::clean(addr, size),
+            // Safety: the range is exactly the shared state, whole cache lines (align(32)).
+            (false, true) => unsafe { crate::cache::invalidate(addr, size) },
+            (false, false) => {}
         }
     }
 
@@ -99,12 +118,82 @@ mod runtime {
         dcache_op(true, false);
     }
 
+    unsafe extern "C" {
+        /// Defined only by the `embassy-ra-shared.x` linker fragment: an image linked without it
+        /// fails to link instead of placing the shared state wherever the linker likes.
+        static __embassy_ra_shared: u8;
+    }
+
+    fn assert_placed() {
+        // Safety: only the symbol's address is used.
+        // black_box: LLVM assumes distinct symbols have distinct addresses and would fold the
+        // comparison to false.
+        let placed = core::hint::black_box(core::ptr::addr_of!(__embassy_ra_shared) as usize);
+        assert!(
+            placed == core::hint::black_box(ptr() as usize),
+            "embassy-ra: .shared_hal is at {:#x}, not where embassy-ra-shared.x put it ({:#x})",
+            ptr() as usize,
+            placed
+        );
+    }
+
+    /// This image's copy of the clocks: written once by `init_primary` / `attach`, read by
+    /// `rcc::clocks()` without touching the shared state.
+    struct ClocksCell(UnsafeCell<MaybeUninit<Clocks>>);
+    // Safety: written once before any reader (init), read-only afterwards.
+    unsafe impl Sync for ClocksCell {}
+    static CLOCKS: ClocksCell = ClocksCell(UnsafeCell::new(MaybeUninit::uninit()));
+    static CLOCKS_SET: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+    fn set_clocks(c: Clocks) {
+        // Safety: once, during init, before any reader.
+        unsafe { (*CLOCKS.0.get()).write(c) };
+        CLOCKS_SET.store(true, core::sync::atomic::Ordering::Release);
+    }
+
+    /// The clocks recorded at init; `None` before `init_primary` / `init_secondary`.
+    pub(crate) fn clocks() -> Option<&'static Clocks> {
+        if CLOCKS_SET.load(core::sync::atomic::Ordering::Acquire) {
+            // Safety: written once before CLOCKS_SET.
+            Some(unsafe { (*CLOCKS.0.get()).assume_init_ref() })
+        } else {
+            None
+        }
+    }
+
     /// (Re)initialize the shared state, unconditionally: whatever a previous run left in SRAM is
     /// not trusted. Primary only, before the secondary starts.
     pub(crate) fn init_primary(clocks: Clocks) {
+        assert_placed();
         // Safety: the secondary isn't running yet, so nothing else touches the state.
         unsafe { ptr().write(SharedState::new(clocks, crate::LAYOUT_HASH)) };
+        // The semaphore is the HAL's alone and nothing holds it before the M33 runs: release it in
+        // case a previous run stopped while holding it.
+        pac::IPC.ipcsem(HAL_SEMAPHORE).write_value(pac::ipc::regs::Ipcsem(1));
+        set_clocks(clocks);
         flush();
+        PRIMARY_DONE.store(true, core::sync::atomic::Ordering::Release);
+    }
+
+    /// Set by this image's `init_primary`. In `.bss`, so zero at every boot: SRAM keeps a valid
+    /// looking shared state across resets, which says nothing about this boot.
+    static PRIMARY_DONE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+    /// Whether this boot's `init_primary` has run on this core (for `start_secondary`).
+    pub(crate) fn primary_initialized() -> bool {
+        PRIMARY_DONE.load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Whether SRAM holds a state written by an image of this layout (for `attach`).
+    pub(crate) fn initialized() -> bool {
+        // Safety: plain integer reads of the state's first words (any bit pattern is valid).
+        let (magic, hash) = unsafe {
+            (
+                core::ptr::addr_of!((*ptr()).magic).read_volatile(),
+                core::ptr::addr_of!((*ptr()).layout_hash).read_volatile(),
+            )
+        };
+        magic == MAGIC && hash == crate::LAYOUT_HASH
     }
 
     // CACHE.SCACTL (User's Manual 2.16.3.12): ENS, the M33's S-Cache enable. The S-Cache covers
@@ -126,18 +215,30 @@ mod runtime {
         }
     }
 
-    /// Check the state a primary left, for `init_secondary`.
+    /// For `init_secondary`: check the state a primary left, take this boot's start, give back
+    /// whatever a previous run of this core still held (an M33 restarted on its own), and copy the
+    /// clocks.
     pub(crate) fn attach() -> Result<(), SharedError> {
         assert_m33_uncached();
-        dcache_op(false, true);
-        // Safety: read-only; any bit pattern is a valid SharedState (plain integers).
-        unsafe { (*ptr()).check(crate::LAYOUT_HASH) }
-    }
-
-    /// The shared state, for reads of what doesn't change after init (the clocks).
-    pub(crate) fn state() -> &'static SharedState {
-        // Safety: written by init_primary before any reader on either core.
-        unsafe { &*ptr() }
+        assert_placed();
+        if !initialized() {
+            // Not even a valid state: don't take the lock a garbage state may not have set up.
+            return Err(
+                if unsafe { core::ptr::addr_of!((*ptr()).magic).read_volatile() } == MAGIC {
+                    SharedError::LayoutMismatch
+                } else {
+                    SharedError::NoPrimary
+                },
+            );
+        }
+        let core = crate::cpu::Core::current();
+        let clocks = with_lock(|s| {
+            s.take_start(crate::LAYOUT_HASH)?;
+            s.claims.release_all(core);
+            Ok(s.clocks)
+        })?;
+        set_clocks(clocks);
+        Ok(())
     }
 
     // IPCSEMn (User's Manual 3.2.3): a word read returns LOCK and sets it; writing 1 to LOCK
@@ -158,21 +259,40 @@ mod runtime {
         })
     }
 
+    /// Whether this core holds the semaphore (set and checked inside its critical section).
+    static HELD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
     /// Run `f` holding this core's critical section and IPC semaphore 0.
+    ///
+    /// The critical section is taken per attempt: while the other core holds the semaphore, this
+    /// core spins with interrupts enabled, so its interrupt latency doesn't include the other
+    /// core's hold time. `f` must not take the lock again (that panics rather than deadlocking).
     pub(crate) fn with_semaphore<R>(f: impl FnOnce() -> R) -> R {
-        critical_section::with(|_| {
-            let sem = pac::IPC.ipcsem(HAL_SEMAPHORE);
-            while sem.read().0 & 1 != 0 {
-                core::hint::spin_loop();
+        let sem = pac::IPC.ipcsem(HAL_SEMAPHORE);
+        let mut f = Some(f);
+        loop {
+            let done = critical_section::with(|_| {
+                if HELD.load(core::sync::atomic::Ordering::Relaxed) {
+                    panic!("embassy-ra: nested use of the cross-core lock");
+                }
+                if sem.read().0 & 1 != 0 {
+                    return None;
+                }
+                // Acquire: nothing protected may be accessed (by the compiler or the core) before
+                // the semaphore read that took the lock. The asm barrier is also a compiler fence.
+                cortex_m::asm::dmb();
+                HELD.store(true, core::sync::atomic::Ordering::Relaxed);
+                let r = (f.take().unwrap())();
+                HELD.store(false, core::sync::atomic::Ordering::Relaxed);
+                cortex_m::asm::dsb();
+                sem.write_value(pac::ipc::regs::Ipcsem(1));
+                Some(r)
+            });
+            if let Some(r) = done {
+                return r;
             }
-            // Acquire: nothing protected may be accessed (by the compiler or the core) before the
-            // semaphore read that took the lock. The asm barrier is also a compiler fence.
-            cortex_m::asm::dmb();
-            let r = f();
-            cortex_m::asm::dsb();
-            sem.write_value(pac::ipc::regs::Ipcsem(1));
-            r
-        })
+            core::hint::spin_loop();
+        }
     }
 }
 
@@ -248,5 +368,16 @@ mod tests {
             SharedState::new(clocks(), HASH).check(HASH ^ 1),
             Err(SharedError::LayoutMismatch)
         );
+    }
+
+    #[test]
+    fn secondary_needs_a_fresh_start() {
+        // init_secondary attaches once per start_secondary: SRAM keeps a valid state across
+        // resets, and an M33 started some other way must not attach to an old one.
+        let mut s = SharedState::new(clocks(), HASH);
+        assert_eq!(s.take_start(HASH), Err(SharedError::NotStarted));
+        s.arm_start();
+        assert_eq!(s.take_start(HASH), Ok(()));
+        assert_eq!(s.take_start(HASH), Err(SharedError::NotStarted));
     }
 }

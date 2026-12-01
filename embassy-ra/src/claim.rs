@@ -127,6 +127,24 @@ impl ClaimTable {
         }
     }
 
+    /// Release everything `core` owns (an M33 restarted on its own gives back its last run's
+    /// claims when it attaches again).
+    pub fn release_all(&mut self, core: Core) {
+        let code = owner_code(core);
+        for s in self
+            .peripherals
+            .iter_mut()
+            .chain(self.pins.iter_mut())
+            .chain(self.events.iter_mut())
+        {
+            if *s == code {
+                *s = FREE;
+            }
+        }
+        self.iel[core as usize] = [0; 3];
+        self.dma[core as usize] = 0;
+    }
+
     /// Release `r` if `core` owns it; otherwise do nothing.
     pub fn release(&mut self, r: Resource, core: Core) {
         if let Some((word, bit)) = self.per_core(r, core) {
@@ -140,9 +158,25 @@ impl ClaimTable {
     }
 }
 
+impl Resource {
+    /// Panic on a resource that doesn't exist, before the claim takes the cross-core lock (a panic
+    /// while holding it would leave the other core spinning).
+    fn validate(self) {
+        let ok = match self {
+            Resource::Peripheral(i) => (i as usize) < PERIPHERAL_COUNT,
+            Resource::Pin { port, pin } => port < PORTS && pin < 16,
+            Resource::Iel(n) => n < 96,
+            Resource::DmaChannel(c) => c < DMA_CHANNELS,
+            Resource::Event(e) => e < EVENTS,
+        };
+        assert!(ok, "embassy-ra: no such resource {:?}", self);
+    }
+}
+
 /// Claim `r` for the current core.
 #[cfg(not(test))]
 pub fn try_claim(r: Resource) -> Result<(), ClaimError> {
+    r.validate();
     let core = Core::current();
     crate::shared::with_lock(|s| s.claims.claim(r, core))
 }
@@ -156,8 +190,21 @@ pub(crate) fn claim_or_panic(r: Resource) {
 }
 
 /// Release `r` if the current core owns it.
+///
+/// # Safety
+///
+/// No driver of this core may still be using `r`: release only what you claimed yourself with
+/// [`try_claim`]. Releasing a resource a live driver holds lets the other core take it from under
+/// that driver.
 #[cfg(not(test))]
-pub fn release(r: Resource) {
+pub unsafe fn release(r: Resource) {
+    release_own(r)
+}
+
+/// Release a claim the HAL's own driver made, when that driver is done with it.
+#[cfg(not(test))]
+pub(crate) fn release_own(r: Resource) {
+    r.validate();
     let core = Core::current();
     crate::shared::with_lock(|s| s.claims.release(r, core))
 }
@@ -172,7 +219,7 @@ pub fn try_claim(_r: Resource) -> Result<(), ClaimError> {
     unimplemented!("claims need the target")
 }
 #[cfg(test)]
-pub fn release(_r: Resource) {
+pub(crate) fn release_own(_r: Resource) {
     unimplemented!("claims need the target")
 }
 
@@ -286,5 +333,25 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn release_all_for_one_core() {
+        // An M33 restarted on its own gives back everything its last run held.
+        let mut t = ClaimTable::new();
+        t.claim(P600, Cpu1).unwrap();
+        t.claim(Resource::Iel(4), Cpu1).unwrap();
+        t.claim(Resource::DmaChannel(2), Cpu1).unwrap();
+        t.claim(Resource::Event(0x18A), Cpu1).unwrap();
+        t.claim(Resource::Pin { port: 0, pin: 9 }, Cpu0).unwrap();
+        t.claim(Resource::Iel(4), Cpu0).unwrap();
+        t.release_all(Cpu1);
+        assert_eq!(t.claim(P600, Cpu1), Ok(()));
+        assert_eq!(t.claim(Resource::Iel(4), Cpu1), Ok(()));
+        assert_eq!(t.claim(Resource::DmaChannel(2), Cpu1), Ok(()));
+        assert_eq!(t.claim(Resource::Event(0x18A), Cpu0), Ok(()));
+        // CPU0's claims stand.
+        assert!(t.claim(Resource::Pin { port: 0, pin: 9 }, Cpu1).is_err());
+        assert!(t.claim(Resource::Iel(4), Cpu0).is_err());
     }
 }

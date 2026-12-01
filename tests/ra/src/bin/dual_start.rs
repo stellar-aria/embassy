@@ -18,6 +18,8 @@ const M33_VECTORS: u32 = 0x2210_0000;
 fn main() -> ! {
     let m = mailbox();
     m.clear();
+    // Before init_primary there is no shared state for the M33 to attach to.
+    defmt::assert_eq!(start_secondary(M33_VECTORS), Err(StartError::NotInitialized));
     let _p = embassy_ra::init_primary(embassy_ra::Config::with_rcc(rcc::Config::pll_1ghz(Hertz::mhz(24))));
     embassy_ra_tests::start_cycle_counter();
 
