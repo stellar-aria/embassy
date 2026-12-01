@@ -16,6 +16,17 @@ fn pfs(port: usize, pin: usize) -> u32 {
     pac::PFS.pfs(port * 16 + pin).read().0 & !(1 << 1)
 }
 
+/// Write P000's PmnPFS directly (PWPR unlocked around it), for setting up test conditions.
+fn write_pfs0(v: u32) {
+    let pwpr = pac::PFS.pwpr_s();
+    pwpr.write_value(pac::pfs::regs::PwprS(0));
+    pwpr.write_value(pac::pfs::regs::PwprS(1 << 6));
+    pac::PFS.pfs(0).write_value(pac::pfs::regs::Pfs(v));
+    pwpr.write_value(pac::pfs::regs::PwprS(0));
+    pwpr.write_value(pac::pfs::regs::PwprS(1 << 7));
+}
+
+const PCR: u32 = 1 << 4;
 const ASEL: u32 = 1 << 15;
 const PMR: u32 = 1 << 16;
 const PDR: u32 = 1 << 2;
@@ -27,14 +38,16 @@ async fn main(_spawner: Spawner) {
     let mut adc = Adc::new_blocking(p.ADC_B, Config::default());
     let before = pfs(0, 0);
     {
+        // A pull-up left on (by a boot stage, say) is turned off for the analog input (20.2).
+        write_pfs0(PCR);
         let pin = AnalogPin::new(p.P000.reborrow());
-        defmt::assert_eq!(pfs(0, 0) & (ASEL | PMR | PDR | PSEL), ASEL);
+        defmt::assert_eq!(pfs(0, 0) & (ASEL | PMR | PDR | PSEL | PCR), ASEL);
         let v = adc.blocking_read(pin.channel()).unwrap();
         defmt::info!("AN000 (unconnected): {}", v);
 
-        let _t = Temperature::new(p.TSN.reborrow(), CalPoint::C105);
+        let t = Temperature::new(p.TSN.reborrow(), CalPoint::C105);
         let mut out = [0u16; 3];
-        adc.blocking_read_many(&[Channel::vref(), Channel::temperature(), pin.channel()], &mut out)
+        adc.blocking_read_many(&[Channel::vref(), t.channel(), pin.channel()], &mut out)
             .unwrap();
         let alone = adc.blocking_read(Channel::vref()).unwrap();
         defmt::info!("scan {}, vref alone {}", out, alone);

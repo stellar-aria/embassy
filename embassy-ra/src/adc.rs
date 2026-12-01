@@ -32,10 +32,12 @@ pub enum Error {
     UnitMismatch,
     /// More than 8 channels in one scan (SAR mode's limit, 53.3.6).
     TooManyChannels,
-    /// The converter flagged the result as not guaranteed (ADDRn/ADEXDRn.ERR).
+    /// The same input twice in one scan: each input has one data register, so the earlier
+    /// result would be lost (53.3.5).
+    Duplicate,
+    /// The converter reported an error for the scan (ADERSR): the result is not guaranteed. (An
+    /// input beyond VREFL or VREFH is not an error: it reads 0 or 4095, 53.7.2.)
     Conversion,
-    /// Self-calibration reported an error (ADERSR).
-    Calibration,
 }
 
 /// A converter unit.
@@ -65,12 +67,15 @@ impl CalPoint {
     }
 }
 
-/// Something to convert: an analog input (from an [`AnalogPin`]) or an internal channel.
+/// Something to convert: an analog input (from [`AnalogPin::channel`]), the temperature sensor
+/// (from [`Temperature::channel`]), or the internal reference. It borrows what makes it valid,
+/// so it can't outlive the pin or the running sensor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
-pub struct Channel {
+pub struct Channel<'a> {
     /// ADCHCRn.CNVCS (53.2.3.1).
     cnvcs: u8,
+    _borrow: PhantomData<&'a ()>,
 }
 
 // Conversion channels (ADCHCRn.CNVCS, 53.2.3.1).
@@ -79,31 +84,25 @@ const CH_DIAG1: u8 = 0x61;
 const CH_TEMPERATURE: u8 = 0x64;
 const CH_VREF: u8 = 0x65;
 
-impl Channel {
-    /// Analog input ANnnn.
-    pub(crate) const fn an(n: u8) -> Self {
-        Self { cnvcs: n }
-    }
-
-    /// The temperature sensor (needs a [`Temperature`] running; [`Adc::blocking_temperature`]
-    /// converts it to °C).
-    pub const fn temperature() -> Self {
-        Self { cnvcs: CH_TEMPERATURE }
+impl<'a> Channel<'a> {
+    const fn new(cnvcs: u8) -> Self {
+        Self {
+            cnvcs,
+            _borrow: PhantomData,
+        }
     }
 
     /// The internal reference voltage, 0.77–0.84 V (Table 62.104).
     pub const fn vref() -> Self {
-        Self { cnvcs: CH_VREF }
+        Self::new(CH_VREF)
     }
 
     /// A unit's self-diagnosis voltage.
     pub(crate) const fn self_diagnosis(unit: Unit) -> Self {
-        Self {
-            cnvcs: match unit {
-                Unit::Adc0 => CH_DIAG0,
-                Unit::Adc1 => CH_DIAG1,
-            },
-        }
+        Self::new(match unit {
+            Unit::Adc0 => CH_DIAG0,
+            Unit::Adc1 => CH_DIAG1,
+        })
     }
 }
 
@@ -114,6 +113,18 @@ pub(crate) fn units(cnvcs: u8) -> (bool, bool) {
         6..=11 | 13 | 15 | CH_DIAG1 => (false, true),
         _ => (true, true),
     }
+}
+
+/// Check one scan of `cnvcs` before anything is written: at most 8 channels (53.3.6), no input
+/// twice (53.3.5), and all on one unit; the unit.
+pub(crate) fn check_scan(cnvcs: &[u8]) -> Result<Unit, Error> {
+    if cnvcs.len() > MAX_SCAN {
+        return Err(Error::TooManyChannels);
+    }
+    if cnvcs.iter().enumerate().any(|(i, c)| cnvcs[..i].contains(c)) {
+        return Err(Error::Duplicate);
+    }
+    unit_for_scan(cnvcs)
 }
 
 /// The unit for one scan of `cnvcs`: unit 0 unless a channel needs unit 1.
@@ -187,12 +198,19 @@ pub(crate) fn timing(adclk: Hertz) -> Timing {
     }
 }
 
-/// A data register's result (ADDRn/ADEXDRn: DATA 15:0, ERR 31).
-pub(crate) fn data_word(raw: u32) -> Result<u16, Error> {
-    if raw & (1 << 31) != 0 {
+/// A data register's result (ADDRn/ADEXDRn: DATA 15:0) and its ERR flag (bit 31), which is set
+/// by a converter error or by an overflow (53.5.12); [`Adc`] tells them apart with ADERSR.
+pub(crate) fn data_word(raw: u32) -> (u16, bool) {
+    (raw as u16, raw & (1 << 31) != 0)
+}
+
+/// A scan's outcome from its results' ERR flags and the unit's error flag: ERR without a converter
+/// error is an overflow (the input past a rail, the data clamped), which is a valid reading.
+pub(crate) fn scan_result(any_err: bool, unit_error: bool) -> Result<(), Error> {
+    if any_err && unit_error {
         Err(Error::Conversion)
     } else {
-        Ok(raw as u16)
+        Ok(())
     }
 }
 
@@ -214,6 +232,10 @@ const ADDOPCRC_12BIT: u32 = 0b10 << 16;
 const ADDOPCRC_UNSIGNED: u32 = 1 << 20;
 const TSCR_TSOE: u8 = 1 << 4;
 const TSCR_TSEN: u8 = 1 << 7;
+/// TEMPRCR.TSNKEEP (6.2.9), TEMPRLR.LOCK (6.2.10), PRCR key and PRC5 (19.2.1).
+const TEMPRCR_TSNKEEP: u8 = 1 << 3;
+const PRCR_KEY: u16 = 0xA5 << 8;
+const PRCR_PRC5: u16 = 1 << 5;
 /// TSCDR (CAL105/CAL125) and TSCDR2 (CAL−40), in the TSD area (55.2.2, 55.2.3).
 const TSCDR: *const u32 = 0x02C1_EDA0 as *const u32;
 const TSCDR2: *const u32 = 0x02C1_EDA4 as *const u32;
@@ -354,9 +376,10 @@ impl<'d, M: Mode> Adc<'d, M> {
         r.adsstr1().write_value(pac::adc::regs::Adsstr1(s23));
         r.adcalstcr()
             .write_value(pac::adc::regs::Adcalstcr(t.cal_sst as u32 | (t.cal_cst as u32) << 16));
-        // A/D start-up time (Table 62.91), then calibration, one unit at a time.
+        // A/D start-up time (Table 62.91), then calibration, one unit at a time, error and overflow
+        // flags cleared first (Table 53.17 step 4; they survive a module stop).
         delay_us(2);
-        r.aderscr().write_value(pac::adc::regs::Aderscr(0b11));
+        clear_error_flags();
         for unit in [Unit::Adc0, Unit::Adc1] {
             calibrate(unit);
         }
@@ -368,7 +391,7 @@ impl<'d, M: Mode> Adc<'d, M> {
 
     /// Program scan group 0 with `chs` (as virtual channels 0..) on the unit they need, and start
     /// it. `diag` makes it a self-diagnosis scan (16-bit signed differential results).
-    fn start(&mut self, chs: &[Channel], diag: Option<Diag>) -> Result<Unit, Error> {
+    fn start(&mut self, chs: &[Channel<'_>], diag: Option<Diag>) -> Result<Unit, Error> {
         if chs.len() > MAX_SCAN {
             return Err(Error::TooManyChannels);
         }
@@ -376,8 +399,10 @@ impl<'d, M: Mode> Adc<'d, M> {
         for (c, ch) in cn.iter_mut().zip(chs) {
             *c = ch.cnvcs;
         }
-        let unit = unit_for_scan(&cn[..chs.len()])?;
+        let unit = check_scan(&cn[..chs.len()])?;
         let r = pac::ADC_B;
+        // ADERSR and the overflow flags then report this scan only.
+        clear_error_flags();
         for n in 0..MAX_SCAN {
             let Some(ch) = chs.get(n) else {
                 r.adchcr(n).write_value(pac::adc::regs::Adchcr(0));
@@ -406,42 +431,44 @@ impl<'d, M: Mode> Adc<'d, M> {
         Ok(unit)
     }
 
-    /// After the scan: each channel's result, in order.
-    fn finish(&mut self, chs: &[Channel], out: &mut [u16]) -> Result<(), Error> {
+    /// After the scan on `unit`: each channel's result, in order. A result flagged ERR is an
+    /// error only if the unit reported a converter error (ADERSR); otherwise the flag is an
+    /// overflow (the input was beyond VREFL/VREFH) and the data is clamped to 0 or full scale
+    /// (53.5.12, 53.7.2).
+    fn finish(&mut self, unit: Unit, chs: &[Channel<'_>], out: &mut [u16]) -> Result<(), Error> {
         let r = pac::ADC_B;
         r.adscanendscr().write_value(pac::adc::regs::Adscanendscr(1));
         r.adrefcr().write_value(pac::adc::regs::Adrefcr(0));
-        let mut res = Ok(());
+        let mut flagged = false;
         for (o, ch) in out.iter_mut().zip(chs) {
             let raw = if ch.cnvcs < CH_DIAG0 {
                 r.addr(ch.cnvcs as usize).read().0
             } else {
                 r.adexdr((ch.cnvcs - CH_DIAG0) as usize).read().0
             };
-            match data_word(raw) {
-                Ok(v) => *o = v,
-                Err(e) => res = Err(e),
-            }
+            let (v, err) = data_word(raw);
+            *o = v;
+            flagged |= err;
         }
-        res
+        scan_result(flagged, r.adersr().read().0 & (1 << unit as u32) != 0)
     }
 
-    fn blocking_scan(&mut self, chs: &[Channel], out: &mut [u16], diag: Option<Diag>) -> Result<(), Error> {
-        self.start(chs, diag)?;
+    fn blocking_scan(&mut self, chs: &[Channel<'_>], out: &mut [u16], diag: Option<Diag>) -> Result<(), Error> {
+        let unit = self.start(chs, diag)?;
         wait("scan", || pac::ADC_B.adscanendsr().read().0 & 1 != 0);
-        self.finish(chs, out)
+        self.finish(unit, chs, out)
     }
 
     /// Convert one channel: a 12-bit result (0–4095 for VREFL–VREFH).
-    pub fn blocking_read(&mut self, ch: Channel) -> Result<u16, Error> {
+    pub fn blocking_read(&mut self, ch: Channel<'_>) -> Result<u16, Error> {
         let mut out = [0];
         self.blocking_scan(&[ch], &mut out, None)?;
         Ok(out[0])
     }
 
     /// Convert up to 8 channels in one scan, into `out` in the same order. All must be
-    /// convertible by one unit. Panics if the lengths differ.
-    pub fn blocking_read_many(&mut self, chs: &[Channel], out: &mut [u16]) -> Result<(), Error> {
+    /// convertible by one unit, and none twice. Panics if the lengths differ.
+    pub fn blocking_read_many(&mut self, chs: &[Channel<'_>], out: &mut [u16]) -> Result<(), Error> {
         assert_eq!(chs.len(), out.len(), "embassy-ra: ADC read_many lengths differ");
         if chs.is_empty() {
             return Ok(());
@@ -450,8 +477,8 @@ impl<'d, M: Mode> Adc<'d, M> {
     }
 
     /// The die temperature in °C (the temperature sensor must be running: `t`).
-    pub fn blocking_temperature(&mut self, t: &mut Temperature) -> Result<f32, Error> {
-        let code = self.blocking_read(Channel::temperature())?;
+    pub fn blocking_temperature(&mut self, t: &Temperature) -> Result<f32, Error> {
+        let code = self.blocking_read(t.channel())?;
         Ok(t.celsius(code))
     }
 
@@ -484,13 +511,16 @@ impl<'d> Adc<'d, Async> {
 
     /// Start the scan and wait for its end on the interrupt. Dropped early, the scan's unit is
     /// stopped and the scan-end flag and interrupt cleared.
-    async fn scan(&mut self, chs: &[Channel], out: &mut [u16], diag: Option<Diag>) -> Result<(), Error> {
+    async fn scan(&mut self, chs: &[Channel<'_>], out: &mut [u16], diag: Option<Diag>) -> Result<(), Error> {
         let slot = self.slot.unwrap();
         let unit = self.start(chs, diag)?;
         let guard = OnDrop::new(move || {
             let r = pac::ADC_B;
-            r.adstopr().write_value(pac::adc::regs::Adstopr(1 << (8 * unit as u32)));
-            wait("stop", || r.adsr().read().0 & (1 << unit as u32) == 0);
+            // Force-stop only a unit still converting (Table 53.56).
+            if r.adsr().read().0 & (1 << unit as u32) != 0 {
+                r.adstopr().write_value(pac::adc::regs::Adstopr(1 << (8 * unit as u32)));
+                wait("stop", || r.adsr().read().0 & (1 << unit as u32) == 0);
+            }
             r.adscanendscr().write_value(pac::adc::regs::Adscanendscr(1));
             r.adrefcr().write_value(pac::adc::regs::Adrefcr(0));
             icu::clear(slot);
@@ -506,18 +536,18 @@ impl<'d> Adc<'d, Async> {
         })
         .await;
         guard.defuse();
-        self.finish(chs, out)
+        self.finish(unit, chs, out)
     }
 
     /// Convert one channel (12-bit), waiting on the interrupt.
-    pub async fn read(&mut self, ch: Channel) -> Result<u16, Error> {
+    pub async fn read(&mut self, ch: Channel<'_>) -> Result<u16, Error> {
         let mut out = [0];
         self.scan(&[ch], &mut out, None).await?;
         Ok(out[0])
     }
 
     /// Convert up to 8 channels in one scan (see [`Adc::blocking_read_many`]).
-    pub async fn read_many(&mut self, chs: &[Channel], out: &mut [u16]) -> Result<(), Error> {
+    pub async fn read_many(&mut self, chs: &[Channel<'_>], out: &mut [u16]) -> Result<(), Error> {
         assert_eq!(chs.len(), out.len(), "embassy-ra: ADC read_many lengths differ");
         if chs.is_empty() {
             return Ok(());
@@ -526,22 +556,32 @@ impl<'d> Adc<'d, Async> {
     }
 
     /// The die temperature in °C (see [`Adc::blocking_temperature`]).
-    pub async fn temperature(&mut self, t: &mut Temperature<'_>) -> Result<f32, Error> {
-        let code = self.read(Channel::temperature()).await?;
+    pub async fn temperature(&mut self, t: &Temperature<'_>) -> Result<f32, Error> {
+        let code = self.read(t.channel()).await?;
         Ok(t.celsius(code))
     }
 }
 
-/// Self-calibrate `unit`: internal circuit, then gain and offset (53.3.8.2).
+/// Clear the error flags (ADERSR) and the overflow flags (ADOVFERSR, ADOVFCHSR0, ADOVFEXSR).
+fn clear_error_flags() {
+    let r = pac::ADC_B;
+    r.aderscr().write_value(pac::adc::regs::Aderscr(0b11));
+    r.adovferscr().write_value(pac::adc::regs::Adovferscr(0b11));
+    r.adovfchscr0().write_value(pac::adc::regs::Adovfchscr0(0x7F_FFFF)); // AN000..AN022
+    r.adovfexscr().write_value(pac::adc::regs::Adovfexscr(0x0077_0373)); // ADOVFEXSCR's bits
+}
+
+/// Self-calibrate `unit`: internal circuit, then gain and offset, both started by one write; the
+/// hardware runs them in order (ADCALSTR note 1, 53.3.8.2).
 fn calibrate(unit: Unit) {
     let r = pac::ADC_B;
     let u = unit as u32;
-    for step in [0b001, 0b010] {
-        r.adcalendscr().write_value(pac::adc::regs::Adcalendscr(1 << u));
-        r.adcalstr().write_value(pac::adc::regs::Adcalstr(step << (8 * u)));
-        wait("calibration", || r.adcalendsr().read().0 & (1 << u) != 0);
-        r.adcalendscr().write_value(pac::adc::regs::Adcalendscr(1 << u));
-    }
+    r.adcalendscr().write_value(pac::adc::regs::Adcalendscr(1 << u));
+    r.adcalstr().write_value(pac::adc::regs::Adcalstr(0b011 << (8 * u)));
+    wait("calibration", || {
+        r.adcalendsr().read().0 & (1 << u) != 0 && r.adsr().read().0 & (1 << (16 + u)) == 0
+    });
+    r.adcalendscr().write_value(pac::adc::regs::Adcalendscr(1 << u));
     if r.adersr().read().0 & (1 << u) != 0 {
         panic!("embassy-ra: ADC unit {} calibration error", u);
     }
@@ -557,12 +597,18 @@ impl<M: Mode> Drop for Adc<'_, M> {
             icu::clear(slot);
             cortex_m::peripheral::NVIC::unpend(slot);
         }
-        r.adstopr().write_value(pac::adc::regs::Adstopr(ADSTOPR_BOTH));
-        wait("stop", || r.adsr().read().0 & 0b11 == 0);
+        // Force-stop only a unit still converting (Table 53.56).
+        if r.adsr().read().0 & 0b11 != 0 {
+            r.adstopr().write_value(pac::adc::regs::Adstopr(ADSTOPR_BOTH));
+            wait("stop", || r.adsr().read().0 & 0b11 == 0);
+        }
         r.adsger().write_value(pac::adc::regs::Adsger(0));
         r.adclkenr().write_value(pac::adc::regs::Adclkenr(0));
         wait("clock stop", || r.adclksr().read().0 & 1 == 0);
         crate::shared::modify_mstp(crate::shared::MstpReg::D, |v| v | MSTPD_ADC);
+        // The A/D shut-down time before anyone releases the module stop again (53.11.6, Table
+        // 62.91: 1 µs).
+        delay_us(1);
         crate::claim::release_own(Resource::Peripheral(crate::peripheral_index::ADC_B));
     }
 }
@@ -585,8 +631,8 @@ impl<'d> AnalogPin<'d> {
     }
 
     /// The pin's conversion channel.
-    pub fn channel(&self) -> Channel {
-        Channel::an(self.channel)
+    pub fn channel(&self) -> Channel<'_> {
+        Channel::new(self.channel)
     }
 }
 
@@ -598,10 +644,16 @@ pub struct Temperature<'d> {
 }
 
 impl<'d> Temperature<'d> {
-    /// Start the sensor: TSEN, the 30 µs stabilization time, then output to the ADC (TSOE,
-    /// Table 55.2). `high` is this part's TSCDR calibration point (see [`CalPoint`]).
+    /// Start the sensor: the latch closed (TEMPRCR.TSNKEEP, once per reset), TSEN, the 30 µs
+    /// stabilization time, then output to the ADC (TSOE) (Fig 6.7 "TSN is used as sensor but not
+    /// reset", Fig 55.2, Table 55.2). `high` is this part's TSCDR calibration point (see
+    /// [`CalPoint`]).
+    ///
+    /// Panics if TEMPRCR was locked with TSNKEEP clear (TEMPRLR takes only two writes per reset,
+    /// 6.2.10), or if the other core holds the sensor.
     pub fn new(_tsn: Peri<'d, crate::peripherals::TSN>, high: CalPoint) -> Self {
         crate::claim::claim_or_panic(Resource::Peripheral(crate::peripheral_index::TSN));
+        close_tsn_latch();
         crate::shared::modify_mstp(crate::shared::MstpReg::D, |v| v & !MSTPD_TSN);
         let r = pac::TSN;
         r.tscr().write_value(pac::tsn::regs::Tscr(TSCR_TSEN));
@@ -626,14 +678,44 @@ impl<'d> Temperature<'d> {
         }
     }
 
+    /// The sensor's conversion channel, valid while it runs.
+    pub fn channel(&self) -> Channel<'_> {
+        Channel::new(CH_TEMPERATURE)
+    }
+
     /// °C for a 12-bit reading of the sensor.
     pub fn celsius(&self, code: u16) -> f32 {
         celsius(code, self.cal.0, self.cal.1, self.high)
     }
 }
 
+/// TEMPRCR.TSNKEEP = 1 if it isn't yet: unlock TEMPRLR, set it, lock (Fig 6.7, steps 1b–3b),
+/// with PRCR.PRC5 open around it (6.2.9). TEMPRCR keeps its value across most resets, so it is
+/// often already set.
+fn close_tsn_latch() {
+    let s = pac::SYSC;
+    if s.temprcr().read().0 & TEMPRCR_TSNKEEP != 0 {
+        return;
+    }
+    crate::shared::with_register_lock(|| {
+        let prcr = s.prcr_s().read().0 & 0xFF;
+        s.prcr_s()
+            .write_value(pac::sysc::regs::PrcrS(PRCR_KEY | prcr | PRCR_PRC5));
+        s.temprlr().write_value(pac::sysc::regs::Temprlr(0));
+        s.temprcr()
+            .write_value(pac::sysc::regs::Temprcr(s.temprcr().read().0 | TEMPRCR_TSNKEEP));
+        s.temprlr().write_value(pac::sysc::regs::Temprlr(1));
+        s.prcr_s().write_value(pac::sysc::regs::PrcrS(PRCR_KEY | prcr));
+    });
+    if s.temprcr().read().0 & TEMPRCR_TSNKEEP == 0 {
+        panic!("embassy-ra: TEMPRCR is locked with TSNKEEP clear; the temperature sensor needs it set (Fig 6.7)");
+    }
+}
+
 impl Drop for Temperature<'_> {
     fn drop(&mut self) {
+        // Output off, then the sensor (Fig 55.2 steps 10b, 11b).
+        pac::TSN.tscr().write_value(pac::tsn::regs::Tscr(TSCR_TSEN));
         pac::TSN.tscr().write_value(pac::tsn::regs::Tscr(0));
         crate::shared::modify_mstp(crate::shared::MstpReg::D, |v| v | MSTPD_TSN);
         crate::claim::release_own(Resource::Peripheral(crate::peripheral_index::TSN));
@@ -726,8 +808,24 @@ mod tests {
 
     #[test]
     fn data_word() {
-        assert_eq!(super::data_word(0x0000_0ABC), Ok(0xABC));
-        assert_eq!(super::data_word(0x8000_0ABC), Err(Error::Conversion));
+        assert_eq!(super::data_word(0x0000_0ABC), (0xABC, false));
+        assert_eq!(super::data_word(0x8000_0FFF), (0xFFF, true));
+    }
+
+    #[test]
+    fn overflow_is_a_reading() {
+        assert_eq!(super::scan_result(false, false), Ok(()));
+        // ERR from an overflow alone (input at VREFH or VREFL): clamped data, a valid reading.
+        assert_eq!(super::scan_result(true, false), Ok(()));
+        assert_eq!(super::scan_result(true, true), Err(Error::Conversion));
+    }
+
+    #[test]
+    fn check_scan() {
+        assert_eq!(super::check_scan(&[0x65, 0x64, 0x10]), Ok(Unit::Adc0));
+        assert_eq!(super::check_scan(&[0x65, 0x65]), Err(Error::Duplicate));
+        assert_eq!(super::check_scan(&[0x65; 9]), Err(Error::TooManyChannels));
+        assert_eq!(super::check_scan(&[0x00, 0x06]), Err(Error::UnitMismatch));
     }
 
     #[test]

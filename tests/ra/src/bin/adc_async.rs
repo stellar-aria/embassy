@@ -26,11 +26,9 @@ async fn main(_spawner: Spawner) {
         defmt::info!("vref async {}, blocking {}", a, b);
         defmt::assert!((a as i32 - b as i32).abs() <= 16);
 
-        let _t = Temperature::new(p.TSN.reborrow(), CalPoint::C105);
+        let t = Temperature::new(p.TSN.reborrow(), CalPoint::C105);
         let mut out = [0u16; 2];
-        adc.read_many(&[Channel::vref(), Channel::temperature()], &mut out)
-            .await
-            .unwrap();
+        adc.read_many(&[Channel::vref(), t.channel()], &mut out).await.unwrap();
         defmt::assert!((out[0] as i32 - b as i32).abs() <= 16 && out[1] > 0 && out[1] < 4095);
 
         // AN000 is unit 0's, AN006 unit 1's: one scan can't have both.
@@ -39,13 +37,18 @@ async fn main(_spawner: Spawner) {
         let r = adc.read_many(&[an0.channel(), an6.channel()], &mut out).await;
         defmt::assert_eq!(r, Err(Error::UnitMismatch));
         defmt::assert_eq!(pac::ADC_B.adsr().read().0 & 0b11, 0, "a scan started");
+        // The same input twice: the earlier result would be overwritten (53.3.5).
+        defmt::assert_eq!(
+            adc.read_many(&[Channel::vref(), Channel::vref()], &mut out).await,
+            Err(Error::Duplicate)
+        );
         let nine = [Channel::vref(); 9];
         let mut out9 = [0u16; 9];
         defmt::assert_eq!(adc.read_many(&nine, &mut out9).await, Err(Error::TooManyChannels));
 
         // A read dropped once its scan has started.
         {
-            let mut f = core::pin::pin!(adc.read(Channel::temperature()));
+            let mut f = core::pin::pin!(adc.read(t.channel()));
             defmt::assert!(poll_once(f.as_mut()).is_pending());
         }
         defmt::assert_eq!(pac::ADC_B.adsr().read().0 & 0b11, 0, "converter still running");
