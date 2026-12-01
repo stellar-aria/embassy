@@ -28,11 +28,14 @@ Only the RA8M2 (`r7ka8m2jf` feature), on both cores, running Secure:
   completes after the last transfer.
 - **SPI** (`spi`): SPI0 and SPI1 (`SPI0_B`, `SPI1_B`) as masters, with `embedded-hal` 1.0 `SpiBus`.
   `Spi::new_blocking(p.SPI0_B, sck, mosi, miso, config)` for blocking transfers, or `Spi::new(.., tx_dma, rx_dma,
-  config)` to move data by DMA as well (async, with `embedded-hal-async` `SpiBus`). 8-, 16- and 32-bit words, all four
+  config)` to move data by DMA as well (async, with `embedded-hal-async` `SpiBus` for u8, u16 and u32). 8-, 16- and 32-bit words, all four
   modes, either bit order; the bit rate is the fastest at or below `Config::frequency` from PCLKA (`Spi::frequency()`
   reports it). Frames go back to back (a burst with no inter-frame delay), so chip select is a GPIO (for example
   through `embassy-embedded-hal`'s `SpiDevice`). Pin traits (`SckPin`, `MosiPin`, `MisoPin`, `CsPin`) come from the
-  manual's pin-function tables; one SPI's pins must share a pin group (`_A`, `_B`, `_C`), or the constructor panics.
+  manual's pin-function tables; one SPI's pins must share a pin group (`_A`, `_B`, `_C`, User's Manual 20.6), or the
+  constructor panics, and they get the drive capability the SPI timing assumes (Table 62.63). With the M85 D-cache on,
+  DMA receives the frames that land in a partly covered cache line into the driver's own buffer, so data next to a
+  receive buffer may be written during a transfer.
 - **ELC software events** (`elc::software_event(n)`): `icu::Event::ELC_SWEVT0`/`ELC_SWEVT1`, for starting a DTC or DMA
   transfer from software.
 
@@ -93,7 +96,7 @@ for t in hello clocks clocks_from_running_pll clocks_from_running_pll2 clocks_wi
          gpio pfs_relocked gpio_reset_state timer time_priority alarm_across_wrap half_and_wrap \
          dma_memcpy dma_memcpy_dcache dma_memcpy_neighbour dma_recreate dma_dtcm dma_event dma_cancel \
          dma_chunk_events dma_event_claim dtc_swevt dtc_two peripherals_take ipc_recreate \
-         spi_loopback spi_modes spi_rate spi_pins spi_dma spi_dma_cancel; do
+         spi_loopback spi_modes spi_rate spi_pins spi_dma spi_dma_cancel spi_dma_neighbour; do
     cargo run --release --bin $t || break
 done
 for t in dual_hello dual_start dual_claim dual_claim_dcache dual_rmw_race dual_time dual_ipc dual_ipc_overflow \

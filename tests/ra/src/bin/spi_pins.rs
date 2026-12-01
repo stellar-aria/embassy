@@ -35,6 +35,11 @@ async fn main(_spawner: Spawner) {
         for pin in [10, 11, 9] {
             defmt::assert_eq!(pfs(6, pin) & (0x1F << 24 | PMR), PSEL_SPI | PMR, "P6{=usize:02}", pin);
         }
+        // Drive capability (DSCR, bits 11:10) as Table 62.63's conditions: high-speed high drive
+        // (0b10) for RSPCKA_B, high drive (0b11) for the others.
+        defmt::assert_eq!((pfs(6, 10) >> 10) & 3, 0b10, "RSPCKA_B drive");
+        defmt::assert_eq!((pfs(6, 11) >> 10) & 3, 0b11, "MOSIA_B drive");
+        defmt::assert_eq!((pfs(6, 9) >> 10) & 3, 0b11, "MISOA_B drive");
     }
     defmt::assert_eq!([pfs(6, 10), pfs(6, 11), pfs(6, 9)], before);
     defmt::assert_eq!(before, [0, 0, 0]);
@@ -43,9 +48,23 @@ async fn main(_spawner: Spawner) {
     let sck = spi::SckPin::<SPI0_B>::group(&*p.P610);
     let mosi = spi::MosiPin::<SPI0_B>::group(&*p.P701);
     defmt::assert_eq!((sck, mosi), (Some('B'), Some('C')));
-    defmt::assert_eq!(spi::__test_check_groups(&[sck, mosi]), Err(('B', 'C')));
+    let e = spi::__test_check_groups(&[("SCK", sck), ("MOSI", mosi)]).unwrap_err();
+    defmt::assert_eq!((e.a, e.b), (("SCK", 'B'), ("MOSI", 'C')));
 
+    // A loopback left on by a dropped driver doesn't carry over to the next one (SPCR2 survives
+    // the module stop).
+    {
+        let mut spi = Spi::new_blocking(
+            p.SPI0_B.reborrow(),
+            p.P610.reborrow(),
+            p.P611.reborrow(),
+            p.P609.reborrow(),
+            Config::default(),
+        );
+        spi.__test_loopback(true);
+    }
     // The pins are free again.
     let _spi = Spi::new_blocking(p.SPI0_B, p.P610, p.P611, p.P609, Config::default());
+    defmt::assert_eq!(pac::SPI0_B.spcr2().read().0, 0, "SPCR2 left over");
     embassy_ra_tests::pass()
 }

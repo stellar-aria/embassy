@@ -481,7 +481,7 @@ pub(crate) fn bus_addr(addr: usize) -> u32 {
     }
 }
 
-fn dcache_on() -> bool {
+pub(crate) fn dcache_on() -> bool {
     Core::current() == Core::Cpu0 && crate::cache::dcache_enabled()
 }
 

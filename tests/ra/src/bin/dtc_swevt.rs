@@ -33,7 +33,7 @@ fn dst(i: usize) -> u32 {
 #[embassy_executor::main]
 async fn main(_spawner: Spawner) {
     let p = embassy_ra::init_primary(embassy_ra::Config::with_rcc(rcc::Config::pll_1ghz(Hertz::mhz(24))));
-    let mut dtc = Dtc::new(p.DTC0);
+    let dtc = Dtc::new(p.DTC0);
     let src: [u32; 8] = core::array::from_fn(|i| 0xC0DE_0000 + i as u32);
     unsafe {
         core::ptr::addr_of_mut!(DST)

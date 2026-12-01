@@ -17,6 +17,19 @@ async fn main(_spawner: Spawner) {
     let p = embassy_ra::init_primary(embassy_ra::Config::with_rcc(rcc::Config::pll_1ghz(Hertz::mhz(24))));
     let mut config = Config::default();
     config.frequency = Hertz::mhz(10);
+    let mut p = p;
+    // Transmit only (no MISO pin) and receive only (no MOSI pin; 0 words are sent).
+    {
+        let mut spi = Spi::new_blocking_txonly(p.SPI0_B.reborrow(), p.P610.reborrow(), p.P611.reborrow(), config);
+        spi.blocking_write(&[1u8, 2, 3, 4, 5]).unwrap();
+    }
+    {
+        let mut spi = Spi::new_blocking_rxonly(p.SPI0_B.reborrow(), p.P610.reborrow(), p.P609.reborrow(), config);
+        spi.__test_loopback(true);
+        let mut rx = [0xEEu8; 7];
+        spi.blocking_read(&mut rx).unwrap();
+        defmt::assert_eq!(rx, [0u8; 7]);
+    }
     let mut spi = Spi::new_blocking(p.SPI0_B, p.P610, p.P611, p.P609, config);
     spi.__test_loopback(true);
 

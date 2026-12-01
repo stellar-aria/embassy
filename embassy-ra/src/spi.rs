@@ -2,8 +2,11 @@
 //!
 //! The SPI's signals are named by channel letter: A for SPI0 (`MOSIA`, `RSPCKA`, `SSLA0`), B for
 //! SPI1. A pin's function name also carries a pin group, `_A`, `_B` or `_C` (`MOSIA_B`): all the
-//! pins one SPI uses must come from the same group (20.6). The pin traits below are generated from
-//! the manual's pin-function tables (section 20.6, through `renesas-ra-metapac`'s metadata).
+//! pins one SPI uses must come from the same group (20.6: "When assigning IIC, SPI, SSIE, and SDHI
+//! functionality, select the functional pins having the same suffix"). The pin traits below are
+//! generated from the manual's pin-function tables (section 20.6, through `renesas-ra-metapac`'s
+//! metadata). The pins get the drive capability the SPI timing assumes (Table 62.63): high-speed
+//! high drive for group B's RSPCK, high drive for the rest.
 //!
 //! The operation clock (TCLK) is PCLKA (SPCR.BPEN = 1, the synchronization circuit bypassed,
 //! 43.2.3); the bit rate is TCLK / (2 × (SPBR + 1) × 2^BRDV) (43.2.5).
@@ -16,7 +19,7 @@ use embedded_hal_1::spi::{Mode, Phase, Polarity};
 
 use crate::claim::Resource;
 use crate::dma::{Dma, Word};
-use crate::gpio::PeripheralPin;
+use crate::gpio::{Drive, PeripheralPin};
 use crate::icu::Event;
 use crate::mode::{Async, Blocking, Mode as DriverMode};
 use crate::pac;
@@ -61,9 +64,12 @@ const SPSR_MODF: u32 = 1 << 26;
 const SPSR_ERRORS: u32 = SPSR_OVRF | SPSR_MODF | 1 << 27 | 1 << 28; // OVRF, MODF, PERF, UDRF
 const SPSR_SPTEF: u32 = 1 << 29;
 const SPSR_SPRF: u32 = 1 << 31;
+/// SPSRC's flag-clear bits (43.2.13): SPDRFC 23, OVRFC 24, MODFC 26 to SPRFC 31; bit 25 is reserved.
+const SPSRC_FLAGS: u32 = 0xFD80_0000;
 /// FIFO stages each way (43.2.1).
 const FIFO: usize = 4;
-/// SPSR polls waiting for the bus to go idle after the last frame.
+/// Polls without progress before a transfer is declared stalled (a panic naming the SPI's state),
+/// in the blocking loop and in the async paths' waits for the transmit FIFO and the bus.
 const IDLE_POLLS: u32 = 10_000_000;
 
 /// Bit order of each word on the wire.
@@ -125,28 +131,42 @@ pub(crate) fn spcmd(mode: Mode, order: BitOrder, bits: u8, brdv: u8) -> u32 {
 }
 
 /// The pins' groups agree (20.6: one SPI's pins are all `_A`, all `_B` or all `_C`); else the
-/// first two that differ.
-pub(crate) fn check_groups(groups: &[Option<char>]) -> Result<(), (char, char)> {
-    let mut seen: Option<char> = None;
-    for g in groups.iter().flatten() {
+/// first two pins (by role, `"SCK"`) that differ, with their groups.
+pub(crate) fn check_groups(pins: &[(&'static str, Option<char>)]) -> Result<(), GroupMismatch> {
+    let mut seen: Option<(&'static str, char)> = None;
+    for &(role, g) in pins {
+        let Some(g) = g else { continue };
         match seen {
-            Some(s) if s != *g => return Err((s, *g)),
-            _ => seen = Some(*g),
+            Some((r, s)) if s != g => {
+                return Err(GroupMismatch {
+                    a: (r, s),
+                    b: (role, g),
+                });
+            }
+            Some(_) => {}
+            None => seen = Some((role, g)),
         }
     }
     Ok(())
 }
 
+/// Two of an SPI's pins from different pin groups: (role, group) each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct GroupMismatch {
+    pub a: (&'static str, char),
+    pub b: (&'static str, char),
+}
+
 /// [`check_groups`], for the hardware tests.
 #[cfg(feature = "_test")]
 #[doc(hidden)]
-pub fn __test_check_groups(groups: &[Option<char>]) -> Result<(), (char, char)> {
-    check_groups(groups)
+pub fn __test_check_groups(pins: &[(&'static str, Option<char>)]) -> Result<(), GroupMismatch> {
+    check_groups(pins)
 }
 
 pub(crate) mod sealed {
     pub trait Instance {
-        const INDEX: u8;
         fn regs() -> crate::pac::spi::Spi;
     }
 }
@@ -162,16 +182,11 @@ pub trait Instance: sealed::Instance + embassy_hal_internal::PeripheralType + 's
     const RXI: Event;
     /// SPIn_SPTI, transmit buffer empty (Table 14.5).
     const TXI: Event;
-    /// SPIn_SPEI, error (Table 14.5).
-    const ERI: Event;
-    /// SPIn_SPCEND, communication end (Table 14.5).
-    const CEI: Event;
 }
 
 macro_rules! instance {
-    ($name:ident, $index:expr, $mstpb:expr, $event:expr) => {
+    ($name:ident, $mstpb:expr, $event:expr) => {
         impl sealed::Instance for crate::peripherals::$name {
-            const INDEX: u8 = $index;
             fn regs() -> pac::spi::Spi {
                 pac::$name
             }
@@ -181,14 +196,12 @@ macro_rules! instance {
             const CLAIM: u16 = crate::peripheral_index::$name;
             const RXI: Event = Event($event);
             const TXI: Event = Event($event + 1);
-            const ERI: Event = Event($event + 3);
-            const CEI: Event = Event($event + 4);
         }
     };
 }
 // Events: SPI0 0x318 (SPRI), 0x319 (SPTI), 0x31A (SPII), 0x31B (SPEI), 0x31C (SPCEND); SPI1 0x31D..0x321.
-instance!(SPI0_B, 0, 19, 0x318);
-instance!(SPI1_B, 1, 18, 0x31D);
+instance!(SPI0_B, 19, 0x318);
+instance!(SPI1_B, 18, 0x31D);
 
 #[cfg(not(test))]
 fn pclka() -> Hertz {
@@ -215,8 +228,15 @@ pub struct Spi<'d, M: DriverMode> {
     rx_dma: Option<Dma<'d>>,
     txi: Event,
     rxi: Event,
+    /// Where async DMA receives the frames that land in a cache line the read buffer only partly
+    /// covers, with the M85 D-cache on (copied in by the CPU afterwards).
+    bounce: Bounce,
     _mode: PhantomData<(&'d (), M)>,
 }
+
+/// Two whole cache lines: the head and the tail edge of a DMA read buffer.
+#[repr(C, align(32))]
+struct Bounce(core::cell::UnsafeCell<[u8; 2 * crate::cache::LINE]>);
 
 impl<'d> Spi<'d, Blocking> {
     /// A full-duplex master on `sck`, `mosi` and `miso`.
@@ -230,38 +250,21 @@ impl<'d> Spi<'d, Blocking> {
         miso: Peri<'d, impl MisoPin<T>>,
         config: Config,
     ) -> Self {
-        let groups = [sck.group(), mosi.group(), miso.group()];
-        let (s, o, i) = (sck.psel(), mosi.psel(), miso.psel());
-        Self::new_inner(
-            peri,
-            &groups,
-            [
-                Some((sck.into(), s)),
-                Some((mosi.into(), o)),
-                Some((miso.into(), i)),
-                None,
-            ],
-            None,
-            config,
-        )
+        let groups = [("SCK", sck.group()), ("MOSI", mosi.group()), ("MISO", miso.group())];
+        let pins = [Some(sck_pin(sck)), Some(mosi_pin(mosi)), Some(miso_pin(miso)), None];
+        Self::new_inner(peri, &groups, pins, None, config)
     }
 
-    /// A transmit-only master (no MISO): reads return 0.
+    /// A transmit-only master (no MISO pin; what reads receive is unspecified).
     pub fn new_blocking_txonly<T: Instance>(
         peri: Peri<'d, T>,
         sck: Peri<'d, impl SckPin<T>>,
         mosi: Peri<'d, impl MosiPin<T>>,
         config: Config,
     ) -> Self {
-        let groups = [sck.group(), mosi.group()];
-        let (s, o) = (sck.psel(), mosi.psel());
-        Self::new_inner(
-            peri,
-            &groups,
-            [Some((sck.into(), s)), Some((mosi.into(), o)), None, None],
-            None,
-            config,
-        )
+        let groups = [("SCK", sck.group()), ("MOSI", mosi.group())];
+        let pins = [Some(sck_pin(sck)), Some(mosi_pin(mosi)), None, None];
+        Self::new_inner(peri, &groups, pins, None, config)
     }
 
     /// A receive-only master (no MOSI; the SPI still clocks out 0x00 words, on no pin).
@@ -271,35 +274,61 @@ impl<'d> Spi<'d, Blocking> {
         miso: Peri<'d, impl MisoPin<T>>,
         config: Config,
     ) -> Self {
-        let groups = [sck.group(), miso.group()];
-        let (s, i) = (sck.psel(), miso.psel());
-        Self::new_inner(
-            peri,
-            &groups,
-            [Some((sck.into(), s)), None, Some((miso.into(), i)), None],
-            None,
-            config,
-        )
+        let groups = [("SCK", sck.group()), ("MISO", miso.group())];
+        let pins = [Some(sck_pin(sck)), None, Some(miso_pin(miso)), None];
+        Self::new_inner(peri, &groups, pins, None, config)
     }
+}
+
+/// A pin for [`PeripheralPin::new`]: the pin, its PSEL, and the drive Table 62.63 assumes.
+type RoutedPin<'d> = (Peri<'d, crate::gpio::AnyPin>, u8, Drive);
+
+/// RSPCK: high-speed high drive in pin group B, high drive elsewhere (Table 62.63's conditions).
+fn sck_pin<'d, T: Instance>(p: Peri<'d, impl SckPin<T>>) -> RoutedPin<'d> {
+    let drive = if p.group() == Some('B') {
+        Drive::HighSpeedHigh
+    } else {
+        Drive::High
+    };
+    let psel = p.psel();
+    (p.into(), psel, drive)
+}
+
+/// MOSI: high drive (Table 62.63's conditions).
+fn mosi_pin<'d, T: Instance>(p: Peri<'d, impl MosiPin<T>>) -> RoutedPin<'d> {
+    let psel = p.psel();
+    (p.into(), psel, Drive::High)
+}
+
+/// MISO: high drive (Table 62.63's conditions; it matters when the pin is an output, in slave mode).
+fn miso_pin<'d, T: Instance>(p: Peri<'d, impl MisoPin<T>>) -> RoutedPin<'d> {
+    let psel = p.psel();
+    (p.into(), psel, Drive::High)
 }
 
 impl<'d, M: DriverMode> Spi<'d, M> {
     fn new_inner<T: Instance>(
         _peri: Peri<'d, T>,
-        groups: &[Option<char>],
-        pins: [Option<(Peri<'d, crate::gpio::AnyPin>, u8)>; 4],
+        groups: &[(&'static str, Option<char>)],
+        pins: [Option<RoutedPin<'d>>; 4],
         dma: Option<(Dma<'d>, Dma<'d>)>,
         config: Config,
     ) -> Self {
-        if let Err((a, b)) = check_groups(groups) {
+        if let Err(GroupMismatch { a, b }) = check_groups(groups) {
             panic!(
-                "embassy-ra: SPI pins from two pin groups, _{} and _{} (User's Manual 20.6)",
-                a, b
+                "embassy-ra: SPI {} is in pin group _{} but {} in _{}; one SPI's pins must share a group (User's Manual 20.6)",
+                a.0, a.1, b.0, b.1
             );
         }
         crate::claim::claim_or_panic(Resource::Peripheral(T::CLAIM));
-        let pins = pins.map(|p| p.map(|(pin, psel)| PeripheralPin::new(pin, psel)));
+        let pins = pins.map(|p| p.map(|(pin, psel, drive)| PeripheralPin::new(pin, psel, drive)));
         crate::shared::modify_mstp(crate::shared::MstpReg::B, |v| v & !(1 << T::MSTPB));
+        // SPCR2 and SPDECR survive a module stop: whatever a previous driver (or program) left
+        // there, loopback included, goes (43.2.2, 43.2.4).
+        let r = T::regs();
+        r.spcr().write_value(pac::spi::regs::Spcr(0));
+        r.spcr2().write_value(pac::spi::regs::Spcr2(0));
+        r.spdecr().write_value(pac::spi::regs::Spdecr(0));
         let mut this = Self {
             regs: T::regs(),
             claim: T::CLAIM,
@@ -313,6 +342,7 @@ impl<'d, M: DriverMode> Spi<'d, M> {
             rx_dma: None,
             txi: T::TXI,
             rxi: T::RXI,
+            bounce: Bounce(core::cell::UnsafeCell::new([0; 2 * crate::cache::LINE])),
             _mode: PhantomData,
         };
         if let Some((tx, rx)) = dma {
@@ -339,7 +369,7 @@ impl<'d, M: DriverMode> Spi<'d, M> {
         r.spdcr().write_value(pac::spi::regs::Spdcr(0));
         r.spdcr2().write_value(pac::spi::regs::Spdcr2(0));
         r.spfcr().write_value(pac::spi::regs::Spfcr(1)); // SPFRST: empty both FIFOs.
-        r.spsrc().write_value(pac::spi::regs::Spsrc(0xFF80_0000)); // clear every flag
+        clear_flags(r, SPSRC_FLAGS);
         // Master, PCLKA as TCLK, 4-wire Motorola SPI, full duplex.
         // No delay between burst frames (BFDS, with SPCMD.SSLKP). RSPCK stops while the receive
         // FIFO is full instead of overrunning it (SCKASE, 43.3.10.1).
@@ -358,12 +388,13 @@ impl<'d, M: DriverMode> Spi<'d, M> {
     #[cfg(feature = "_test")]
     #[doc(hidden)]
     pub fn __test_loopback(&mut self, on: bool) {
+        // SPCR2 changes with the SPI disabled; SPE is off between transfers anyway.
         let r = self.regs;
         let spcr = r.spcr().read().0;
         r.spcr().write_value(pac::spi::regs::Spcr(spcr & !SPCR_SPE));
         r.spcr2()
             .modify(|v| v.0 = if on { v.0 | SPCR2_SPLP2 } else { v.0 & !SPCR2_SPLP2 });
-        r.spcr().write_value(pac::spi::regs::Spcr(spcr & !SPCR_SPE));
+        r.spcr().write_value(pac::spi::regs::Spcr(spcr));
     }
 
     /// Set the word size (SPCMD0.SPB) for `W` and burst mode (SSLKP) with the SPI disabled, and
@@ -374,7 +405,7 @@ impl<'d, M: DriverMode> Spi<'d, M> {
         self.bits = bits;
         r.spcmd(0)
             .modify(|v| v.0 = (v.0 & !(0x1F << 16)) | ((bits as u32 - 1) << 16) | SPCMD_SSLKP);
-        r.spsrc().write_value(pac::spi::regs::Spsrc(SPSR_ERRORS));
+        clear_flags(r, SPSR_ERRORS);
     }
 
     /// [`Self::prepare`], then enable the SPI.
@@ -395,7 +426,7 @@ impl<'d, M: DriverMode> Spi<'d, M> {
         }
         r.spcr().modify(|v| v.0 &= !SPCR_SPE);
         let s = r.spsr().read().0;
-        r.spsrc().write_value(pac::spi::regs::Spsrc(SPSR_ERRORS));
+        clear_flags(r, SPSR_ERRORS);
         if s & SPSR_OVRF != 0 {
             Err(Error::Overrun)
         } else if s & SPSR_MODF != 0 {
@@ -521,27 +552,18 @@ impl<'d> Spi<'d, Async> {
         rx_dma: Dma<'d>,
         config: Config,
     ) -> Self {
-        let groups = [sck.group(), mosi.group(), miso.group()];
-        let (s, o, i) = (sck.psel(), mosi.psel(), miso.psel());
-        Self::new_inner(
-            peri,
-            &groups,
-            [
-                Some((sck.into(), s)),
-                Some((mosi.into(), o)),
-                Some((miso.into(), i)),
-                None,
-            ],
-            Some((tx_dma, rx_dma)),
-            config,
-        )
+        let groups = [("SCK", sck.group()), ("MOSI", mosi.group()), ("MISO", miso.group())];
+        let pins = [Some(sck_pin(sck)), Some(mosi_pin(mosi)), Some(miso_pin(miso)), None];
+        Self::new_inner(peri, &groups, pins, Some((tx_dma, rx_dma)), config)
     }
 
     /// Send `write` and receive into `read` at once, by DMA; unequal lengths as
     /// [`Spi::blocking_transfer`].
     ///
-    /// With the M85 D-cache on, don't write bytes that share a cache line with `read` while the
-    /// transfer runs (see [`crate::dma`]).
+    /// With the M85 D-cache on, frames that land in a cache line `read` only partly covers go
+    /// through the driver's own buffer and are copied in by the CPU, so data sharing those lines
+    /// is safe to write meanwhile. A transfer that stops making progress panics after a while;
+    /// wrap it in `embassy_time::with_timeout` to give up sooner.
     pub async fn transfer<W: Word>(&mut self, read: &mut [W], write: &[W]) -> Result<(), Error> {
         // Safety: both slices, borrowed for the whole transfer.
         unsafe { self.dma_raw(read.as_mut_ptr(), read.len(), write.as_ptr(), write.len()) }.await
@@ -589,25 +611,47 @@ impl<'d> Spi<'d, Async> {
             return Ok(());
         }
         let size = core::mem::size_of::<W>();
+        // With the D-cache on, frames landing in a line `read` only partly covers (`0..h`, `t..`)
+        // are received into `bounce` and copied in by the CPU at the end: the DMA never writes,
+        // and nothing invalidates, a line that also holds other data the CPU may be writing.
+        let (h, t) = if crate::dma::dcache_on() {
+            edge_frames(read as usize, read_len, size)
+        } else {
+            (0, read_len)
+        };
+        let bounce = self.bounce.0.get() as *mut u8;
+        let mid = (read.wrapping_add(h) as usize, (t - h) * size);
         // What the CPU wrote reaches SRAM before the receive buffer's lines leave the cache (in
-        // place, the same lines: cleaned first, so nothing is lost).
+        // place, the same lines: cleaned first, so nothing is lost). The fill word too: SRAM holds
+        // 0 only once it's written back (a cache on before `.bss` was zeroed would hold it).
         dcache_clean(write as usize, write_len * size);
-        dcache_invalidate_preserving(read as usize, read_len * size);
+        dcache_clean(SCRATCH.zero() as usize, 4);
+        dcache_invalidate_preserving(mid.0, mid.1);
+        if h > 0 || t < read_len {
+            // The bounce lines are the driver's own: nothing else to preserve.
+            crate::cache::clean_invalidate(bounce as usize, 2 * crate::cache::LINE);
+        }
 
         let r = self.regs;
         self.prepare::<W>();
         // The events pace the DMA only with their interrupt requests enabled (43.2.3).
         r.spcr().modify(|v| v.0 |= SPCR_SPTIE | SPCR_SPRIE);
-        let guard = OnDrop::new(move || abort(r));
+        // On a drop: after the channels have stopped (their futures drop first), the SPI stops,
+        // and lines the CPU may have fetched mid-transfer are dropped.
+        let guard = OnDrop::new(move || {
+            abort(r);
+            dcache_invalidate_after(mid.0, mid.1);
+        });
         let spdr = bus_addr(r.spdr().as_ptr() as usize);
         let (txi, rxi) = (self.txi, self.rxi);
         let tx_dma = self.tx_dma.as_mut().unwrap();
         let rx_dma = self.rx_dma.as_mut().unwrap();
+        let common = read_len.min(write_len);
         // The two sides run as separate chains: in a burst the last frame a segment sends stays
         // open until the next frame comes, so a segment's reception ends only once the transmit
         // side has moved on to the next segment.
         let tx_chain = async {
-            for (k, (start, end)) in segments(read_len, write_len).enumerate() {
+            for (k, (start, end)) in segments(n, [common]).enumerate() {
                 let (addr, inc) = if start < write_len {
                     (bus_addr(write.wrapping_add(start) as usize), true)
                 } else {
@@ -618,7 +662,8 @@ impl<'d> Spi<'d, Async> {
                 // Safety: SPDR and this segment's part of `write` (or the 0 word).
                 let dma = unsafe { tx_dma.paced::<W>(txi, addr, inc, spdr, false, count) };
                 // Once the channel is armed: the SPI enabled (first segment), or the
-                // transmit-buffer-empty flag cleared so that it sets, and signals, again.
+                // transmit-buffer-empty flag cleared so that it sets, and signals, again (its set
+                // condition is a level, 43.2.9).
                 let kick = async {
                     if k == 0 {
                         r.spcr().modify(|v| v.0 |= SPCR_SPE);
@@ -628,9 +673,7 @@ impl<'d> Spi<'d, Async> {
                 };
                 embassy_futures::join::join(dma, kick).await;
             }
-            while r.sptfsr().read().0 & 7 != FIFO as u32 {
-                embassy_futures::yield_now().await;
-            }
+            wait_for(r, "an empty transmit FIFO", || r.sptfsr().read().0 & 7 == FIFO as u32).await;
             r.spcmd(0).modify(|v| v.0 &= !SPCMD_SSLKP);
             // Safety: n - 1 < write_len words of `write`.
             let w = if n - 1 < write_len {
@@ -641,49 +684,67 @@ impl<'d> Spi<'d, Async> {
             r.spdr().write_value(pac::spi::regs::Spdr(w));
         };
         let rx_chain = async {
-            for (k, (start, end)) in segments(read_len, write_len).enumerate() {
-                let (addr, inc) = if start < read_len {
-                    (bus_addr(read.wrapping_add(start) as usize), true)
+            for (start, end) in segments(n, [common, h, t]) {
+                let (addr, inc) = if start < h {
+                    (bounce.wrapping_add(start * size) as usize, true)
+                } else if start < t {
+                    (read.wrapping_add(start) as usize, true)
+                } else if start < read_len {
+                    (
+                        bounce.wrapping_add(crate::cache::LINE + (start - t) * size) as usize,
+                        true,
+                    )
                 } else {
-                    (bus_addr(SCRATCH.sink() as usize), false)
+                    (SCRATCH.sink() as usize, false)
                 };
-                // Safety: SPDR and this segment's part of `read` (or the scratch word).
-                let dma = unsafe { rx_dma.paced::<W>(rxi, spdr, false, addr, inc, end - start) };
+                // Safety: SPDR and this segment's part of `read` (or the bounce or scratch words).
+                let dma = unsafe { rx_dma.paced::<W>(rxi, spdr, false, bus_addr(addr), inc, end - start) };
                 // Frames may already wait in the receive FIFO: clear its flag so that it sets,
-                // and signals, again for the newly armed channel.
+                // and signals, again for the newly armed channel. (The first segment's channel is
+                // armed before the transmit chain enables the SPI anyway: `join` polls this chain
+                // first.)
                 let kick = async {
-                    if k > 0 {
-                        r.spsrc().write_value(pac::spi::regs::Spsrc(SPSR_SPRF));
-                    }
+                    r.spsrc().write_value(pac::spi::regs::Spsrc(SPSR_SPRF));
                 };
                 embassy_futures::join::join(dma, kick).await;
             }
         };
         embassy_futures::join::join(rx_chain, tx_chain).await;
-        while r.spsr().read().0 & SPSR_IDLNF != 0 {
-            embassy_futures::yield_now().await;
-        }
+        wait_for(r, "the bus to go idle", || r.spsr().read().0 & SPSR_IDLNF == 0).await;
         guard.defuse();
         r.spcr().modify(|v| v.0 &= !(SPCR_SPTIE | SPCR_SPRIE));
         let res = self.end();
-        dcache_invalidate_after(read as usize, read_len * size);
+        dcache_invalidate_after(mid.0, mid.1);
+        if h > 0 || t < read_len {
+            // Safety: the driver's own lines, which only the DMA wrote.
+            unsafe { crate::cache::invalidate(bounce as usize, 2 * crate::cache::LINE) };
+            // Safety: frames 0..h and t..read_len of `read`, from the bounce lines.
+            unsafe {
+                core::ptr::copy_nonoverlapping(bounce, read as *mut u8, h * size);
+                core::ptr::copy_nonoverlapping(
+                    bounce.add(crate::cache::LINE),
+                    read.add(t) as *mut u8,
+                    (read_len - t) * size,
+                );
+            }
+        }
         res
     }
 }
 
-/// A DMA transfer's segments: `[start, end)` ranges of at most 65 535 frames, split where the
-/// shorter of `read_len` and `write_len` ends (one source and one destination mode each).
-fn segments(read_len: usize, write_len: usize) -> impl Iterator<Item = (usize, usize)> {
-    let n = read_len.max(write_len);
-    let common = read_len.min(write_len);
+/// `[start, end)` ranges covering `0..n`, of at most 65 535 frames (one DMA count), split at each
+/// of `cuts` (where a source or destination changes mode or place).
+fn segments<const C: usize>(n: usize, cuts: [usize; C]) -> impl Iterator<Item = (usize, usize)> {
     let mut pos = 0;
     core::iter::from_fn(move || {
         if pos >= n {
             return None;
         }
         let mut end = (pos + crate::dma::MAX_COUNT).min(n);
-        if pos < common {
-            end = end.min(common);
+        for c in cuts {
+            if c > pos {
+                end = end.min(c);
+            }
         }
         let s = (pos, end);
         pos = end;
@@ -691,12 +752,49 @@ fn segments(read_len: usize, write_len: usize) -> impl Iterator<Item = (usize, u
     })
 }
 
-/// Stop a dropped transfer: SPI and its DMA requests off, FIFOs emptied, flags cleared. (The DMA
-/// channels stop themselves when their transfer futures drop.)
+/// The frames of a read buffer at `addr`, `len` frames of `size` bytes, in cache lines it only
+/// partly covers: `(h, t)` with frames `0..h` in the head line and `t..len` in the tail line
+/// (both at most 31 bytes), `h..t` whole lines.
+fn edge_frames(addr: usize, len: usize, size: usize) -> (usize, usize) {
+    let line = crate::cache::LINE;
+    let h = (((line - addr % line) % line) / size).min(len);
+    let t = len.saturating_sub(((addr + len * size) % line) / size).max(h);
+    (h, t)
+}
+
+/// Clear the flags among `mask` that are set (43.2.13: MODFC and UDRFC only when MODF and UDRF
+/// are 1; UDRF implies MODF, so they clear together), never touching the reserved bit 25.
+fn clear_flags(r: pac::spi::Spi, mask: u32) {
+    let s = r.spsr().read().0 & mask & SPSRC_FLAGS;
+    if s != 0 {
+        r.spsrc().write_value(pac::spi::regs::Spsrc(s));
+    }
+}
+
+/// Stop a dropped transfer: SPI and its DMA requests off, FIFOs emptied (SPE already 0, 43.2.14),
+/// flags cleared. (The DMA channels stop themselves when their transfer futures drop, first.)
 fn abort(r: pac::spi::Spi) {
     r.spcr().modify(|v| v.0 &= !(SPCR_SPE | SPCR_SPTIE | SPCR_SPRIE));
     r.spfcr().write_value(pac::spi::regs::Spfcr(1));
-    r.spsrc().write_value(pac::spi::regs::Spsrc(0xFF80_0000));
+    clear_flags(r, SPSRC_FLAGS);
+}
+
+/// Wait, yielding, until `done`; panics with `what` and the SPI's state after [`IDLE_POLLS`] polls.
+async fn wait_for(r: pac::spi::Spi, what: &str, done: impl Fn() -> bool) {
+    let mut n = 0u32;
+    while !done() {
+        n += 1;
+        if n == IDLE_POLLS {
+            panic!(
+                "embassy-ra: SPI stalled waiting for {}: SPSR {:#x} SPTFSR {} SPRFSR {}",
+                what,
+                r.spsr().read().0,
+                r.sptfsr().read().0,
+                r.sprfsr().read().0
+            );
+        }
+        embassy_futures::yield_now().await;
+    }
 }
 
 /// A fixed 0 word to send and a word to receive into where one side of a DMA transfer is longer
@@ -715,23 +813,42 @@ impl Scratch {
     }
 }
 
-impl embedded_hal_async::spi::SpiBus<u8> for Spi<'_, Async> {
-    async fn read(&mut self, words: &mut [u8]) -> Result<(), Error> {
-        Spi::read(self, words).await
-    }
-    async fn write(&mut self, words: &[u8]) -> Result<(), Error> {
-        Spi::write(self, words).await
-    }
-    async fn transfer(&mut self, read: &mut [u8], write: &[u8]) -> Result<(), Error> {
-        Spi::transfer(self, read, write).await
-    }
-    async fn transfer_in_place(&mut self, words: &mut [u8]) -> Result<(), Error> {
-        Spi::transfer_in_place(self, words).await
-    }
-    async fn flush(&mut self) -> Result<(), Error> {
-        Ok(())
-    }
+/// Leave the fill word as a cached 0 over 0xFF in SRAM (as a D-cache turned on before `.bss` was
+/// zeroed would), for the hardware tests. Call with the M85 D-cache on.
+#[cfg(feature = "_test")]
+#[doc(hidden)]
+pub fn __test_scratch_stale() {
+    let z = SCRATCH.zero() as *mut u32;
+    // Safety: the scratch word, with no transfer running.
+    unsafe { z.write_volatile(0xFFFF_FFFF) };
+    crate::cache::clean(z as usize, 4);
+    unsafe { z.write_volatile(0) };
 }
+
+macro_rules! spi_bus_async {
+    ($w:ty) => {
+        impl embedded_hal_async::spi::SpiBus<$w> for Spi<'_, Async> {
+            async fn read(&mut self, words: &mut [$w]) -> Result<(), Error> {
+                Spi::read(self, words).await
+            }
+            async fn write(&mut self, words: &[$w]) -> Result<(), Error> {
+                Spi::write(self, words).await
+            }
+            async fn transfer(&mut self, read: &mut [$w], write: &[$w]) -> Result<(), Error> {
+                Spi::transfer(self, read, write).await
+            }
+            async fn transfer_in_place(&mut self, words: &mut [$w]) -> Result<(), Error> {
+                Spi::transfer_in_place(self, words).await
+            }
+            async fn flush(&mut self) -> Result<(), Error> {
+                Ok(())
+            }
+        }
+    };
+}
+spi_bus_async!(u8);
+spi_bus_async!(u16);
+spi_bus_async!(u32);
 
 impl<M: DriverMode> Drop for Spi<'_, M> {
     fn drop(&mut self) {
@@ -790,7 +907,8 @@ pin_trait!(SckPin, "clock (RSPCK)");
 pin_trait!(MosiPin, "MOSI");
 pin_trait!(MisoPin, "MISO");
 
-/// A pin that can carry one of `T`'s slave selects (SSLn0..SSLn3).
+/// A pin that can carry one of `T`'s slave selects (SSLn0..SSLn3). No constructor takes one yet:
+/// chip select is a GPIO (see [`spcmd`]); this is for a hardware-SSL mode later.
 pub trait CsPin<T: Instance>: crate::gpio::Pin {
     /// PmnPFS.PSEL for the function.
     fn psel(&self) -> u8;
@@ -884,8 +1002,23 @@ mod tests {
     }
 
     #[test]
+    fn read_edges() {
+        // Line-aligned at both ends: no edge frames.
+        assert_eq!(edge_frames(0x1000, 64, 1), (0, 64));
+        // 4 bytes into a line, 1000 bytes: 28 head bytes, (4 + 1000) % 32 = 12 tail bytes.
+        assert_eq!(edge_frames(0x1004, 1000, 1), (28, 988));
+        // All in one line.
+        assert_eq!(edge_frames(0x1004, 20, 1), (20, 20));
+        assert_eq!(edge_frames(0x1004, 0, 1), (0, 0));
+        // Halfwords: 0x1010 has 16 head bytes = 8 frames; ends at 0x1010 + 200 = 0x10D8, 24 tail bytes.
+        assert_eq!(edge_frames(0x1010, 100, 2), (8, 88));
+        // Words, crossing one line boundary only.
+        assert_eq!(edge_frames(0x1018, 4, 4), (2, 2));
+    }
+
+    #[test]
     fn dma_segments() {
-        let v = |r, w| segments(r, w).collect::<std::vec::Vec<_>>();
+        let v = |r: usize, w: usize| segments(r.max(w), [r.min(w)]).collect::<std::vec::Vec<_>>();
         assert_eq!(v(10, 10), [(0, 10)]);
         assert_eq!(v(10, 4), [(0, 4), (4, 10)]);
         assert_eq!(v(4, 10), [(0, 4), (4, 10)]);
@@ -893,12 +1026,23 @@ mod tests {
         assert_eq!(v(100_000, 100_000), [(0, 65_535), (65_535, 100_000)]);
         assert_eq!(v(70_000, 3), [(0, 3), (3, 65_538), (65_538, 70_000)]);
         assert_eq!(v(0, 0), []);
+        let e: [(usize, usize); 4] = [(0, 28), (28, 500), (500, 988), (988, 1000)];
+        assert_eq!(segments(1000, [1000, 28, 988, 500]).collect::<std::vec::Vec<_>>(), e);
     }
 
     #[test]
     fn pin_groups() {
-        assert_eq!(check_groups(&[Some('B'), None, Some('B')]), Ok(()));
-        assert_eq!(check_groups(&[None, None]), Ok(()));
-        assert_eq!(check_groups(&[Some('A'), Some('B')]), Err(('A', 'B')));
+        assert_eq!(
+            check_groups(&[("SCK", Some('B')), ("MOSI", None), ("MISO", Some('B'))]),
+            Ok(())
+        );
+        assert_eq!(check_groups(&[("SCK", None), ("MOSI", None)]), Ok(()));
+        assert_eq!(
+            check_groups(&[("SCK", Some('B')), ("MOSI", Some('B')), ("MISO", Some('C'))]),
+            Err(GroupMismatch {
+                a: ("SCK", 'B'),
+                b: ("MISO", 'C')
+            })
+        );
     }
 }
