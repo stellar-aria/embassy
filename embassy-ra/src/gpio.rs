@@ -184,6 +184,37 @@ pub(crate) fn set_peripheral_function(pin: &impl Pin, psel: u8) {
     pin.set_peripheral_function(psel);
 }
 
+/// A pin routed to a peripheral function for a driver: claimed and routed on creation, back to
+/// its reset state and released on drop.
+pub(crate) struct PeripheralPin<'d> {
+    pin: Peri<'d, AnyPin>,
+}
+
+impl<'d> PeripheralPin<'d> {
+    /// Claim `pin` (panics if the other core holds it) and route it to function `psel`, with no
+    /// analog input, IRQ input or event output left from before.
+    pub(crate) fn new(pin: Peri<'d, impl Pin>, psel: u8) -> Self {
+        let pin: Peri<'d, AnyPin> = pin.into();
+        let (port, n) = pin.port_pin();
+        crate::claim::claim_or_panic(crate::claim::Resource::Pin { port, pin: n });
+        modify_pfs(port, n, |v| {
+            v & !(PFS_PMR | PFS_PSEL_MASK | PFS_ASEL | PFS_ISEL | PFS_EOFR_MASK | PFS_PDR)
+        });
+        pin.set_peripheral_function(psel);
+        Self { pin }
+    }
+}
+
+impl Drop for PeripheralPin<'_> {
+    fn drop(&mut self) {
+        let (port, pin) = self.pin.port_pin();
+        // Take the pin from the peripheral (PMR = 0) before changing PSEL (20.6, note 1).
+        modify_pfs(port, pin, |v| v & !PFS_PMR);
+        modify_pfs(port, pin, |_| pfs_reset_value(port, pin));
+        crate::claim::release_own(crate::claim::Resource::Pin { port, pin });
+    }
+}
+
 /// A pin that can be switched between input and output at runtime.
 pub struct Flex<'d> {
     pin: Peri<'d, AnyPin>,

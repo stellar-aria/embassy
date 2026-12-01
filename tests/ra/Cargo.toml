@@ -17,6 +17,7 @@ embassy-ra = { version = "0.1.0", path = "../../embassy-ra", features = ["defmt"
 embassy-executor = { version = "0.10.0", path = "../../embassy-executor", features = ["platform-cortex-m", "executor-thread", "defmt"] }
 embassy-futures = { version = "0.1.2", path = "../../embassy-futures" }
 embassy-time = { version = "0.5.1", path = "../../embassy-time", features = ["defmt", "defmt-timestamp-uptime"] }
+embedded-hal-1 = { package = "embedded-hal", version = "1.0" }
 
 [profile.dev]
 debug = 2

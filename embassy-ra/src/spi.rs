@@ -8,11 +8,57 @@
 //! The operation clock (TCLK) is PCLKA (SPCR.BPEN = 1, the synchronization circuit bypassed,
 //! 43.2.3); the bit rate is TCLK / (2 × (SPBR + 1) × 2^BRDV) (43.2.5).
 
+use core::marker::PhantomData;
+
+use embassy_hal_internal::Peri;
 use embedded_hal_1::spi::{Mode, Phase, Polarity};
 
+use crate::claim::Resource;
+use crate::dma::Word;
+use crate::gpio::PeripheralPin;
 use crate::icu::Event;
+use crate::mode::{Blocking, Mode as DriverMode};
 use crate::pac;
 use crate::time::Hertz;
+
+/// An SPI error, from SPSR (43.2.9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum Error {
+    /// Received data was lost (OVRF).
+    Overrun,
+    /// Another master drove SSL (MODF).
+    ModeFault,
+}
+
+impl embedded_hal_1::spi::Error for Error {
+    fn kind(&self) -> embedded_hal_1::spi::ErrorKind {
+        match self {
+            Error::Overrun => embedded_hal_1::spi::ErrorKind::Overrun,
+            Error::ModeFault => embedded_hal_1::spi::ErrorKind::ModeFault,
+        }
+    }
+}
+
+// SPCR (43.2.3).
+const SPCR_SPE: u32 = 1 << 0;
+const SPCR_BFDS: u32 = 1 << 13;
+const SPCR_MSTR: u32 = 1 << 30;
+const SPCR_BPEN: u32 = 1 << 31;
+// SPCMDn (43.2.6).
+const SPCMD_SSLKP: u32 = 1 << 7;
+// SPCR2 (43.2.4).
+#[cfg(feature = "_test")]
+const SPCR2_SPLP2: u32 = 1 << 17;
+// SPSR (43.2.9) and its clear register SPSRC (43.2.13), same bit positions.
+const SPSR_OVRF: u32 = 1 << 24;
+const SPSR_IDLNF: u32 = 1 << 25;
+const SPSR_MODF: u32 = 1 << 26;
+const SPSR_ERRORS: u32 = SPSR_OVRF | SPSR_MODF | 1 << 27 | 1 << 28; // OVRF, MODF, PERF, UDRF
+/// FIFO stages each way (43.2.1).
+const FIFO: usize = 4;
+/// SPSR polls waiting for the bus to go idle after the last frame.
+const IDLE_POLLS: u32 = 10_000_000;
 
 /// Bit order of each word on the wire.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,9 +77,6 @@ pub struct Config {
     pub frequency: Hertz,
     pub mode: Mode,
     pub bit_order: BitOrder,
-    /// The SSL signal the SPI drives during a transfer (`Some(0..=3)`, with that [`CsPin`]), or
-    /// `None` for chip select by GPIO.
-    pub cs: Option<u8>,
 }
 
 impl Default for Config {
@@ -42,7 +85,6 @@ impl Default for Config {
             frequency: Hertz::mhz(1),
             mode: embedded_hal_1::spi::MODE_0,
             bit_order: BitOrder::MsbFirst,
-            cs: None,
         }
     }
 }
@@ -66,17 +108,14 @@ pub(crate) fn divider_for(tclk: Hertz, want: Hertz) -> (u8, u8, Hertz) {
     best
 }
 
-/// SPCMDn (43.2.6) for one command: `mode`, `order`, `bits` per word (4–32), BRDV, and the SSL
-/// signal asserted (SSLA; SSL0 when `cs` is `None`, which no pin then carries).
-pub(crate) fn spcmd(mode: Mode, order: BitOrder, bits: u8, brdv: u8, cs: Option<u8>) -> u32 {
+/// SPCMDn (43.2.6) for one command: `mode`, `order`, `bits` per word (4–32) and BRDV, with SSLKP
+/// set: with SPCR.BFDS, frames follow each other with no delay between them (Table 43.3). SSLA
+/// is SSL0, which no pin carries: chip select is a GPIO (as `embedded-hal`'s `SpiDevice`).
+pub(crate) fn spcmd(mode: Mode, order: BitOrder, bits: u8, brdv: u8) -> u32 {
     let cpha = (mode.phase == Phase::CaptureOnSecondTransition) as u32;
     let cpol = (mode.polarity == Polarity::IdleHigh) as u32;
     let lsbf = (order == BitOrder::LsbFirst) as u32;
-    cpha | cpol << 1
-        | (brdv as u32 & 3) << 2
-        | lsbf << 12
-        | ((bits as u32 - 1) & 0x1F) << 16
-        | (cs.unwrap_or(0) as u32 & 7) << 24
+    cpha | cpol << 1 | (brdv as u32 & 3) << 2 | SPCMD_SSLKP | lsbf << 12 | ((bits as u32 - 1) & 0x1F) << 16
 }
 
 /// The pins' groups agree (20.6: one SPI's pins are all `_A`, all `_B` or all `_C`); else the
@@ -144,6 +183,341 @@ macro_rules! instance {
 // Events: SPI0 0x318 (SPRI), 0x319 (SPTI), 0x31A (SPII), 0x31B (SPEI), 0x31C (SPCEND); SPI1 0x31D..0x321.
 instance!(SPI0_B, 0, 19, 0x318);
 instance!(SPI1_B, 1, 18, 0x31D);
+
+#[cfg(not(test))]
+fn pclka() -> Hertz {
+    crate::rcc::clocks().pclka
+}
+#[cfg(test)]
+fn pclka() -> Hertz {
+    unreachable!("host tests construct no SPI")
+}
+
+/// An SPI master.
+pub struct Spi<'d, M: DriverMode> {
+    regs: pac::spi::Spi,
+    claim: u16,
+    mstpb: u32,
+    pclka: Hertz,
+    frequency: Hertz,
+    config: Config,
+    /// SPCMD0.SPB's word size in bits, as last written.
+    bits: u8,
+    _pins: [Option<PeripheralPin<'d>>; 4],
+    _mode: PhantomData<(&'d (), M)>,
+}
+
+impl<'d> Spi<'d, Blocking> {
+    /// A full-duplex master on `sck`, `mosi` and `miso`.
+    ///
+    /// Panics if the pins come from different pin groups (20.6), or if the other core holds the
+    /// channel or a pin.
+    pub fn new_blocking<T: Instance>(
+        peri: Peri<'d, T>,
+        sck: Peri<'d, impl SckPin<T>>,
+        mosi: Peri<'d, impl MosiPin<T>>,
+        miso: Peri<'d, impl MisoPin<T>>,
+        config: Config,
+    ) -> Self {
+        let groups = [sck.group(), mosi.group(), miso.group()];
+        let (s, o, i) = (sck.psel(), mosi.psel(), miso.psel());
+        Self::new_inner(
+            peri,
+            &groups,
+            [
+                Some((sck.into(), s)),
+                Some((mosi.into(), o)),
+                Some((miso.into(), i)),
+                None,
+            ],
+            config,
+        )
+    }
+
+    /// A transmit-only master (no MISO): reads return 0.
+    pub fn new_blocking_txonly<T: Instance>(
+        peri: Peri<'d, T>,
+        sck: Peri<'d, impl SckPin<T>>,
+        mosi: Peri<'d, impl MosiPin<T>>,
+        config: Config,
+    ) -> Self {
+        let groups = [sck.group(), mosi.group()];
+        let (s, o) = (sck.psel(), mosi.psel());
+        Self::new_inner(
+            peri,
+            &groups,
+            [Some((sck.into(), s)), Some((mosi.into(), o)), None, None],
+            config,
+        )
+    }
+
+    /// A receive-only master (no MOSI; the SPI still clocks out 0x00 words, on no pin).
+    pub fn new_blocking_rxonly<T: Instance>(
+        peri: Peri<'d, T>,
+        sck: Peri<'d, impl SckPin<T>>,
+        miso: Peri<'d, impl MisoPin<T>>,
+        config: Config,
+    ) -> Self {
+        let groups = [sck.group(), miso.group()];
+        let (s, i) = (sck.psel(), miso.psel());
+        Self::new_inner(
+            peri,
+            &groups,
+            [Some((sck.into(), s)), None, Some((miso.into(), i)), None],
+            config,
+        )
+    }
+}
+
+impl<'d, M: DriverMode> Spi<'d, M> {
+    fn new_inner<T: Instance>(
+        _peri: Peri<'d, T>,
+        groups: &[Option<char>],
+        pins: [Option<(Peri<'d, crate::gpio::AnyPin>, u8)>; 4],
+        config: Config,
+    ) -> Self {
+        if let Err((a, b)) = check_groups(groups) {
+            panic!(
+                "embassy-ra: SPI pins from two pin groups, _{} and _{} (User's Manual 20.6)",
+                a, b
+            );
+        }
+        crate::claim::claim_or_panic(Resource::Peripheral(T::CLAIM));
+        let pins = pins.map(|p| p.map(|(pin, psel)| PeripheralPin::new(pin, psel)));
+        crate::shared::modify_mstp(crate::shared::MstpReg::B, |v| v & !(1 << T::MSTPB));
+        let mut this = Self {
+            regs: T::regs(),
+            claim: T::CLAIM,
+            mstpb: T::MSTPB,
+            pclka: pclka(),
+            frequency: Hertz(0),
+            config,
+            bits: 8,
+            _pins: pins,
+            _mode: PhantomData,
+        };
+        this.set_config(&config);
+        this
+    }
+
+    /// Change the bit rate, mode or bit order. Call between transfers.
+    pub fn set_config(&mut self, config: &Config) {
+        let r = self.regs;
+        // SPBR, SPCMD and SPDCR2 change only with the SPI disabled and (SPBR) not a master (43.2.5).
+        r.spcr().write_value(pac::spi::regs::Spcr(0));
+        let (spbr, brdv, actual) = divider_for(self.pclka, config.frequency);
+        r.spcr3().write_value(pac::spi::regs::Spcr3((spbr as u32) << 8));
+        r.spcmd(0).write_value(pac::spi::regs::Spcmd(spcmd(
+            config.mode,
+            config.bit_order,
+            self.bits,
+            brdv,
+        )));
+        r.spdcr().write_value(pac::spi::regs::Spdcr(0));
+        r.spdcr2().write_value(pac::spi::regs::Spdcr2(0));
+        r.spfcr().write_value(pac::spi::regs::Spfcr(1)); // SPFRST: empty both FIFOs.
+        r.spsrc().write_value(pac::spi::regs::Spsrc(0xFF80_0000)); // clear every flag
+        // Master, PCLKA as TCLK, 4-wire Motorola SPI, full duplex.
+        // No delay between burst frames (BFDS, with SPCMD.SSLKP).
+        r.spcr()
+            .write_value(pac::spi::regs::Spcr(SPCR_MSTR | SPCR_BPEN | SPCR_BFDS));
+        self.frequency = actual;
+        self.config = *config;
+    }
+
+    /// The bit rate the divider gives (at or below [`Config::frequency`]).
+    pub fn frequency(&self) -> Hertz {
+        self.frequency
+    }
+
+    /// Internal loopback (SPCR2.SPLP2: what is sent is received), for the hardware tests.
+    #[cfg(feature = "_test")]
+    #[doc(hidden)]
+    pub fn __test_loopback(&mut self, on: bool) {
+        let r = self.regs;
+        let spcr = r.spcr().read().0;
+        r.spcr().write_value(pac::spi::regs::Spcr(spcr & !SPCR_SPE));
+        r.spcr2()
+            .modify(|v| v.0 = if on { v.0 | SPCR2_SPLP2 } else { v.0 & !SPCR2_SPLP2 });
+        r.spcr().write_value(pac::spi::regs::Spcr(spcr & !SPCR_SPE));
+    }
+
+    /// Set the word size (SPCMD0.SPB) for `W` and burst mode (SSLKP) with the SPI disabled, then
+    /// enable it.
+    fn begin<W: Word>(&mut self) {
+        let r = self.regs;
+        let bits = 8u8 << W::SIZE;
+        self.bits = bits;
+        r.spcmd(0)
+            .modify(|v| v.0 = (v.0 & !(0x1F << 16)) | ((bits as u32 - 1) << 16) | SPCMD_SSLKP);
+        r.spsrc().write_value(pac::spi::regs::Spsrc(SPSR_ERRORS));
+        r.spcr().modify(|v| v.0 |= SPCR_SPE);
+    }
+
+    /// Wait for the last frame to leave, disable the SPI, and report any error flag.
+    fn end(&mut self) -> Result<(), Error> {
+        let r = self.regs;
+        let mut n = 0;
+        while r.spsr().read().0 & SPSR_IDLNF != 0 {
+            n += 1;
+            if n == IDLE_POLLS {
+                panic!("embassy-ra: SPI did not go idle");
+            }
+        }
+        r.spcr().modify(|v| v.0 &= !SPCR_SPE);
+        let s = r.spsr().read().0;
+        r.spsrc().write_value(pac::spi::regs::Spsrc(SPSR_ERRORS));
+        if s & SPSR_OVRF != 0 {
+            Err(Error::Overrun)
+        } else if s & SPSR_MODF != 0 {
+            Err(Error::ModeFault)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Clock `max(read_len, write_len)` words: the `write_len` words at `write`, then 0 words; the
+    /// first `read_len` words received go to `read`, the rest are dropped. At most [`FIFO`] words
+    /// are in flight, so the receive FIFO can't overrun.
+    ///
+    /// # Safety
+    ///
+    /// `read` and `write` are valid for `read_len` and `write_len` words. They may overlap
+    /// exactly (in place): word `i` is always sent before word `i` is received.
+    unsafe fn blocking_raw<W: Word>(
+        &mut self,
+        read: *mut W,
+        read_len: usize,
+        write: *const W,
+        write_len: usize,
+    ) -> Result<(), Error> {
+        let n = read_len.max(write_len);
+        if n == 0 {
+            return Ok(());
+        }
+        self.begin::<W>();
+        let r = self.regs;
+        let (mut sent, mut got) = (0usize, 0usize);
+        let mut stall = 0u32;
+        while got < n {
+            stall += 1;
+            if stall == IDLE_POLLS {
+                panic!(
+                    "embassy-ra: SPI stalled: {} sent, {} received of {}; SPSR {:#x} SPTFSR {} SPRFSR {}",
+                    sent,
+                    got,
+                    n,
+                    r.spsr().read().0,
+                    r.sptfsr().read().0,
+                    r.sprfsr().read().0
+                );
+            }
+            // As many frames as the transmit FIFO has room for and the receive FIFO can take.
+            let free = (r.sptfsr().read().0 & 7) as usize;
+            let mut k = free.min(FIFO - (sent - got)).min(n - sent);
+            if k > 0 && sent + k == n {
+                // The last frame goes alone, into an empty FIFO, once the burst can end there.
+                k -= 1;
+                if k == 0 && free == FIFO {
+                    r.spcmd(0).modify(|v| v.0 &= !SPCMD_SSLKP);
+                    k = 1;
+                }
+            }
+            for _ in 0..k {
+                // Safety: sent < write_len words of `write`.
+                let w = if sent < write_len {
+                    unsafe { write.add(sent).read() }.to_u32()
+                } else {
+                    0
+                };
+                r.spdr().write_value(pac::spi::regs::Spdr(w));
+                sent += 1;
+            }
+            let avail = (r.sprfsr().read().0 & 7) as usize;
+            for _ in 0..avail {
+                let v = r.spdr().read().0;
+                if got < read_len {
+                    // Safety: got < read_len words of `read`.
+                    unsafe { read.add(got).write(W::from_u32(v)) };
+                }
+                got += 1;
+            }
+            if k + avail > 0 {
+                stall = 0;
+            }
+        }
+        self.end()
+    }
+
+    /// Send `write` and receive into `read` at once. Unequal lengths work as
+    /// [`embedded_hal_1::spi::SpiBus::transfer`] says: a shorter `write` is padded with 0 words, a
+    /// shorter `read` drops the rest of what is received.
+    pub fn blocking_transfer<W: Word>(&mut self, read: &mut [W], write: &[W]) -> Result<(), Error> {
+        // Safety: both slices, for their lengths.
+        unsafe { self.blocking_raw(read.as_mut_ptr(), read.len(), write.as_ptr(), write.len()) }
+    }
+
+    /// Send `words`, then replace them with the words received.
+    pub fn blocking_transfer_in_place<W: Word>(&mut self, words: &mut [W]) -> Result<(), Error> {
+        let (p, n) = (words.as_mut_ptr(), words.len());
+        // Safety: one slice, in place.
+        unsafe { self.blocking_raw(p, n, p, n) }
+    }
+
+    /// Send `words`, dropping what is received.
+    pub fn blocking_write<W: Word>(&mut self, words: &[W]) -> Result<(), Error> {
+        // Safety: `words`, and no read.
+        unsafe { self.blocking_raw(core::ptr::null_mut::<W>(), 0, words.as_ptr(), words.len()) }
+    }
+
+    /// Receive into `words`, sending 0 words.
+    pub fn blocking_read<W: Word>(&mut self, words: &mut [W]) -> Result<(), Error> {
+        // Safety: `words`, and no write.
+        unsafe { self.blocking_raw(words.as_mut_ptr(), words.len(), core::ptr::null::<W>(), 0) }
+    }
+}
+
+impl<M: DriverMode> Drop for Spi<'_, M> {
+    fn drop(&mut self) {
+        self.regs.spcr().write_value(pac::spi::regs::Spcr(0));
+        crate::shared::modify_mstp(crate::shared::MstpReg::B, |v| v | (1 << self.mstpb));
+        // The pins go back to their reset state (PeripheralPin's drop), then the channel is free.
+        for p in &mut self._pins {
+            *p = None;
+        }
+        crate::claim::release_own(Resource::Peripheral(self.claim));
+    }
+}
+
+impl<M: DriverMode> embedded_hal_1::spi::ErrorType for Spi<'_, M> {
+    type Error = Error;
+}
+
+macro_rules! spi_bus {
+    ($w:ty) => {
+        impl<M: DriverMode> embedded_hal_1::spi::SpiBus<$w> for Spi<'_, M> {
+            fn read(&mut self, words: &mut [$w]) -> Result<(), Error> {
+                self.blocking_read(words)
+            }
+            fn write(&mut self, words: &[$w]) -> Result<(), Error> {
+                self.blocking_write(words)
+            }
+            fn transfer(&mut self, read: &mut [$w], write: &[$w]) -> Result<(), Error> {
+                self.blocking_transfer(read, write)
+            }
+            fn transfer_in_place(&mut self, words: &mut [$w]) -> Result<(), Error> {
+                self.blocking_transfer_in_place(words)
+            }
+            fn flush(&mut self) -> Result<(), Error> {
+                // Every transfer waits for the bus to go idle before it returns.
+                Ok(())
+            }
+        }
+    };
+}
+spi_bus!(u8);
+spi_bus!(u16);
+spi_bus!(u32);
 
 macro_rules! pin_trait {
     ($trait:ident, $what:literal) => {
@@ -245,12 +619,12 @@ mod tests {
 
     #[test]
     fn spcmd_word_and_mode() {
-        // CPHA 0, CPOL 1, BRDV 3:2, LSBF 12, SPB 20:16 (bits − 1), SSLA 26:24 (43.2.6).
-        let v = spcmd(MODE_3, BitOrder::MsbFirst, 16, 1, Some(2));
-        assert_eq!(v, 1 | 1 << 1 | 1 << 2 | 0x0F << 16 | 2 << 24);
-        let v = spcmd(MODE_0, BitOrder::LsbFirst, 8, 3, None);
-        assert_eq!(v, 3 << 2 | 1 << 12 | 0x07 << 16);
-        assert_eq!(spcmd(MODE_0, BitOrder::MsbFirst, 32, 0, None), 0x1F << 16);
+        // CPHA 0, CPOL 1, BRDV 3:2, SSLKP 7, LSBF 12, SPB 20:16 (bits − 1), SSLA 26:24 = 0.
+        let v = spcmd(MODE_3, BitOrder::MsbFirst, 16, 1);
+        assert_eq!(v, 1 | 1 << 1 | 1 << 2 | 1 << 7 | 0x0F << 16);
+        let v = spcmd(MODE_0, BitOrder::LsbFirst, 8, 3);
+        assert_eq!(v, 3 << 2 | 1 << 7 | 1 << 12 | 0x07 << 16);
+        assert_eq!(spcmd(MODE_0, BitOrder::MsbFirst, 32, 0), 1 << 7 | 0x1F << 16);
     }
 
     #[test]

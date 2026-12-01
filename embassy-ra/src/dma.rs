@@ -66,8 +66,13 @@ pub(crate) fn edge_lines(addr: usize, len: usize, line: usize) -> EdgeLines {
     EdgeLines { head, tail, whole }
 }
 
-mod sealed {
-    pub trait Word {}
+pub(crate) mod sealed {
+    pub trait Word {
+        /// The word, zero-extended (for a 32-bit data register).
+        fn to_u32(self) -> u32;
+        /// The word's low bits of a 32-bit data register.
+        fn from_u32(v: u32) -> Self;
+    }
     pub trait Channel {}
 }
 
@@ -80,7 +85,14 @@ pub trait Word: sealed::Word + Copy + 'static {
 
 macro_rules! word {
     ($t:ty, $sz:expr) => {
-        impl sealed::Word for $t {}
+        impl sealed::Word for $t {
+            fn to_u32(self) -> u32 {
+                self as u32
+            }
+            fn from_u32(v: u32) -> Self {
+                v as $t
+            }
+        }
         impl Word for $t {
             const SIZE: u8 = $sz;
         }
