@@ -12,7 +12,9 @@ defmt = "1.0"
 defmt-rtt = "1.0"
 panic-probe = { version = "1.0", features = ["print-defmt"] }
 cortex-m-semihosting = "0.5"
-embassy-ra = { version = "0.1.0", path = "../../embassy-ra", features = ["defmt", "unstable-pac", "r7ka8m2jf"] }
+embassy-ra = { version = "0.1.0", path = "../../embassy-ra", features = ["defmt", "unstable-pac", "r7ka8m2jf", "time-driver-gpt320", "_test"] }
+embassy-executor = { version = "0.10.0", path = "../../embassy-executor", features = ["platform-cortex-m", "executor-thread", "defmt"] }
+embassy-time = { version = "0.5.1", path = "../../embassy-time", features = ["defmt", "defmt-timestamp-uptime"] }
 
 [profile.dev]
 debug = 2

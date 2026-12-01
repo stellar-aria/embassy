@@ -17,7 +17,10 @@ fn p600_pin_level() -> u32 {
 
 #[entry]
 fn main() -> ! {
-    let p = embassy_ra::init(Default::default());
+    // The test crate enables the GPT320 time driver, which needs the 1 GHz clock plan.
+    let p = embassy_ra::init(embassy_ra::Config::with_rcc(embassy_ra::rcc::Config::pll_1ghz(
+        embassy_ra::time::Hertz::mhz(24),
+    )));
 
     let mut led = Output::new(p.P600, Level::Low, Drive::Low);
     cortex_m::asm::delay(1000);

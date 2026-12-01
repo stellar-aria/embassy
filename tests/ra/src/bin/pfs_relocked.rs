@@ -14,7 +14,10 @@ const B0WI: u8 = 1 << 7;
 
 #[entry]
 fn main() -> ! {
-    let p = embassy_ra::init(Default::default());
+    // The test crate enables the GPT320 time driver, which needs the 1 GHz clock plan.
+    let p = embassy_ra::init(embassy_ra::Config::with_rcc(embassy_ra::rcc::Config::pll_1ghz(
+        embassy_ra::time::Hertz::mhz(24),
+    )));
     let _led = Output::new(p.P600, Level::Low, Drive::Low);
 
     let pwpr = pac::PFS.pwpr_s().read().0;

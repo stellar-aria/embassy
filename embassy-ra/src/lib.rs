@@ -24,8 +24,11 @@ pub(crate) use renesas_ra_metapac as pac;
 include!(concat!(env!("OUT_DIR"), "/_generated.rs"));
 
 pub mod gpio;
+pub mod interrupt;
 pub mod rcc;
 pub mod time;
+#[cfg(feature = "_time-driver")]
+pub mod time_driver;
 
 /// HAL configuration.
 #[derive(Clone, Copy, Debug, Default)]
@@ -48,5 +51,7 @@ impl Config {
 pub fn init(config: Config) -> Peripherals {
     let p = Peripherals::take();
     rcc::init(config.rcc);
+    #[cfg(feature = "_time-driver")]
+    critical_section::with(time_driver::init);
     p
 }
