@@ -94,8 +94,11 @@ Scope of the new HAL:
 - **Data repository and publishing (my call):**
   - `ra-data` is its own repository under `stellar-aria`, and `embassy-ra` uses it as a git dependency until upstreaming.
   - The crates.io name gets claimed when we publish.
-  - If the Renesas SVD/pack licence doesn't allow redistributing generated output, the generator runs from a pack the
-    user downloads, and the generated crate isn't published.
+  - **Register source (Kate, 2026-12-01):** the RA8M2 SVD (`SVD/R7KA8M2AD.svd` in RA_DFP 6.7.0, one file for every
+    RA8M2 part). The generated crate is published. Its licence text limits use to Renesas products, and the crate only
+    runs on RA parts.
+    - FSP's BSD-3 CMSIS headers (`R7KA8M2JF_core0/1.h`) were the cleaner-licensed alternative. They stay available if
+      that reading is ever challenged.
 - **Version 1 scope (Kate confirmed):**
 
 | Area | Drivers |
