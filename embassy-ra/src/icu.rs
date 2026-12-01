@@ -1,4 +1,4 @@
-//! Interrupt routing through the ICU.
+//! Event routing through the ICU: which event each NVIC slot takes, on which core.
 //!
 //! Each core's NVIC has 96 device interrupt slots, `IEL0`..`IEL95`. A slot takes whichever ICU
 //! event its IELSRn selects (RA8M2 User's Manual r01uh1066ej0130, 14.2.17). ICU0 and ICU1 share

@@ -21,7 +21,7 @@ use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_time_driver::Driver;
 use embassy_time_queue_utils::Queue;
 
-use crate::interrupt::{self, Event, Iel};
+use crate::icu::{self, Event, Iel};
 use crate::pac;
 
 const SLOT_OVF: Iel = Iel::IEL0;
@@ -136,11 +136,11 @@ impl GptDriver {
         g.gtccra().write_value(pac::gpt32::regs::Gtccra(0));
         g.gtst().write_value(pac::gpt32::regs::Gtst(0));
 
-        interrupt::bind(SLOT_OVF, CH.ovf);
-        interrupt::bind(SLOT_HALF, CH.ccmpb);
-        interrupt::bind(SLOT_ALARM, CH.ccmpa);
+        icu::bind(SLOT_OVF, CH.ovf);
+        icu::bind(SLOT_HALF, CH.ccmpb);
+        icu::bind(SLOT_ALARM, CH.ccmpa);
         for slot in [SLOT_OVF, SLOT_HALF, SLOT_ALARM] {
-            interrupt::clear(slot);
+            icu::clear(slot);
             cortex_m::peripheral::NVIC::unpend(slot);
         }
         // Safety: the handlers below are installed; no critical section relies on them masked.
@@ -168,17 +168,17 @@ impl GptDriver {
     }
 
     fn on_overflow(&self) {
-        interrupt::clear(SLOT_OVF);
+        icu::clear(SLOT_OVF);
         self.next_period();
     }
 
     fn on_half(&self) {
-        interrupt::clear(SLOT_HALF);
+        icu::clear(SLOT_HALF);
         self.next_period();
     }
 
     fn on_alarm(&self) {
-        interrupt::clear(SLOT_ALARM);
+        icu::clear(SLOT_ALARM);
         critical_section::with(|cs| {
             let at = self.alarm.borrow(cs).timestamp.get();
             // A compare match a lap early (masked and then unmasked with a stale pend) is not
@@ -200,7 +200,7 @@ impl GptDriver {
 
     fn disarm(&self) {
         cortex_m::peripheral::NVIC::mask(SLOT_ALARM);
-        interrupt::clear(SLOT_ALARM);
+        icu::clear(SLOT_ALARM);
         cortex_m::peripheral::NVIC::unpend(SLOT_ALARM);
     }
 
@@ -247,7 +247,7 @@ impl GptDriver {
             g.gtcnt().write_value(pac::gpt32::regs::Gtcnt(v));
             g.gtst().write_value(pac::gpt32::regs::Gtst(0));
             for slot in [SLOT_OVF, SLOT_HALF] {
-                interrupt::clear(slot);
+                icu::clear(slot);
                 cortex_m::peripheral::NVIC::unpend(slot);
             }
             g.gtcr().write_value(pac::gpt32::regs::Gtcr(GTCR_TPCS_DIV4 | GTCR_CST));

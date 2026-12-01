@@ -26,7 +26,69 @@ include!(concat!(env!("OUT_DIR"), "/_generated.rs"));
 pub mod claim;
 pub mod cpu;
 pub mod gpio;
-pub mod interrupt;
+pub mod icu;
+pub mod ipc;
+
+// `interrupt`: the NVIC slots IEL0..IEL95 as types, for `bind_interrupts!`.
+embassy_hal_internal::interrupt_mod!(
+    IEL0, IEL1, IEL2, IEL3, IEL4, IEL5, IEL6, IEL7, IEL8, IEL9, IEL10, IEL11, IEL12, IEL13, IEL14, IEL15, IEL16, IEL17,
+    IEL18, IEL19, IEL20, IEL21, IEL22, IEL23, IEL24, IEL25, IEL26, IEL27, IEL28, IEL29, IEL30, IEL31, IEL32, IEL33,
+    IEL34, IEL35, IEL36, IEL37, IEL38, IEL39, IEL40, IEL41, IEL42, IEL43, IEL44, IEL45, IEL46, IEL47, IEL48, IEL49,
+    IEL50, IEL51, IEL52, IEL53, IEL54, IEL55, IEL56, IEL57, IEL58, IEL59, IEL60, IEL61, IEL62, IEL63, IEL64, IEL65,
+    IEL66, IEL67, IEL68, IEL69, IEL70, IEL71, IEL72, IEL73, IEL74, IEL75, IEL76, IEL77, IEL78, IEL79, IEL80, IEL81,
+    IEL82, IEL83, IEL84, IEL85, IEL86, IEL87, IEL88, IEL89, IEL90, IEL91, IEL92, IEL93, IEL94, IEL95,
+);
+
+/// Bind interrupt handlers to NVIC slots, Embassy style:
+///
+/// ```ignore
+/// embassy_ra::bind_interrupts!(struct Irqs {
+///     IEL5 => embassy_ra::ipc::InterruptHandler;
+/// });
+/// ```
+///
+/// A driver taking `Irqs` binds its ICU event to that slot when it is created.
+#[macro_export]
+macro_rules! bind_interrupts {
+    ($(#[$attr:meta])* $vis:vis struct $name:ident {
+        $(
+            $(#[cfg($cond_irq:meta)])?
+            $irq:ident => $(
+                $(#[cfg($cond_handler:meta)])?
+                $handler:ty
+            ),*;
+        )*
+    }) => {
+        #[derive(Copy, Clone)]
+        $(#[$attr])*
+        $vis struct $name;
+
+        $(
+            #[allow(non_snake_case)]
+            #[unsafe(no_mangle)]
+            $(#[cfg($cond_irq)])?
+            unsafe extern "C" fn $irq() {
+                unsafe {
+                    $(
+                        $(#[cfg($cond_handler)])?
+                        <$handler as $crate::interrupt::typelevel::Handler<$crate::interrupt::typelevel::$irq>>::on_interrupt();
+                    )*
+                }
+            }
+
+            $(#[cfg($cond_irq)])?
+            $crate::bind_interrupts!(@inner
+                $(
+                    $(#[cfg($cond_handler)])?
+                    unsafe impl $crate::interrupt::typelevel::Binding<$crate::interrupt::typelevel::$irq, $handler> for $name {}
+                )*
+            );
+        )*
+    };
+    (@inner $($t:tt)*) => {
+        $($t)*
+    }
+}
 pub mod rcc;
 pub mod shared;
 pub mod time;
