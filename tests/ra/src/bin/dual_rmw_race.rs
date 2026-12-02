@@ -8,13 +8,12 @@
 use cortex_m_rt::entry;
 use defmt_rtt as _;
 use embassy_ra::cpu::start_secondary;
-use embassy_ra::shared::{MstpReg, modify_mstp};
+use embassy_ra::shared::modify_mstp;
 use embassy_ra::time::Hertz;
 use embassy_ra::{pac, rcc};
 use panic_probe as _;
 use ra_test_mailbox::mailbox;
 
-const BIT: u32 = 1 << 29;
 const ITERATIONS: u32 = 200_000;
 
 fn wait(stage: u32, cycles: u32) {
@@ -39,17 +38,17 @@ fn main() -> ! {
     let c0 = embassy_ra_tests::cycles();
     let mut mismatches = 0;
     for _ in 0..ITERATIONS {
-        let mut want = 0;
-        modify_mstp(MstpReg::E, |v| {
-            want = (v ^ BIT) & BIT;
-            v ^ BIT
+        let mut want = false;
+        modify_mstp(pac::MSTP.mstpcre(), |w| {
+            want = !w.mstpe29();
+            w.set_mstpe29(want);
         });
-        if pac::MSTP.mstpcre().read().0 & BIT != want {
+        if pac::MSTP.mstpcre().read().mstpe29() != want {
             mismatches += 1;
         }
     }
     let c1 = embassy_ra_tests::cycles();
-    modify_mstp(MstpReg::E, |v| v | BIT);
+    modify_mstp(pac::MSTP.mstpcre(), |w| w.set_mstpe29(true));
     wait(2, 4_000_000_000);
 
     defmt::info!(

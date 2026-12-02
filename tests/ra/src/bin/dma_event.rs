@@ -7,7 +7,7 @@ use defmt_rtt as _;
 use embassy_executor::Spawner;
 use embassy_ra::dma::{self, Dma};
 use embassy_ra::icu::Event;
-use embassy_ra::shared::{MstpReg, modify_mstp};
+use embassy_ra::shared::{Module, set_module_stop};
 use embassy_ra::time::Hertz;
 use embassy_ra::{pac, rcc};
 use panic_probe as _;
@@ -26,7 +26,7 @@ async fn main(_spawner: Spawner) {
     let mut dma = Dma::new(p.DMAC00, Irqs);
 
     // GPT322: up-counting, GTCLK (PCLKD 250 MHz) / 1, period 250 counts = 1 µs.
-    modify_mstp(MstpReg::E, |v| v & !(1 << 29));
+    set_module_stop(Module::Gpt322, false);
     let g = pac::GPT322;
     g.gtwp().write_value(pac::gpt32::regs::Gtwp(0xA500));
     g.gtcr().write_value(pac::gpt32::regs::Gtcr(0));

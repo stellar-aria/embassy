@@ -13,6 +13,7 @@ cd "$(dirname "$0")/.." || exit 2
 pattern='const [A-Z0-9_]+: u(8|16|32) = (1 <<|0x)|\.0 (\||&)?=|read\(\)\.0|write_value\([^)]*\((!|0x|[A-Z_]{2,})|as \*(const|mut) u(8|16|32)|as_ptr\(\) as usize \+|read_volatile|write_volatile'
 found=0
 for f in "$@"; do
+    [ -f "$f" ] || { echo "raw-regs.sh: no file $f" >&2; exit 2; }
     grep -q 'raw-reg-file:' "$f" && continue
     if grep -nE "$pattern" "$f" | grep -v 'raw-reg:' | sed "s|^|$f:|" | grep .; then
         found=1

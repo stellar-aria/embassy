@@ -6,11 +6,10 @@
 
 use cortex_m_rt::entry;
 use embassy_ra::pac;
-use embassy_ra::shared::{MstpReg, modify_mstp};
+use embassy_ra::shared::modify_mstp;
 use embassy_ra_tests_m33 as _;
 use ra_test_mailbox::mailbox;
 
-const BIT: u32 = 1 << 28;
 const ITERATIONS: u32 = 200_000;
 
 #[entry]
@@ -23,16 +22,16 @@ fn main() -> ! {
     }
     let mut mismatches = 0;
     for _ in 0..ITERATIONS {
-        let mut want = 0;
-        modify_mstp(MstpReg::E, |v| {
-            want = (v ^ BIT) & BIT;
-            v ^ BIT
+        let mut want = false;
+        modify_mstp(pac::MSTP.mstpcre(), |w| {
+            want = !w.mstpe28();
+            w.set_mstpe28(want);
         });
-        if pac::MSTP.mstpcre().read().0 & BIT != want {
+        if pac::MSTP.mstpcre().read().mstpe28() != want {
             mismatches += 1;
         }
     }
-    modify_mstp(MstpReg::E, |v| v | BIT);
+    modify_mstp(pac::MSTP.mstpcre(), |w| w.set_mstpe28(true));
     m.set_value(0, mismatches);
     m.set_stage(2);
     loop {

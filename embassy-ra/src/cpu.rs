@@ -16,7 +16,7 @@ pub enum Core {
 impl Core {
     /// The core running this code (CPU_CTRL.CPUIDR.CPUID, User's Manual 2.9.1.11).
     pub fn current() -> Core {
-        if pac::CPU_CTRL.cpuidr().read().0 & 1 == 0 {
+        if !pac::CPU_CTRL.cpuidr().read().cpuid() {
             Core::Cpu0
         } else {
             Core::Cpu1
@@ -54,11 +54,7 @@ pub enum StartError {
     CpuWait,
 }
 
-// CPUnACTCSR (2.9.1.9): KEY 0xA5 in 15:8, ACTREQ bit 0; ACT bit 7 reads the state.
-#[cfg(not(test))]
-const ACTCSR_REQUEST: u16 = 0xA501;
-#[cfg(not(test))]
-const ACTCSR_ACT: u16 = 1 << 7;
+// CPUnACTCSR (2.9.1.9): KEY 0xA5, ACTREQ requests the start; ACT reads the state.
 #[cfg(not(test))]
 const ACT_POLLS: u32 = 1_000_000;
 
@@ -77,24 +73,25 @@ pub fn start_secondary(vector_address: u32) -> Result<(), StartError> {
         return Err(StartError::NotPrimary);
     }
     let ctrl = pac::CPU_CTRL;
-    if ctrl.actcsr(1).read().0 & ACTCSR_ACT != 0 {
+    if ctrl.actcsr(1).read().act() {
         return Err(StartError::AlreadyRunning);
     }
     if !crate::shared::primary_initialized() {
         return Err(StartError::NotInitialized);
     }
-    if ctrl.waitcr(1).read().0 & 1 != 0 {
+    if ctrl.waitcr(1).read().cpuwait() {
         return Err(StartError::CpuWait);
     }
     crate::shared::with_lock(|s| s.arm_start());
     // Everything the M33 will read (its image, the shared state) must be in SRAM first.
     crate::shared::flush();
     cortex_m::asm::dsb();
-    ctrl.initvtor(1)
-        .write_value(pac::cpu_ctrl::regs::Cpuinitvtor(vector_address));
-    ctrl.actcsr(1)
-        .write_value(pac::cpu_ctrl::regs::Cpuactcsr(ACTCSR_REQUEST));
-    if (0..ACT_POLLS).any(|_| ctrl.actcsr(1).read().0 & ACTCSR_ACT != 0) {
+    ctrl.initvtor(1).write(|w| w.set_cpuinitvtor(vector_address));
+    ctrl.actcsr(1).write(|w| {
+        w.set_key(0xA5);
+        w.set_actreq(true);
+    });
+    if (0..ACT_POLLS).any(|_| ctrl.actcsr(1).read().act()) {
         Ok(())
     } else {
         Err(StartError::TimedOut)

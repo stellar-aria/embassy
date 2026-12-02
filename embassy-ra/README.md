@@ -95,8 +95,9 @@ Only the RA8M2 (`r7ka8m2jf` feature), on both cores, running Secure:
   has 512-byte bulk endpoints, which a full-speed-only port can't use: for such ports build it with `HsConfig {
   high_speed: false }` and 64-byte endpoints. SET_ADDRESS is answered by the hardware (the stack still sees it); LPM
   tokens are STALLed (USBHS, bcdUSB 0x0210 without LPM). FIFO transfers are CPU copies (no DMA yet): bulk echo ~0.9 MB/s
-  at full speed, ~27–29 MB/s at high speed (both directions, EK-RA8M2); isochronous 1024-byte packets every
-  microframe without loss. On the EK-RA8M2 the device role needs P500 low (J11, USBFS) or PD07 low (J7, USBHS).
+  at full speed, ~34 MB/s at high speed (both directions, EK-RA8M2, I-cache on); isochronous 1024-byte packets every
+  microframe without loss. Code runs from MRAM, so turn the I-cache on (`SCB::enable_icache`, the application's
+  choice): with it off, high-speed isochronous OUT keeps up only in some code layouts (seen losing 13 of 64 packets). On the EK-RA8M2 the device role needs P500 low (J11, USBFS) or PD07 low (J7, USBHS).
   Host-side tests: `tests/ra-usb-host` (nusb, plus raw usbfs ioctls for isochronous) through `tests/ra/run-usb.sh
   usb_fs`, `usb_fs_ep0_8`, `usb_hs`, `usb_hs_fs`; install `99-embassy-ra-usb.rules` for access.
 - **ELC software events** (`elc::software_event(n)`): `icu::Event::ELC_SWEVT0`/`ELC_SWEVT1`, for starting a DTC or DMA

@@ -303,9 +303,6 @@ fn sio<'d>(p: Peri<'d, impl SioPin>) -> (u8, u8, Peri<'d, crate::gpio::AnyPin>) 
     (p.psel(), p.number(), p.into())
 }
 
-/// MSTPCRB.MSTPB16: OSPI0 and DOTF0 (ch17).
-const MSTPB_OSPI0: u32 = 1 << 16;
-
 /// OSPI0 driving one device on chip select 0 or 1.
 pub struct Ospi<'d> {
     cs: u8,
@@ -877,11 +874,8 @@ fn set_clock(div: u8) {
     // The switch may module-stop both OSPI units (9.2.45 step 1): OSPI1/DOTF1 (MSTPB17) goes back
     // to how it was, OSPI0 comes out, once OCTACLK is stable (ch17 note 3).
     let before = crate::rcc::set_octaclk(crate::rcc::OctaClkSrc::Pll1Q, div);
-    const MSTPB_OSPI1: u32 = 1 << 17;
-    crate::shared::modify_mstp(crate::shared::MstpReg::B, |v| {
-        v & !MSTPB_OSPI0 & !MSTPB_OSPI1 | before & MSTPB_OSPI1
-    });
-    while pac::MSTP.mstpcrb().read().0 & MSTPB_OSPI0 != 0 {}
+    crate::shared::set_module_stop(crate::shared::Module::Ospi1, before.mstpb17());
+    crate::shared::set_module_stop(crate::shared::Module::Ospi0, false);
 }
 
 /// One 64-bit store of `lo`, `hi` at `addr` (STRD).
@@ -924,8 +918,7 @@ impl Drop for Ospi<'_> {
                 icu::clear(slot);
             }
         }
-        crate::shared::modify_mstp(crate::shared::MstpReg::B, |v| v | MSTPB_OSPI0);
-        while pac::MSTP.mstpcrb().read().0 & MSTPB_OSPI0 == 0 {}
+        crate::shared::set_module_stop(crate::shared::Module::Ospi0, true);
         crate::claim::release_own(crate::claim::Resource::Peripheral(crate::peripheral_index::OSPI0_B));
     }
 }

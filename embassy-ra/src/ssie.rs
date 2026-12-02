@@ -236,8 +236,6 @@ const SSISR_IIRQ: u32 = 1 << 25;
 /// SSI0_SSITXI, SSI0_SSIRXI (Table 14.5).
 const EVENT_TXI: Event = Event(0x0B3);
 const EVENT_RXI: Event = Event(0x0B4);
-/// MSTPCRC.MSTPC8: SSIE0 (11.2).
-const MSTPC_SSIE0: u32 = 1 << 8;
 /// Polls before a wait on SSIE (reset release, idle) is declared stuck.
 const POLLS: u32 = 10_000_000;
 
@@ -677,7 +675,7 @@ impl<'d, W: Sample> Ssie<'d, W> {
             PeripheralPin::new_with_pull(txd, txd_psel, Drive::High, false),
             PeripheralPin::new_with_pull(rxd, rxd_psel, Drive::Low, config.rx_pullup),
         ];
-        crate::shared::modify_mstp(crate::shared::MstpReg::C, |v| v & !MSTPC_SSIE0);
+        crate::shared::set_module_stop(crate::shared::Module::Ssie0, false);
         let clock = AudioClock::new(gpt, &plan);
 
         let r = pac::SSIE0;
@@ -803,7 +801,7 @@ impl<W: Sample> Drop for Ssie<'_, W> {
         reset_fifos();
         r.ssifcr().write_value(pac::ssie::regs::Ssifcr(0));
         crate::dma::dcache_invalidate_after(self.rx.ring as usize, self.rx.len * size_of::<W>());
-        crate::shared::modify_mstp(crate::shared::MstpReg::C, |v| v | MSTPC_SSIE0);
+        crate::shared::set_module_stop(crate::shared::Module::Ssie0, true);
         crate::claim::release_own(crate::claim::Resource::Peripheral(crate::peripheral_index::SSIE0));
     }
 }
@@ -815,8 +813,6 @@ const GTUDDTYC_UP: u32 = 0b11;
 /// GTIOR.GTIOA = 0b01100 (initial low, toggled at cycle end, retained at compare match, Table
 /// 22.4), OAE (bit 8).
 const GTIOR_TOGGLE_A: u32 = 0b01100 | 1 << 8;
-/// MSTPCRE.MSTPE29: GPT2 (11.2).
-const MSTPE_GPT2: u32 = 1 << 29;
 
 /// GPT322 toggling GTIOC2A as SSIE's master clock.
 pub(crate) struct AudioClock<'d> {
@@ -828,7 +824,7 @@ impl<'d> AudioClock<'d> {
     /// end. No pin is routed: SSIE takes the signal internally.
     pub(crate) fn new(_gpt: Peri<'d, crate::peripherals::GPT322>, plan: &ClockPlan) -> Self {
         crate::claim::claim_or_panic(crate::claim::Resource::Peripheral(crate::peripheral_index::GPT322));
-        crate::shared::modify_mstp(crate::shared::MstpReg::E, |v| v & !MSTPE_GPT2);
+        crate::shared::set_module_stop(crate::shared::Module::Gpt322, false);
         let g = pac::GPT322;
         g.gtwp().write_value(pac::gpt32::regs::Gtwp(GTWP_UNLOCK));
         g.gtcr().write_value(pac::gpt32::regs::Gtcr(0));
@@ -846,7 +842,7 @@ impl Drop for AudioClock<'_> {
         let g = pac::GPT322;
         g.gtcr().write_value(pac::gpt32::regs::Gtcr(0));
         g.gtior().write_value(pac::gpt32::regs::Gtior(0));
-        crate::shared::modify_mstp(crate::shared::MstpReg::E, |v| v | MSTPE_GPT2);
+        crate::shared::set_module_stop(crate::shared::Module::Gpt322, true);
         crate::claim::release_own(crate::claim::Resource::Peripheral(crate::peripheral_index::GPT322));
     }
 }

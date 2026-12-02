@@ -30,7 +30,7 @@ const SLOT_ALARM: Iel = Iel::IEL2;
 
 const BITS: u32 = 32;
 const PERIOD_TICKS: u64 = 1 << (BITS - 1);
-const HALF_COUNTER: u32 = 1 << (BITS - 1);
+const HALF_COUNTER: u32 = 1 << (BITS - 1); // raw-reg: a counter value, not a register bit
 /// Arm the alarm compare once the alarm is closer than this to the start of the current period.
 const ARM_AHEAD: u64 = 3 << (BITS - 2);
 
@@ -39,13 +39,14 @@ const PCLKD_HZ: u32 = 250_000_000;
 // The tick rate embassy-time is built for (tick-hz-62_500_000) is PCLKD / 4.
 const _: () = core::assert!(PCLKD_HZ / 4 == TICK_HZ && embassy_time_driver::TICK_HZ == TICK_HZ as u64);
 
-// GTWP: key 0xA5 in 15:8; WP (bit 0) clear enables writes.
-const GTWP_UNLOCK: u32 = 0xA500;
-// GTCR: CST (0), MD (19:16) = 0 saw-wave PWM, TPCS (26:23) = 0b0010 GTCLK/4.
-const GTCR_CST: u32 = 1 << 0;
-const GTCR_TPCS_DIV4: u32 = 0b0010 << 23;
-// GTUDDTYC: UD (0) = 1 up-counting, UDF (1) = 1 forces the direction now.
-const GTUDDTYC_UP: u32 = 0b11;
+/// GTCR (22.2.13): MD = 0 saw-wave PWM, TPCS = 0b0010 GTCLK/4, CST running or not.
+fn gtcr(run: bool) -> pac::gpt32::regs::Gtcr {
+    let mut v = pac::gpt32::regs::Gtcr(0);
+    v.set_md(0);
+    v.set_tpcs(0b0010);
+    v.set_cst(run);
+    v
+}
 #[cfg(all(feature = "time-driver-gpt320", feature = "time-driver-gpt321"))]
 compile_error!("embassy-ra: enable one time driver, time-driver-gpt320 or time-driver-gpt321");
 
@@ -58,7 +59,7 @@ struct Channel {
     ovf: Event,
     ccmpb: Event,
     ccmpa: Event,
-    mstpe: u32,
+    module: crate::shared::Module,
 }
 
 #[cfg(feature = "time-driver-gpt320")]
@@ -69,7 +70,7 @@ const CH: Channel = Channel {
     ovf: Event::GPT0_OVF,
     ccmpb: Event::GPT0_CCMPB,
     ccmpa: Event::GPT0_CCMPA,
-    mstpe: 1 << 31,
+    module: crate::shared::Module::Gpt320,
 };
 
 #[cfg(feature = "time-driver-gpt321")]
@@ -80,7 +81,7 @@ const CH: Channel = Channel {
     ovf: Event::GPT1_OVF,
     ccmpb: Event::GPT1_CCMPB,
     ccmpa: Event::GPT1_CCMPA,
-    mstpe: 1 << 30,
+    module: crate::shared::Module::Gpt321,
 };
 
 fn gpt() -> pac::gpt32::Gpt32 {
@@ -121,18 +122,22 @@ impl GptDriver {
 
         crate::claim::claim_or_panic(crate::claim::Resource::Peripheral(CH.peripheral));
         // GTCLKCR.BPEN (synchronous PCLKD) was set by init_primary while GPT0 was still stopped.
-        crate::shared::modify_mstp(crate::shared::MstpReg::E, |v| v & !CH.mstpe);
-        while pac::MSTP.mstpcre().read().0 & CH.mstpe != 0 {}
+        crate::shared::set_module_stop(CH.module, false);
 
         let g = gpt();
-        g.gtwp().write_value(pac::gpt32::regs::Gtwp(GTWP_UNLOCK));
-        g.gtcr().write_value(pac::gpt32::regs::Gtcr(GTCR_TPCS_DIV4));
-        g.gtuddtyc().write_value(pac::gpt32::regs::Gtuddtyc(GTUDDTYC_UP));
-        g.gtpr().write_value(pac::gpt32::regs::Gtpr(u32::MAX));
-        g.gtcnt().write_value(pac::gpt32::regs::Gtcnt(0));
-        g.gtccrb().write_value(pac::gpt32::regs::Gtccrb(HALF_COUNTER));
-        g.gtccra().write_value(pac::gpt32::regs::Gtccra(0));
-        g.gtst().write_value(pac::gpt32::regs::Gtst(0));
+        // GTWP (22.2.1): key 0xA5, WP = 0 enables writes.
+        g.gtwp().write(|w| w.set_prkey(0xA5));
+        g.gtcr().write_value(gtcr(false));
+        // GTUDDTYC (22.2.14): UD = 1 up-counting, UDF = 1 forces the direction now.
+        g.gtuddtyc().write(|w| {
+            w.set_ud(true);
+            w.set_udf(true);
+        });
+        g.gtpr().write(|w| w.set_gtpr(u32::MAX));
+        g.gtcnt().write(|w| w.set_gtcnt(0));
+        g.gtccrb().write(|w| w.set_gtccr(HALF_COUNTER));
+        g.gtccra().write(|w| w.set_gtccr(0));
+        g.gtst().write(|_| {});
         // Only software (GTCR.CST) starts, stops and clears this counter: no hardware sources a
         // previous program may have set (GTSSR/GTPSR/GTCSR, 22.2.5-22.2.7).
         g.gtssr().write_value(pac::gpt32::regs::Gtssr(0));
@@ -154,7 +159,7 @@ impl GptDriver {
             cortex_m::peripheral::NVIC::unmask(SLOT_HALF);
         }
 
-        g.gtcr().write_value(pac::gpt32::regs::Gtcr(GTCR_TPCS_DIV4 | GTCR_CST));
+        g.gtcr().write_value(gtcr(true));
     }
 
     fn next_period(&self) {
@@ -221,7 +226,7 @@ impl GptDriver {
 
         // Drop any compare match from the previous value before writing the new one.
         self.disarm();
-        gpt().gtccra().write_value(pac::gpt32::regs::Gtccra(timestamp as u32));
+        gpt().gtccra().write(|w| w.set_gtccr(timestamp as u32));
 
         if timestamp - t < ARM_AHEAD {
             unsafe { cortex_m::peripheral::NVIC::unmask(SLOT_ALARM) };
@@ -242,7 +247,7 @@ impl GptDriver {
     fn set_counter(&self, v: u32) {
         critical_section::with(|cs| {
             let g = gpt();
-            g.gtcr().write_value(pac::gpt32::regs::Gtcr(GTCR_TPCS_DIV4));
+            g.gtcr().write_value(gtcr(false));
             // An overflow or half event already on its way through the ICU must land before its
             // flags are cleared, or it would count a period a second time: the IELSR read-backs
             // order the stop before the clears.
@@ -255,13 +260,13 @@ impl GptDriver {
                 period += 1;
             }
             self.period.store(period, Ordering::Relaxed);
-            g.gtcnt().write_value(pac::gpt32::regs::Gtcnt(v));
-            g.gtst().write_value(pac::gpt32::regs::Gtst(0));
+            g.gtcnt().write(|w| w.set_gtcnt(v));
+            g.gtst().write(|_| {});
             for slot in [SLOT_OVF, SLOT_HALF] {
                 icu::clear(slot);
                 cortex_m::peripheral::NVIC::unpend(slot);
             }
-            g.gtcr().write_value(pac::gpt32::regs::Gtcr(GTCR_TPCS_DIV4 | GTCR_CST));
+            g.gtcr().write_value(gtcr(true));
             let at = self.alarm.borrow(cs).timestamp.get();
             if at != u64::MAX && !self.set_alarm(cs, at) {
                 self.trigger_alarm(cs);
@@ -274,7 +279,7 @@ impl Driver for GptDriver {
     fn now(&self) -> u64 {
         let period = self.period.load(Ordering::Relaxed);
         compiler_fence(Ordering::Acquire);
-        let counter = gpt().gtcnt().read().0;
+        let counter = gpt().gtcnt().read().gtcnt();
         calc_now(period, counter)
     }
 

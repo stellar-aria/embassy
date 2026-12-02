@@ -223,8 +223,6 @@ pub fn celsius(code: u16, cal_m40: u16, cal_high: u16, high: CalPoint) -> f32 {
 }
 
 // Registers (53.2): MSTPCRD bits (11.2), ADCLKCR, ADSTOPR, ADSR, ADCHCRn, ADDOPCRCn, TSCR (55.2.1).
-const MSTPD_ADC: u32 = 1 << 21;
-const MSTPD_TSN: u32 = 1 << 22;
 const ADCLKCR_PCLKA: u32 = 0b10;
 const ADSTOPR_BOTH: u32 = 1 | 1 << 8;
 const ADCHCR_AINMD: u32 = 1 << 15;
@@ -347,7 +345,7 @@ impl<'d> Adc<'d, Blocking> {
 impl<'d, M: Mode> Adc<'d, M> {
     fn new_inner(_config: Config) -> Self {
         crate::claim::claim_or_panic(Resource::Peripheral(crate::peripheral_index::ADC_B));
-        crate::shared::modify_mstp(crate::shared::MstpReg::D, |v| v & !MSTPD_ADC);
+        crate::shared::set_module_stop(crate::shared::Module::Adc, false);
         let r = pac::ADC_B;
         let pclka = pclka();
         let (div, adclk) =
@@ -605,7 +603,7 @@ impl<M: Mode> Drop for Adc<'_, M> {
         r.adsger().write_value(pac::adc::regs::Adsger(0));
         r.adclkenr().write_value(pac::adc::regs::Adclkenr(0));
         wait("clock stop", || r.adclksr().read().0 & 1 == 0);
-        crate::shared::modify_mstp(crate::shared::MstpReg::D, |v| v | MSTPD_ADC);
+        crate::shared::set_module_stop(crate::shared::Module::Adc, true);
         // The A/D shut-down time before anyone releases the module stop again (53.11.6, Table
         // 62.91: 1 µs).
         delay_us(1);
@@ -654,7 +652,7 @@ impl<'d> Temperature<'d> {
     pub fn new(_tsn: Peri<'d, crate::peripherals::TSN>, high: CalPoint) -> Self {
         crate::claim::claim_or_panic(Resource::Peripheral(crate::peripheral_index::TSN));
         close_tsn_latch();
-        crate::shared::modify_mstp(crate::shared::MstpReg::D, |v| v & !MSTPD_TSN);
+        crate::shared::set_module_stop(crate::shared::Module::Tsn, false);
         let r = pac::TSN;
         r.tscr().write_value(pac::tsn::regs::Tscr(TSCR_TSEN));
         delay_us(30);
@@ -717,7 +715,7 @@ impl Drop for Temperature<'_> {
         // Output off, then the sensor (Fig 55.2 steps 10b, 11b).
         pac::TSN.tscr().write_value(pac::tsn::regs::Tscr(TSCR_TSEN));
         pac::TSN.tscr().write_value(pac::tsn::regs::Tscr(0));
-        crate::shared::modify_mstp(crate::shared::MstpReg::D, |v| v | MSTPD_TSN);
+        crate::shared::set_module_stop(crate::shared::Module::Tsn, true);
         crate::claim::release_own(Resource::Peripheral(crate::peripheral_index::TSN));
     }
 }

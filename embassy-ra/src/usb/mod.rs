@@ -121,10 +121,6 @@ macro_rules! impl_usb_pin {
 }
 foreach_usb_pin!(impl_usb_pin);
 
-#[cfg_attr(test, allow(dead_code))]
-/// MSTPCRB.MSTPB11: USBFS (ch17).
-const MSTPB_USBFS: u32 = 1 << 11;
-
 /// The USBCKDIV code that makes USBCLK 48 MHz from PLL2Q; panics if there is none.
 #[cfg(not(test))]
 pub(crate) fn usbfs_usbclk_div() -> u8 {
@@ -143,8 +139,7 @@ pub(crate) fn usbfs_usbclk_div() -> u8 {
 pub(crate) fn usbfs_clock_on() {
     let div = usbfs_usbclk_div();
     crate::rcc::set_usbclk(crate::rcc::UsbClkSrc::Pll2Q, div);
-    crate::shared::modify_mstp(crate::shared::MstpReg::B, |v| v & !MSTPB_USBFS);
-    while crate::pac::MSTP.mstpcrb().read().0 & MSTPB_USBFS != 0 {}
+    crate::shared::set_module_stop(crate::shared::Module::Usbfs, false);
     let r = crate::pac::USBFS;
     r.syscfg().modify(|w| w.set_scke(true));
     // SCKE reads back 1 once the clock runs (36.2.1 note).
@@ -162,8 +157,7 @@ pub(crate) fn usbfs_clock_off() {
         assert!(n < 1_000_000, "embassy-ra: USBFS edge interrupt output stuck");
     }
     r.syscfg().modify(|w| w.set_scke(false));
-    crate::shared::modify_mstp(crate::shared::MstpReg::B, |v| v | MSTPB_USBFS);
-    while crate::pac::MSTP.mstpcrb().read().0 & MSTPB_USBFS == 0 {}
+    crate::shared::set_module_stop(crate::shared::Module::Usbfs, true);
 }
 
 #[cfg(test)]

@@ -164,7 +164,7 @@ pub fn init_primary(config: Config) -> Peripherals {
     let clocks = rcc::init(config.rcc);
     // A running M33 (a CPU0-only reset) is still using the shared state: don't rewrite it.
     assert!(
-        pac::CPU_CTRL.actcsr(1).read().0 & (1 << 7) == 0,
+        !pac::CPU_CTRL.actcsr(1).read().act(),
         "embassy-ra: init_primary while the M33 is running"
     );
     shared::init_primary(clocks);

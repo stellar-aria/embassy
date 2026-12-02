@@ -7,7 +7,7 @@ use embassy_executor::Spawner;
 use embassy_ra::dma::{self, Dma};
 use embassy_ra::icu::Event;
 use embassy_ra::pac;
-use embassy_ra::shared::{MstpReg, modify_mstp};
+use embassy_ra::shared::{Module, set_module_stop};
 use embassy_ra_tests_m33 as _;
 use embassy_time::{Duration, with_timeout};
 use ra_test_mailbox::mailbox;
@@ -21,7 +21,7 @@ async fn main(_spawner: Spawner) {
     let p = embassy_ra::init_secondary();
     let m = mailbox();
     let mut dma = Dma::new(p.DMAC00, Irqs);
-    modify_mstp(MstpReg::E, |v| v & !(1 << 29));
+    set_module_stop(Module::Gpt322, false);
     let g = pac::GPT322;
     g.gtwp().write_value(pac::gpt32::regs::Gtwp(0xA500));
     g.gtcr().write_value(pac::gpt32::regs::Gtcr(0));

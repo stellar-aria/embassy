@@ -5,6 +5,8 @@
 mod plan;
 #[cfg(not(test))]
 mod ra8m2;
+#[cfg_attr(test, allow(dead_code))]
+mod values;
 
 pub use plan::*;
 
@@ -34,9 +36,9 @@ pub(crate) enum OctaClkSrc {
     Pll1Q = 0b0111,
 }
 
-/// Switch OCTACLK to `src` / OCTACKDIV code `div` (9.2.40). Returns MSTPB16/17 as they were.
+/// Switch OCTACLK to `src` / OCTACKDIV code `div` (9.2.40). Returns MSTPCRB as it was.
 #[cfg(not(test))]
-pub(crate) fn set_octaclk(src: OctaClkSrc, div: u8) -> u32 {
+pub(crate) fn set_octaclk(src: OctaClkSrc, div: u8) -> crate::pac::mstp::regs::Mstpcrb {
     ra8m2::set_octaclk(src as u8, div)
 }
 
@@ -47,8 +49,8 @@ pub(crate) enum UsbClkSrc {
     Pll2Q = 0b1001,
 }
 
-/// Switch USBCLK to `src` / USBCKDIV code `div`. Returns MSTPB11/12 as they were.
+/// Switch USBCLK to `src` / USBCKDIV code `div`. Returns MSTPCRB as it was.
 #[cfg(not(test))]
-pub(crate) fn set_usbclk(src: UsbClkSrc, div: u8) -> u32 {
+pub(crate) fn set_usbclk(src: UsbClkSrc, div: u8) -> crate::pac::mstp::regs::Mstpcrb {
     ra8m2::set_usbclk(src as u8, div)
 }

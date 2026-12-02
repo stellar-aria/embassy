@@ -253,8 +253,8 @@ pub(crate) static WAKERS: [AtomicWaker; 3] = [const { AtomicWaker::new() }; 3];
 /// An IIC channel: `IIC0`, `IIC1` or `IIC2`.
 #[allow(private_bounds)]
 pub trait Instance: sealed::Instance + embassy_hal_internal::PeripheralType + 'static {
-    /// MSTPCRB bit (11.2): MSTPB9 for IIC0, 8 for IIC1, 7 for IIC2.
-    const MSTPB: u32;
+    /// The module-stop bit (MSTPCRB).
+    const MODULE: crate::shared::Module;
     /// The claim table's index for the channel.
     const CLAIM: u16;
     /// IICn_RXI, IICn_TXI, IICn_TEI, IICn_EEI (Table 14.5).
@@ -265,7 +265,7 @@ pub trait Instance: sealed::Instance + embassy_hal_internal::PeripheralType + 's
 }
 
 macro_rules! instance {
-    ($name:ident, $index:expr, $mstpb:expr, $event:expr) => {
+    ($name:ident, $index:expr, $module:ident, $event:expr) => {
         impl sealed::Instance for crate::peripherals::$name {
             const INDEX: usize = $index;
             fn regs() -> pac::iic::Iic {
@@ -273,7 +273,7 @@ macro_rules! instance {
             }
         }
         impl Instance for crate::peripherals::$name {
-            const MSTPB: u32 = $mstpb;
+            const MODULE: crate::shared::Module = crate::shared::Module::$module;
             const CLAIM: u16 = crate::peripheral_index::$name;
             const RXI: Event = Event($event);
             const TXI: Event = Event($event + 1);
@@ -283,9 +283,9 @@ macro_rules! instance {
     };
 }
 // Events: IIC0 0x09C..0x09F, IIC1 0x0A1..0x0A4, IIC2 0x0A6..0x0A9 (RXI, TXI, TEI, EEI).
-instance!(IIC0, 0, 9, 0x09C);
-instance!(IIC1, 1, 8, 0x0A1);
-instance!(IIC2, 2, 7, 0x0A6);
+instance!(IIC0, 0, Iic0, 0x09C);
+instance!(IIC1, 1, Iic1, 0x0A1);
+instance!(IIC2, 2, Iic2, 0x0A6);
 
 #[cfg(not(test))]
 fn pclkb() -> Hertz {
@@ -318,7 +318,7 @@ pub struct I2c<'d, M: DriverMode> {
     regs: pac::iic::Iic,
     index: usize,
     claim: u16,
-    mstpb: u32,
+    module: crate::shared::Module,
     rate: BitRate,
     /// The current transfer polls (blocking) instead of waiting on interrupts.
     polling: bool,
@@ -598,12 +598,12 @@ impl<'d, M: DriverMode> I2c<'d, M> {
             Some(PeripheralPin::new_with_pull(scl, sp, Drive::Low, config.pullup)),
             Some(PeripheralPin::new_with_pull(sda, dp, Drive::Low, config.pullup)),
         ];
-        crate::shared::modify_mstp(crate::shared::MstpReg::B, |v| v & !(1 << T::MSTPB));
+        crate::shared::set_module_stop(T::MODULE, false);
         let this = Self {
             regs: T::regs(),
             index: T::INDEX,
             claim: T::CLAIM,
-            mstpb: T::MSTPB,
+            module: T::MODULE,
             rate: bit_rate(pclkb(), want),
             polling: true,
             irqs: None,
@@ -980,7 +980,7 @@ impl<M: DriverMode> Drop for I2c<'_, M> {
             }
         }
         r.iccr1().write_value(pac::iic::regs::Iccr1(0));
-        crate::shared::modify_mstp(crate::shared::MstpReg::B, |v| v | (1 << self.mstpb));
+        crate::shared::set_module_stop(self.module, true);
         // The pins go back to their reset state (PeripheralPin's drop), then the channel is free.
         for p in &mut self._pins {
             *p = None;

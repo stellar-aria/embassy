@@ -345,9 +345,8 @@ impl<'d> Dma<'d> {
         let n = ch.number();
         let core = Core::current();
         crate::claim::claim_or_panic(crate::claim::Resource::DmaChannel(n));
-        // MSTPCRA.MSTPA22 (DMAC0, DTC0) or MSTPA23 (DMAC1, DTC1), 11.2.
-        let mstp = 1 << (22 + core as u32);
-        crate::shared::modify_mstp(crate::shared::MstpReg::A, |v| v & !mstp);
+        // DMAC0 and DTC0, or DMAC1 and DTC1 (one module-stop bit per pair, 11.2).
+        crate::shared::set_module_stop(crate::shared::Module::dmac(core), false);
         pac::DMA0.dmast().write_value(pac::dma::regs::Dmast(1));
 
         SLOT_CHANNEL[I::IRQ as usize].store(n, Ordering::Relaxed);

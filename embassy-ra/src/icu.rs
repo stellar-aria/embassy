@@ -72,17 +72,9 @@ fn try_bind_with(slot: Iel, event: Event, dtce: bool) -> Result<(), crate::claim
         return Err(e);
     }
     let n = event.0 as usize;
-    let reg = pac::ICU_COMMON.intselr(n / 32);
-    let bit = 1u32 << (n % 32);
     let cpu1 = crate::cpu::Core::current() == crate::cpu::Core::Cpu1;
     crate::shared::with_register_lock(|| {
-        reg.modify(|r| {
-            if cpu1 {
-                r.0 |= bit;
-            } else {
-                r.0 &= !bit;
-            }
-        })
+        pac::ICU_COMMON.intselr(n / 32).modify(|w| w.set_is(n % 32, cpu1));
     });
     pac::ICU.ielsr(slot as usize).write(|w| {
         w.set_iels(event.0);

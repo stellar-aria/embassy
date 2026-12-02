@@ -20,6 +20,9 @@ embassy_ra::bind_interrupts!(struct Irqs {
 #[embassy_executor::main]
 async fn main(_spawner: Spawner) {
     let p = embassy_ra::init_primary(embassy_ra::Config::with_rcc(rcc::Config::pll_1ghz(Hertz::mhz(24))));
+    // Code runs from MRAM: the I-cache on, as an application would have it (with it off, the
+    // high-speed isochronous stream, 1024 B every 125 µs, keeps up only in some code layouts).
+    cortex_m::Peripherals::take().unwrap().SCB.enable_icache();
     defmt::info!("usb_hs: starting");
     let _role = Output::new(p.PD07, Level::Low, Drive::Low);
     let driver = usb::Driver::new_hs(p.USBHS, Irqs, usb::HsConfig::default());

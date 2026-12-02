@@ -111,9 +111,8 @@ pub struct Dtc<'d> {
 impl<'d> Dtc<'d> {
     /// Start this core's DTC with this image's vector table.
     pub fn new(_p: Peri<'d, crate::peripherals::DTC0>) -> Self {
-        // MSTPCRA.MSTPA22 (DMAC0, DTC0) or MSTPA23 (DMAC1, DTC1), 11.2.
-        let mstp = 1 << (22 + Core::current() as u32);
-        crate::shared::modify_mstp(crate::shared::MstpReg::A, |v| v & !mstp);
+        // DMAC0 and DTC0, or DMAC1 and DTC1 (one module-stop bit per pair, 11.2).
+        crate::shared::set_module_stop(crate::shared::Module::dmac(Core::current()), false);
         let dtc = pac::DTC0;
         dtc.dtcst().write_value(pac::dtc::regs::Dtcst(0));
         dtc.dtcvbr_sec().write_value(VECTORS.0.as_ptr() as u32);

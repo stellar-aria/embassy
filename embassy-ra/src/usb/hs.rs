@@ -46,8 +46,6 @@ fn clksel() -> u8 {
 fn clksel() -> u8 {
     0b11
 }
-/// MSTPCRB.MSTPB12: USBHS (ch17).
-const MSTPB_USBHS: u32 = 1 << 12;
 /// CFIFOSEL.MBW codes (37.2.8): 00 8-bit, 10 32-bit.
 const MBW_8: u8 = 0b00;
 const MBW_32: u8 = 0b10;
@@ -96,8 +94,7 @@ impl sealed::Instance for USBHS {
     }
 
     fn start(cap: Speed) {
-        crate::shared::modify_mstp(crate::shared::MstpReg::B, |v| v & !MSTPB_USBHS);
-        while pac::MSTP.mstpcrb().read().0 & MSTPB_USBHS != 0 {}
+        crate::shared::set_module_stop(crate::shared::Module::Usbhs, false);
         let r = pac::USBHS;
         // Bus wait: ≥ 41 ns per access, BWAIT + 2 PCLKA cycles (37.2.2).
         #[cfg(not(test))]

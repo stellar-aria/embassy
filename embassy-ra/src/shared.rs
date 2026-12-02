@@ -12,9 +12,9 @@ use crate::claim::ClaimTable;
 use crate::rcc::Clocks;
 
 /// "RAHL": the primary has initialized the shared state.
-pub(crate) const MAGIC: u32 = 0x5241_484C;
+pub(crate) const MAGIC: u32 = 0x5241_484C; // raw-reg: a marker in RAM, not a register
 /// "STRT": `start_secondary` has started the M33 and its `init_secondary` hasn't attached yet.
-const START: u32 = 0x5354_5254;
+const START: u32 = 0x5354_5254; // raw-reg: a marker in RAM, not a register
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -169,7 +169,7 @@ mod runtime {
         unsafe { ptr().write(SharedState::new(clocks, crate::LAYOUT_HASH)) };
         // The semaphore is the HAL's alone and nothing holds it before the M33 runs: release it in
         // case a previous run stopped while holding it.
-        pac::IPC.ipcsem(HAL_SEMAPHORE).write_value(pac::ipc::regs::Ipcsem(1));
+        pac::IPC.ipcsem(HAL_SEMAPHORE).write(|w| w.set_lock(true));
         set_clocks(clocks);
         flush();
         PRIMARY_DONE.store(true, core::sync::atomic::Ordering::Release);
@@ -189,27 +189,23 @@ mod runtime {
         // Safety: plain integer reads of the state's first words (any bit pattern is valid).
         let (magic, hash) = unsafe {
             (
-                core::ptr::addr_of!((*ptr()).magic).read_volatile(),
-                core::ptr::addr_of!((*ptr()).layout_hash).read_volatile(),
+                core::ptr::addr_of!((*ptr()).magic).read_volatile(), // raw-reg: shared state in RAM
+                core::ptr::addr_of!((*ptr()).layout_hash).read_volatile(), // raw-reg: shared state in RAM
             )
         };
         magic == MAGIC && hash == crate::LAYOUT_HASH
     }
 
-    // CACHE.SCACTL (User's Manual 2.16.3.12): ENS, the M33's S-Cache enable. The S-Cache covers
+    // CACHE.SCACTL.ENS (User's Manual 2.16.3.12) is the M33's S-Cache enable. The S-Cache covers
     // 0x2000_0000-0xDFFF_FFFF, SHARED included, and is whole-cache maintained only.
-    const SCACTL: usize = 0x40;
-    const SCACTL_ENS: u32 = 1 << 0;
 
     /// The shared state is read and written uncached on the M33: with its S-Cache on, the M33
     /// would see a stale claim table. Refuse rather than share through it. Checked before the
     /// semaphore is taken, so the panic doesn't leave the lock held.
     fn assert_m33_uncached() {
         if crate::cpu::Core::current() == crate::cpu::Core::Cpu1 {
-            // Safety: SCACTL is a 32-bit register of the CACHE block.
-            let scactl = unsafe { ((pac::CACHE.as_ptr() as usize + SCACTL) as *const u32).read_volatile() };
             assert!(
-                scactl & SCACTL_ENS == 0,
+                !pac::CACHE.scactl().read().ens(),
                 "embassy-ra: the M33 S-Cache must stay off (it caches the shared state)"
             );
         }
@@ -223,13 +219,12 @@ mod runtime {
         assert_placed();
         if !initialized() {
             // Not even a valid state: don't take the lock a garbage state may not have set up.
-            return Err(
-                if unsafe { core::ptr::addr_of!((*ptr()).magic).read_volatile() } == MAGIC {
-                    SharedError::LayoutMismatch
-                } else {
-                    SharedError::NoPrimary
-                },
-            );
+            let magic = unsafe { core::ptr::addr_of!((*ptr()).magic).read_volatile() }; // raw-reg: shared state in RAM
+            return Err(if magic == MAGIC {
+                SharedError::LayoutMismatch
+            } else {
+                SharedError::NoPrimary
+            });
         }
         let core = crate::cpu::Core::current();
         let clocks = with_lock(|s| {
@@ -275,7 +270,7 @@ mod runtime {
                 if HELD.load(core::sync::atomic::Ordering::Relaxed) {
                     panic!("embassy-ra: nested use of the cross-core lock");
                 }
-                if sem.read().0 & 1 != 0 {
+                if sem.read().lock() {
                     return None;
                 }
                 // Acquire: nothing protected may be accessed (by the compiler or the core) before
@@ -285,7 +280,7 @@ mod runtime {
                 let r = (f.take().unwrap())();
                 HELD.store(false, core::sync::atomic::Ordering::Relaxed);
                 cortex_m::asm::dsb();
-                sem.write_value(pac::ipc::regs::Ipcsem(1));
+                sem.write(|w| w.set_lock(true));
                 Some(r)
             });
             if let Some(r) = done {
@@ -314,29 +309,96 @@ pub(crate) fn with_register_lock<R>(f: impl FnOnce() -> R) -> R {
     }
 }
 
-/// The module stop control registers (MSTPCRA–E).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MstpReg {
-    A,
-    B,
-    C,
-    D,
-    E,
+/// Read-modify-write a module stop register (`pac::MSTP.mstpcrb()`, ...) through its fields,
+/// under the cross-core lock: both cores write these, so every HAL write goes through here.
+pub fn modify_mstp<T: Copy>(reg: crate::pac::common::Reg<T, crate::pac::common::RW>, f: impl FnOnce(&mut T)) {
+    with_register_lock(|| reg.modify(f));
 }
 
-/// Read-modify-write a module stop register. Both cores write these, so every HAL write goes
-/// through here.
-pub fn modify_mstp(reg: MstpReg, f: impl FnOnce(u32) -> u32) {
-    let mstp = crate::pac::MSTP;
-    let r = match reg {
-        MstpReg::A => mstp.mstpcra().as_ptr() as *mut u32,
-        MstpReg::B => mstp.mstpcrb().as_ptr() as *mut u32,
-        MstpReg::C => mstp.mstpcrc().as_ptr() as *mut u32,
-        MstpReg::D => mstp.mstpcrd().as_ptr() as *mut u32,
-        MstpReg::E => mstp.mstpcre().as_ptr() as *mut u32,
+/// A module the HAL stops and starts (its MSTPCRx bit, ch17 / User's Manual 11.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum Module {
+    /// DMAC0 and DTC0 (MSTPA22), DMAC1 and DTC1 (MSTPA23): one pair per core.
+    Dmac0,
+    Dmac1,
+    Iic0,
+    Iic1,
+    Iic2,
+    Usbfs,
+    Usbhs,
+    /// OSPI0 and DOTF0; OSPI1 and DOTF1.
+    Ospi0,
+    Ospi1,
+    Spi0,
+    Spi1,
+    Elc,
+    Ssie0,
+    Adc,
+    Tsn,
+    Gpt320,
+    Gpt321,
+    Gpt322,
+}
+
+impl Module {
+    /// The DMAC/DTC pair core `core` uses.
+    pub fn dmac(core: crate::cpu::Core) -> Self {
+        match core {
+            crate::cpu::Core::Cpu0 => Module::Dmac0,
+            crate::cpu::Core::Cpu1 => Module::Dmac1,
+        }
+    }
+}
+
+macro_rules! modules {
+    ($($m:ident: $reg:ident.$get:ident / $set:ident;)*) => {
+        /// Stop (`true`) or start `m`, and wait until MSTPCRx reads back the new state (a
+        /// started module may be accessed once it does, ch17 note).
+        pub fn set_module_stop(m: Module, stop: bool) {
+            with_register_lock(|| set_module_stop_locked(m, stop));
+        }
+
+        /// [`set_module_stop`] for a caller already holding the cross-core register lock.
+        pub(crate) fn set_module_stop_locked(m: Module, stop: bool) {
+            match m {
+                $(Module::$m => crate::pac::MSTP.$reg().modify(|w| w.$set(stop)),)*
+            }
+            let mut n = 0u32;
+            while module_stopped(m) != stop {
+                n += 1;
+                assert!(n < 1_000_000, "embassy-ra: module stop of {:?} didn't take", m);
+            }
+        }
+
+        /// Whether `m` is module-stopped.
+        pub fn module_stopped(m: Module) -> bool {
+            match m {
+                $(Module::$m => crate::pac::MSTP.$reg().read().$get(),)*
+            }
+        }
     };
-    // Safety: a 32-bit MSTP register, read and written under the cross-core lock.
-    with_register_lock(|| unsafe { r.write_volatile(f(r.read_volatile())) });
+}
+
+modules! {
+    Dmac0: mstpcra.mstpa22 / set_mstpa22;
+    Dmac1: mstpcra.mstpa23 / set_mstpa23;
+    Iic0: mstpcrb.mstpb9 / set_mstpb9;
+    Iic1: mstpcrb.mstpb8 / set_mstpb8;
+    Iic2: mstpcrb.mstpb7 / set_mstpb7;
+    Usbfs: mstpcrb.mstpb11 / set_mstpb11;
+    Usbhs: mstpcrb.mstpb12 / set_mstpb12;
+    Ospi0: mstpcrb.mstpb16 / set_mstpb16;
+    Ospi1: mstpcrb.mstpb17 / set_mstpb17;
+    Spi0: mstpcrb.mstpb19 / set_mstpb19;
+    Spi1: mstpcrb.mstpb18 / set_mstpb18;
+    Elc: mstpcrc.mstpc14 / set_mstpc14;
+    Ssie0: mstpcrc.mstpc8 / set_mstpc8;
+    Adc: mstpcrd.mstpd21 / set_mstpd21;
+    Tsn: mstpcrd.mstpd22 / set_mstpd22;
+    Gpt320: mstpcre.mstpe31 / set_mstpe31;
+    Gpt321: mstpcre.mstpe30 / set_mstpe30;
+    Gpt322: mstpcre.mstpe29 / set_mstpe29;
 }
 
 #[cfg(test)]
@@ -344,7 +406,7 @@ mod tests {
     use super::*;
     use crate::rcc::{Config, plan};
 
-    const HASH: u32 = 0x1234_5678;
+    const HASH: u32 = 0x1234_5678; // raw-reg: a test value, not a register
 
     fn clocks() -> crate::rcc::Clocks {
         plan(&Config::default()).unwrap()

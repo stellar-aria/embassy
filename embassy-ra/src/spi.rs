@@ -149,8 +149,8 @@ pub(crate) mod sealed {
 /// An SPI channel: `SPI0_B` or `SPI1_B`.
 #[allow(private_bounds)]
 pub trait Instance: sealed::Instance + embassy_hal_internal::PeripheralType + 'static {
-    /// MSTPCRB bit (11.2): MSTPB19 for SPI0, MSTPB18 for SPI1.
-    const MSTPB: u32;
+    /// The module-stop bit (MSTPCRB).
+    const MODULE: crate::shared::Module;
     /// The claim table's index for the channel.
     const CLAIM: u16;
     /// SPIn_SPRI, receive buffer full (Table 14.5).
@@ -160,14 +160,14 @@ pub trait Instance: sealed::Instance + embassy_hal_internal::PeripheralType + 's
 }
 
 macro_rules! instance {
-    ($name:ident, $mstpb:expr, $event:expr) => {
+    ($name:ident, $module:ident, $event:expr) => {
         impl sealed::Instance for crate::peripherals::$name {
             fn regs() -> pac::spi::Spi {
                 pac::$name
             }
         }
         impl Instance for crate::peripherals::$name {
-            const MSTPB: u32 = $mstpb;
+            const MODULE: crate::shared::Module = crate::shared::Module::$module;
             const CLAIM: u16 = crate::peripheral_index::$name;
             const RXI: Event = Event($event);
             const TXI: Event = Event($event + 1);
@@ -175,8 +175,8 @@ macro_rules! instance {
     };
 }
 // Events: SPI0 0x318 (SPRI), 0x319 (SPTI), 0x31A (SPII), 0x31B (SPEI), 0x31C (SPCEND); SPI1 0x31D..0x321.
-instance!(SPI0_B, 19, 0x318);
-instance!(SPI1_B, 18, 0x31D);
+instance!(SPI0_B, Spi0, 0x318);
+instance!(SPI1_B, Spi1, 0x31D);
 
 #[cfg(not(test))]
 fn pclka() -> Hertz {
@@ -191,7 +191,7 @@ fn pclka() -> Hertz {
 pub struct Spi<'d, M: DriverMode> {
     regs: pac::spi::Spi,
     claim: u16,
-    mstpb: u32,
+    module: crate::shared::Module,
     pclka: Hertz,
     frequency: Hertz,
     config: Config,
@@ -297,7 +297,7 @@ impl<'d, M: DriverMode> Spi<'d, M> {
         }
         crate::claim::claim_or_panic(Resource::Peripheral(T::CLAIM));
         let pins = pins.map(|p| p.map(|(pin, psel, drive)| PeripheralPin::new(pin, psel, drive)));
-        crate::shared::modify_mstp(crate::shared::MstpReg::B, |v| v & !(1 << T::MSTPB));
+        crate::shared::set_module_stop(T::MODULE, false);
         // SPCR2 and SPDECR survive a module stop: whatever a previous driver (or program) left
         // there, loopback included, goes (43.2.2, 43.2.4).
         let r = T::regs();
@@ -307,7 +307,7 @@ impl<'d, M: DriverMode> Spi<'d, M> {
         let mut this = Self {
             regs: T::regs(),
             claim: T::CLAIM,
-            mstpb: T::MSTPB,
+            module: T::MODULE,
             pclka: pclka(),
             frequency: Hertz(0),
             config,
@@ -828,7 +828,7 @@ spi_bus_async!(u32);
 impl<M: DriverMode> Drop for Spi<'_, M> {
     fn drop(&mut self) {
         self.regs.spcr().write_value(pac::spi::regs::Spcr(0));
-        crate::shared::modify_mstp(crate::shared::MstpReg::B, |v| v | (1 << self.mstpb));
+        crate::shared::set_module_stop(self.module, true);
         // The pins go back to their reset state (PeripheralPin's drop), then the channel is free.
         for p in &mut self._pins {
             *p = None;

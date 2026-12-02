@@ -9,7 +9,7 @@ use defmt_rtt as _;
 use embassy_executor::Spawner;
 use embassy_ra::dma::{self, Dma};
 use embassy_ra::icu::Event;
-use embassy_ra::shared::{MstpReg, modify_mstp};
+use embassy_ra::shared::modify_mstp;
 use embassy_ra::time::Hertz;
 use embassy_ra::{pac, rcc};
 use panic_probe as _;
@@ -34,7 +34,10 @@ fn start(g: pac::gpt32::Gpt32, period: u32) {
 async fn main(_spawner: Spawner) {
     let p = embassy_ra::init_primary(embassy_ra::Config::with_rcc(rcc::Config::pll_1ghz(Hertz::mhz(24))));
     let mut dma = Dma::new(p.DMAC00, Irqs);
-    modify_mstp(MstpReg::E, |v| v & !((1 << 29) | (1 << 28)));
+    modify_mstp(embassy_ra::pac::MSTP.mstpcre(), |w| {
+        w.set_mstpe29(false);
+        w.set_mstpe28(false);
+    });
     start(pac::GPT322, 249);
     start(pac::GPT323, u32::MAX);
     pac::GPT323.gtcr().write_value(pac::gpt32::regs::Gtcr(1));
