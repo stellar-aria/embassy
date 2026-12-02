@@ -1,0 +1,4 @@
+# embassy-ra USB hardware tests (tests/ra-usb-host): the test devices, VID 0xC0DE, for this user's
+# host tool without root. Install: sudo cp 99-embassy-ra-usb.rules /etc/udev/rules.d/ &&
+# sudo udevadm control --reload-rules && sudo udevadm trigger
+SUBSYSTEM=="usb", ATTRS{idVendor}=="c0de", MODE="0666"

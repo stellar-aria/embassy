@@ -4,7 +4,12 @@
 //! USBFS needs USBCLK = 48 MHz (36.1, 9.10.15), taken here from PLL2Q (see
 //! [`crate::rcc::Config::pll_1ghz_usb`]); USBHS's PHY runs from the main oscillator.
 
+mod driver;
+mod fs;
 pub(crate) mod pipes;
+
+pub use driver::{Bus, ControlPipe, Driver, Endpoint, In, InterruptHandler, Out};
+pub use pipes::Speed;
 
 use crate::time::Hertz;
 
@@ -30,21 +35,45 @@ pub(crate) fn usbclk_plan(source: Hertz) -> Option<u8> {
         .map(|&(c, _)| c)
 }
 
-mod sealed {
-    pub trait Instance {}
+pub(crate) mod sealed {
+    use super::driver::{Regs, State};
+    use super::pipes::Speed;
+    use crate::icu::Event;
+
+    /// What differs between USBFS and USBHS.
+    pub trait Instance {
+        /// Claim-table index, ICU event of the main interrupt.
+        const INDEX: u16;
+        const EVENT: Event;
+        /// USBHS (PIPEBUF buffers, 32-bit FIFO, PHY).
+        const HS: bool;
+        /// CFIFOSEL.MBW for the FIFO width used.
+        const MBW: u16;
+        /// CFIFOCTR.DTLN's width.
+        const DTLN_MASK: u16;
+        fn regs() -> Regs;
+        fn state() -> &'static State;
+        /// Clock, module and controller on (USBE set, pull-up off), allowed up to `cap`.
+        fn start(cap: Speed);
+        /// Controller and clock off, module stopped.
+        fn stop();
+        /// Turn the D+ pull-up on (connect).
+        fn attach();
+        /// After a bus reset: the DCP back to 64-byte packets, the negotiated speed taken in.
+        fn after_reset();
+        /// Read `buf.len()` bytes of the selected FIFO (the packet's length).
+        fn read_fifo(r: Regs, buf: &mut [u8]);
+        /// Write `data` into the selected FIFO.
+        fn write_fifo(r: Regs, data: &[u8]);
+    }
 }
 
 /// A USB controller: [`crate::peripherals::USBFS`] or [`crate::peripherals::USBHS`].
 #[allow(private_bounds)]
 pub trait Instance: sealed::Instance + crate::PeripheralType + 'static {}
 
-impl sealed::Instance for crate::peripherals::USBFS {}
-impl Instance for crate::peripherals::USBFS {}
-impl sealed::Instance for crate::peripherals::USBHS {}
-impl Instance for crate::peripherals::USBHS {}
-
 /// A pin that can carry controller `T`'s VBUS sense input (USB_VBUS / USBHS_VBUS).
-pub trait VbusPin<T: Instance>: crate::gpio::Pin {
+pub trait VbusPin<T: crate::PeripheralType>: crate::gpio::Pin {
     /// PmnPFS.PSEL for the function.
     fn psel(&self) -> u8;
 }
@@ -94,6 +123,13 @@ pub(crate) fn usbfs_clock_off() {
     crate::shared::modify_mstp(crate::shared::MstpReg::B, |v| v | MSTPB_USBFS);
     while crate::pac::MSTP.mstpcrb().read().0 & MSTPB_USBFS == 0 {}
 }
+
+#[cfg(test)]
+pub(crate) fn usbfs_clock_on() {
+    unreachable!("host tests start no USB")
+}
+#[cfg(test)]
+pub(crate) fn usbfs_clock_off() {}
 
 /// For the hardware tests.
 #[cfg(all(feature = "_test", not(test)))]
