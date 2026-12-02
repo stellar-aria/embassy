@@ -61,12 +61,6 @@ impl Drive {
     }
 }
 
-// PmnPFS fields.
-const PFS_PDR: u32 = 1 << 2;
-const PFS_EOFR_MASK: u32 = 0b11 << 12;
-const PFS_ISEL: u32 = 1 << 14;
-const PFS_ASEL: u32 = 1 << 15;
-
 /// PmnPFS's value after reset (User's Manual 20.2.5, note 1): 0 except for these pins.
 pub(crate) const fn pfs_reset_value(port: u8, pin: u8) -> u32 {
     match (port, pin) {
@@ -79,35 +73,85 @@ pub(crate) const fn pfs_reset_value(port: u8, pin: u8) -> u32 {
         _ => 0,
     }
 }
-const PFS_PCR: u32 = 1 << 4;
-const PFS_NCODR: u32 = 1 << 6;
-const PFS_DSCR_SHIFT: u32 = 10;
-const PFS_DSCR_MASK: u32 = 0b11 << PFS_DSCR_SHIFT;
-const PFS_PMR: u32 = 1 << 16;
-const PFS_PSEL_SHIFT: u32 = 24;
-const PFS_PSEL_MASK: u32 = 0b1_1111 << PFS_PSEL_SHIFT;
+use crate::pac::pfs::regs::Pfs;
 
-// PWPR fields.
-const PWPR_PFSWE: u8 = 1 << 6;
-const PWPR_B0WI: u8 = 1 << 7;
+/// PSEL = `psel` with PMR = 0: the function is selected before the pin is handed over (20.6
+/// note 1).
+fn pfs_select_function(p: &mut Pfs, psel: u8) {
+    p.set_psel(psel);
+    p.set_pmr(false);
+}
 
-/// Port register blocks are 0x20 apart from PORT0. Ports 1–4 have extra event registers after
-/// PCNTR3, but PCNTR1–3 sit at the same offsets in both layouts.
-const PORT_STRIDE: usize = 0x20;
+/// A pin about to go to a peripheral: plain (no function, analog input, IRQ input or event
+/// output), input, drive `drive`, pull-up as given.
+fn pfs_peripheral_setup(p: &mut Pfs, drive: Drive, pullup: bool) {
+    pfs_plain_digital(p);
+    p.set_pdr(false);
+    p.set_dscr(drive.dscr() as u8);
+    p.set_pcr(pullup);
+}
+
+/// An analog input's first step: no function, input, no pull-up (20.2, ASEL), before ASEL = 1.
+fn pfs_analog_clear(p: &mut Pfs) {
+    pfs_plain_digital(p);
+    p.set_pdr(false);
+    p.set_pcr(false);
+}
+
+/// Plain digital I/O: no peripheral function, analog input, IRQ input or event output.
+fn pfs_plain_digital(p: &mut Pfs) {
+    p.set_pmr(false);
+    p.set_psel(0);
+    p.set_asel(false);
+    p.set_isel(false);
+    p.set_eofr(0);
+}
+
+/// Push-pull output at `drive`, no pull-up.
+fn pfs_output_drive(p: &mut Pfs, drive: Drive) {
+    p.set_dscr(drive.dscr() as u8);
+    p.set_ncodr(false);
+    p.set_pcr(false);
+}
+
+/// The pin's reset value (20.2.5), keeping PDR, which mirrors the port's direction.
+fn pfs_reset_keep_pdr(p: &mut Pfs, port: u8, pin: u8) {
+    let pdr = p.pdr();
+    *p = Pfs(pfs_reset_value(port, pin));
+    p.set_pdr(pdr);
+}
+
+/// The PORT blocks by port number (0–D). Ports 1–4 have the v2 layout (event registers after
+/// PCNTR3); PCNTR1–3 sit at the same offsets in both, which is all a pin uses.
+const PORTS: [*mut (); 14] = [
+    pac::PORT0.as_ptr(),
+    pac::PORT1.as_ptr(),
+    pac::PORT2.as_ptr(),
+    pac::PORT3.as_ptr(),
+    pac::PORT4.as_ptr(),
+    pac::PORT5.as_ptr(),
+    pac::PORT6.as_ptr(),
+    pac::PORT7.as_ptr(),
+    pac::PORT8.as_ptr(),
+    pac::PORT9.as_ptr(),
+    pac::PORTA.as_ptr(),
+    pac::PORTB.as_ptr(),
+    pac::PORTC.as_ptr(),
+    pac::PORTD.as_ptr(),
+];
 
 /// Read-modify-write a pin's PmnPFS: unlock PWPR (B0WI = 0, then PFSWE = 1), write, relock
 /// (PFSWE = 0, then B0WI = 1), all under the HAL's cross-core lock: PWPR is one register for
 /// both cores, so no other writer on either core may see it open or relock it mid-write.
-fn modify_pfs(port: u8, pin: u8, f: impl FnOnce(u32) -> u32) {
+fn modify_pfs(port: u8, pin: u8, f: impl FnOnce(&mut Pfs)) {
     let pwpr = pac::PFS.pwpr_s();
     let pfs = pac::PFS.pfs(port as usize * 16 + pin as usize);
     crate::shared::with_register_lock(|| {
-        pwpr.write_value(pac::pfs::regs::PwprS(0));
-        pwpr.write_value(pac::pfs::regs::PwprS(PWPR_PFSWE));
-        let v = pfs.read().0;
-        pfs.write_value(pac::pfs::regs::Pfs(f(v)));
-        pwpr.write_value(pac::pfs::regs::PwprS(0));
-        pwpr.write_value(pac::pfs::regs::PwprS(PWPR_B0WI));
+        pwpr.write(|_| {});
+        pwpr.write(|w| w.set_pfswe(true));
+        pfs.modify(f);
+        pwpr.write(|_| {});
+        pwpr.write(|w| w.set_b0wi(true));
     });
 }
 
@@ -116,14 +160,8 @@ pub(crate) trait SealedPin {
 
     #[inline]
     fn block(&self) -> Port {
-        let base = pac::PORT0.as_ptr() as usize + self.port_pin().0 as usize * PORT_STRIDE;
-        // Safety: every RA8M2 port 0–D is a PORT block at PORT0 + port × 0x20.
-        unsafe { Port::from_ptr(base as _) }
-    }
-
-    #[inline]
-    fn bit(&self) -> u32 {
-        1 << self.port_pin().1
+        // Safety: a PORT block; PCNTR1–3, all a pin uses, are laid out alike in v1 and v2.
+        unsafe { Port::from_ptr(PORTS[self.port_pin().0 as usize] as _) }
     }
 
     /// Route the pin to peripheral function `psel` (PmnPFS.PSEL, the manual's pin function
@@ -131,11 +169,9 @@ pub(crate) trait SealedPin {
     #[allow(dead_code)]
     fn set_peripheral_function(&self, psel: u8) {
         let (port, pin) = self.port_pin();
-        modify_pfs(port, pin, |v| {
-            // Select the function with PMR clear, then switch PMR on.
-            (v & !(PFS_PSEL_MASK | PFS_PMR)) | ((psel as u32) << PFS_PSEL_SHIFT)
-        });
-        modify_pfs(port, pin, |v| v | PFS_PMR);
+        // Select the function with PMR clear, then switch PMR on.
+        modify_pfs(port, pin, |p| pfs_select_function(p, psel));
+        modify_pfs(port, pin, |p| p.set_pmr(true));
     }
 }
 
@@ -231,12 +267,7 @@ impl<'d> PeripheralPin<'d> {
         let pin: Peri<'d, AnyPin> = pin.into();
         let (port, n) = pin.port_pin();
         crate::claim::claim_or_panic(crate::claim::Resource::Pin { port, pin: n });
-        let pcr = if pullup { PFS_PCR } else { 0 };
-        modify_pfs(port, n, |v| {
-            let keep =
-                PFS_PMR | PFS_PSEL_MASK | PFS_ASEL | PFS_ISEL | PFS_EOFR_MASK | PFS_PDR | PFS_DSCR_MASK | PFS_PCR;
-            (v & !keep) | drive.dscr() << PFS_DSCR_SHIFT | pcr
-        });
+        modify_pfs(port, n, |p| pfs_peripheral_setup(p, drive, pullup));
         pin.set_peripheral_function(psel);
         Self { pin }
     }
@@ -250,10 +281,8 @@ impl<'d> PeripheralPin<'d> {
         let pin: Peri<'d, AnyPin> = pin.into();
         let (port, n) = pin.port_pin();
         crate::claim::claim_or_panic(crate::claim::Resource::Pin { port, pin: n });
-        modify_pfs(port, n, |v| {
-            v & !(PFS_PMR | PFS_PSEL_MASK | PFS_ASEL | PFS_ISEL | PFS_EOFR_MASK | PFS_PDR | PFS_PCR)
-        });
-        modify_pfs(port, n, |v| v | PFS_ASEL);
+        modify_pfs(port, n, pfs_analog_clear);
+        modify_pfs(port, n, |p| p.set_asel(true));
         Self { pin }
     }
 }
@@ -262,8 +291,8 @@ impl Drop for PeripheralPin<'_> {
     fn drop(&mut self) {
         let (port, pin) = self.pin.port_pin();
         // Take the pin from the peripheral (PMR = 0) before changing PSEL (20.6, note 1).
-        modify_pfs(port, pin, |v| v & !PFS_PMR);
-        modify_pfs(port, pin, |_| pfs_reset_value(port, pin));
+        modify_pfs(port, pin, |p| p.set_pmr(false));
+        modify_pfs(port, pin, |p| *p = Pfs(pfs_reset_value(port, pin)));
         crate::claim::release_own(crate::claim::Resource::Pin { port, pin });
     }
 }
@@ -283,9 +312,7 @@ impl<'d> Flex<'d> {
         crate::claim::claim_or_panic(crate::claim::Resource::Pin { port, pin: n });
         // Plain digital I/O, whatever a previous program left: no peripheral function, no analog
         // input, no IRQ input, no event output.
-        modify_pfs(port, n, |v| {
-            v & !(PFS_PMR | PFS_PSEL_MASK | PFS_ASEL | PFS_ISEL | PFS_EOFR_MASK)
-        });
+        modify_pfs(port, n, pfs_plain_digital);
         let mut flex = Self { pin };
         flex.set_as_input(Pull::None);
         flex
@@ -296,7 +323,7 @@ impl<'d> Flex<'d> {
         // direction and output level on the port, and the other core may own and drive those
         // (a read-modify-write of it undoes their PCNTR3 set/reset writes).
         let (port, pin) = self.pin.port_pin();
-        modify_pfs(port, pin, |v| if output { v | PFS_PDR } else { v & !PFS_PDR });
+        modify_pfs(port, pin, |p| p.set_pdr(output));
     }
 
     /// Make the pin an input.
@@ -308,39 +335,30 @@ impl<'d> Flex<'d> {
     /// Make the pin a push-pull output at `drive`. Set the level first to avoid a glitch.
     pub fn set_as_output(&mut self, drive: Drive) {
         let (port, pin) = self.pin.port_pin();
-        modify_pfs(port, pin, |v| {
-            (v & !(PFS_DSCR_MASK | PFS_NCODR | PFS_PCR)) | (drive.dscr() << PFS_DSCR_SHIFT)
-        });
+        modify_pfs(port, pin, |p| pfs_output_drive(p, drive));
         self.set_direction(true);
     }
 
     /// Set the input pull-up.
     pub fn set_pull(&mut self, pull: Pull) {
         let (port, pin) = self.pin.port_pin();
-        modify_pfs(port, pin, |v| match pull {
-            Pull::None => v & !PFS_PCR,
-            Pull::Up => v | PFS_PCR,
-        });
+        modify_pfs(port, pin, |p| p.set_pcr(pull == Pull::Up));
     }
 
     /// Drive the output high.
     #[inline]
     pub fn set_high(&mut self) {
-        // PCNTR3.POSR (15:0) sets the output bit; no read-modify-write.
-        self.pin
-            .block()
-            .pcntr3()
-            .write_value(pac::port_v1::regs::Pcntr3(self.pin.bit()));
+        // PCNTR3.POSR sets the output bit; no read-modify-write.
+        let n = self.pin.port_pin().1 as usize;
+        self.pin.block().pcntr3().write(|w| w.set_posr(n, true));
     }
 
     /// Drive the output low.
     #[inline]
     pub fn set_low(&mut self) {
-        // PCNTR3.PORR (31:16) clears the output bit.
-        self.pin
-            .block()
-            .pcntr3()
-            .write_value(pac::port_v1::regs::Pcntr3(self.pin.bit() << 16));
+        // PCNTR3.PORR clears the output bit.
+        let n = self.pin.port_pin().1 as usize;
+        self.pin.block().pcntr3().write(|w| w.set_porr(n, true));
     }
 
     /// Drive the output to `level`.
@@ -365,7 +383,7 @@ impl<'d> Flex<'d> {
     /// Is the output set high (PCNTR1.PODR)?
     #[inline]
     pub fn is_set_high(&self) -> bool {
-        self.pin.block().pcntr1().read().0 & (self.pin.bit() << 16) != 0
+        self.pin.block().pcntr1().read().podr(self.pin.port_pin().1 as usize)
     }
 
     /// Is the output set low?
@@ -377,7 +395,7 @@ impl<'d> Flex<'d> {
     /// Is the pin's input level high (PCNTR2.PIDR)?
     #[inline]
     pub fn is_high(&self) -> bool {
-        self.pin.block().pcntr2().read().0 & self.pin.bit() != 0
+        self.pin.block().pcntr2().read().pidr(self.pin.port_pin().1 as usize)
     }
 
     /// Is the pin's input level low?
@@ -399,8 +417,8 @@ impl Drop for Flex<'_> {
     fn drop(&mut self) {
         self.set_direction(false);
         let (port, pin) = self.pin.port_pin();
-        // The PDR bit (2) mirrors the port's direction; keep it as set_direction left it.
-        modify_pfs(port, pin, |v| (v & PFS_PDR) | pfs_reset_value(port, pin));
+        // PDR mirrors the port's direction; keep it as set_direction left it.
+        modify_pfs(port, pin, |p| pfs_reset_keep_pdr(p, port, pin));
         crate::claim::release_own(crate::claim::Resource::Pin { port, pin });
     }
 }
@@ -560,6 +578,58 @@ mod eh1 {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    /// Each PmnPFS change the driver makes equals what the bit-mask code before the PAC
+    /// conversion produced (masks written out: PDR 2, PCR 4, NCODR 6, DSCR 11:10, EOFR 13:12,
+    /// ISEL 14, ASEL 15, PMR 16, PSEL 28:24), from several starting values.
+    #[test]
+    fn pfs_values() {
+        use crate::pac::pfs::regs::Pfs;
+        let run = |v: u32, f: &dyn Fn(&mut Pfs)| {
+            let mut p = Pfs(v);
+            f(&mut p);
+            p.0
+        };
+        for v in [0u32, 0xFFFF_FFFF, 0x1301_0000, 0x0001_0410, 0x0000_0C14] {
+            assert_eq!(
+                run(v, &|p| pfs_select_function(p, 19)),
+                (v & !(0x1F << 24 | 1 << 16)) | 19 << 24
+            );
+            for (drive, dscr) in [(Drive::Low, 0), (Drive::Middle, 1), (Drive::High, 3)] {
+                for (pullup, pcr) in [(false, 0), (true, 1 << 4)] {
+                    let keep = 1 << 16 | 0x1F << 24 | 1 << 15 | 1 << 14 | 0b11 << 12 | 1 << 2 | 0b11 << 10 | 1 << 4;
+                    assert_eq!(
+                        run(v, &|p| pfs_peripheral_setup(p, drive, pullup)),
+                        (v & !keep) | dscr << 10 | pcr
+                    );
+                }
+                assert_eq!(
+                    run(v, &|p| pfs_output_drive(p, drive)),
+                    (v & !(0b11 << 10 | 1 << 6 | 1 << 4)) | dscr << 10
+                );
+            }
+            assert_eq!(
+                run(v, &|p| pfs_analog_clear(p)),
+                v & !(1 << 16 | 0x1F << 24 | 1 << 15 | 1 << 14 | 0b11 << 12 | 1 << 2 | 1 << 4)
+            );
+            assert_eq!(
+                run(v, &|p| pfs_plain_digital(p)),
+                v & !(1 << 16 | 0x1F << 24 | 1 << 15 | 1 << 14 | 0b11 << 12)
+            );
+            assert_eq!(run(v, &|p| p.set_pdr(true)), v | 1 << 2);
+            assert_eq!(run(v, &|p| p.set_pdr(false)), v & !(1 << 2));
+            assert_eq!(run(v, &|p| p.set_pcr(true)), v | 1 << 4);
+            assert_eq!(run(v, &|p| p.set_pmr(true)), v | 1 << 16);
+            assert_eq!(run(v, &|p| p.set_asel(true)), v | 1 << 15);
+            for (port, pin) in [(0, 0), (2, 9), (8, 14)] {
+                assert_eq!(
+                    run(v, &|p| pfs_reset_keep_pdr(p, port, pin)),
+                    (v & 1 << 2) | pfs_reset_value(port, pin)
+                );
+            }
+        }
+    }
+
     #[test]
     fn pfs_reset_values() {
         use super::pfs_reset_value as r;

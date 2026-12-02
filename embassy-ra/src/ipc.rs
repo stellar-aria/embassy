@@ -29,34 +29,9 @@ use crate::pac;
 /// `IPC_IRQ0` (Table 14.5).
 pub const EVENT: Event = Event(0x05B);
 
-// Per-destination register group: IPCiSTA0 at 0xC0 + 0x40 × i, then ISET0, TXD0, RXD0, CLR0.
-const GROUP_BASE: usize = 0xC0;
-const GROUP_STRIDE: usize = 0x40;
-const STA: usize = 0x0;
-const ISET: usize = 0x4;
-const TXD: usize = 0x8;
-const RXD: usize = 0xC;
-const CLR: usize = 0x10;
-
-// IPCiSTA0: IRQ0–7 in 7:0, RDY (receive data ready) 16, FULL 17.
-const STA_IRQ_MASK: u32 = 0xFF;
-const STA_RDY: u32 = 1 << 16;
-const STA_FULL: u32 = 1 << 17;
-const STA_RERR: u32 = 1 << 24;
-const STA_FERR: u32 = 1 << 25;
-
-fn reg(core: Core, offset: usize) -> *mut u32 {
-    (pac::IPC.as_ptr() as usize + GROUP_BASE + GROUP_STRIDE * core as usize + offset) as *mut u32
-}
-
-fn read(core: Core, offset: usize) -> u32 {
-    // Safety: an IPC register (User's Manual 3.2).
-    unsafe { reg(core, offset).read_volatile() }
-}
-
-fn write(core: Core, offset: usize, v: u32) {
-    // Safety: an IPC register (User's Manual 3.2).
-    unsafe { reg(core, offset).write_volatile(v) }
+/// Destination `core`'s channel 0 (IPCiSTA0, ISET0, TXD0, RXD0, CLR0; 3.2): `IPC.CH[2i]`.
+fn ch(core: Core) -> pac::ipc::IpcCh {
+    pac::IPC.ch(2 * core as usize)
 }
 
 const RING: usize = 16;
@@ -91,13 +66,13 @@ static WAITING: AtomicU8 = AtomicU8::new(0);
 /// section from `recv`.
 fn drain(me: Core) -> (bool, bool) {
     let mut got = false;
-    while read(me, STA) & STA_RDY != 0 {
+    while ch(me).sta().read().rdy() {
         let head = STATE.head.load(Ordering::Relaxed);
         let tail = STATE.tail.load(Ordering::Acquire);
         if head.wrapping_sub(tail) as usize >= RING {
             return (got, true);
         }
-        STATE.ring[head as usize % RING].store(read(me, RXD), Ordering::Relaxed);
+        STATE.ring[head as usize % RING].store(ch(me).rxd().read().rxd(), Ordering::Relaxed);
         STATE.head.store(head.wrapping_add(1), Ordering::Release);
         got = true;
     }
@@ -124,22 +99,26 @@ impl<T: Interrupt> Handler<T> for InterruptHandler {
 /// clear) and FIFO words (into the ring). Returns whether the ring is full with words still
 /// waiting. Runs in the handler, or in a critical section from `wait` / `recv`.
 fn poll_hw(me: Core) -> bool {
-    let sta = read(me, STA);
-    let irq = sta & STA_IRQ_MASK;
+    let r = ch(me);
+    let sta = r.sta().read();
+    let irq = sta.irq();
     if irq != 0 {
-        write(me, CLR, irq);
-        STATE.pending.fetch_or(irq as u8, Ordering::AcqRel);
+        r.clr().write(|w| w.set_clr(irq));
+        STATE.pending.fetch_or(irq, Ordering::AcqRel);
         for n in 0..8 {
             if irq & (1 << n) != 0 {
                 STATE.signal_wakers[n].wake();
             }
         }
     }
-    // RERR (24): read while empty; FERR (25): written while full. Cleared by RCLR/FCLR (same bits).
-    let errs = sta & (STA_RERR | STA_FERR);
-    if errs != 0 {
-        write(me, CLR, errs);
-        ERRORS.fetch_add(errs.count_ones(), Ordering::Relaxed);
+    // RERR: read while empty; FERR: written while full. Cleared by RCLR / FCLR.
+    let (rerr, ferr) = (sta.rerr(), sta.ferr());
+    if rerr || ferr {
+        r.clr().write(|w| {
+            w.set_rclr(rerr);
+            w.set_fclr(ferr);
+        });
+        ERRORS.fetch_add(rerr as u32 + ferr as u32, Ordering::Relaxed);
     }
     let (got, full) = drain(me);
     if got {
@@ -184,7 +163,7 @@ impl<'d> Ipc<'d> {
     /// Raise signal `n` (0–7) on the other core.
     pub fn signal(&self, n: u8) {
         assert!(n < 8, "IPC signals are 0-7");
-        write(self.other, ISET, 1 << n);
+        ch(self.other).iset().write(|w| w.set_irq(1 << n));
     }
 
     /// Wait until the other core has signalled `n` (0–7) since the last `wait(n)` returned.
@@ -219,10 +198,10 @@ impl<'d> Ipc<'d> {
     /// Put `w` into the FIFO towards the other core, or `Err(Full)` if it is full.
     pub fn try_send(&self, w: u32) -> Result<(), Full> {
         // The other core's group: its STA0.FULL, its TXD0.
-        if read(self.other, STA) & STA_FULL != 0 {
+        if ch(self.other).sta().read().full() {
             return Err(Full);
         }
-        write(self.other, TXD, w);
+        ch(self.other).txd().write(|v| v.set_txd(w));
         Ok(())
     }
 
