@@ -28,6 +28,7 @@ pub(crate) fn init(config: Config) -> Clocks {
 }
 
 /// OCTACLK sources (OCTACKCR.OCTACKSEL, 9.2.45).
+#[cfg_attr(test, allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OctaClkSrc {
     Pll1Q = 0b0111,

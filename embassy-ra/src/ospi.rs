@@ -96,6 +96,87 @@ impl Default for Config {
     }
 }
 
+/// The bus protocol of a frame (Table 44.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum Protocol {
+    /// 1S-1S-1S: one data line, single rate. The command is the upper byte of `Command::cmd`.
+    S1,
+    /// 8D-8D-8D (xSPI profile 1.0): eight lines, double rate, a two-byte command (opcode and
+    /// extension, `Command::cmd`), sampled on DQS.
+    D8,
+}
+
+/// One xSPI frame for a manual command: the command, an optional address (value, 1–4 bytes), and
+/// the latency (dummy) cycles before data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct Command {
+    pub protocol: Protocol,
+    pub cmd: u16,
+    pub addr: Option<(u32, u8)>,
+    pub latency: u8,
+}
+
+/// An OSPI or flash error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum Error {
+    /// A command, status poll or reset didn't finish in time.
+    Timeout,
+    /// The device didn't toggle DQS during a read (INTS.DSTOCSn, Table 44.8).
+    DsTimeout,
+    /// DS calibration found no working delay.
+    Calibration,
+    /// The device reported a program or erase error (its status byte).
+    Device(u8),
+    /// The bus returned an error (INTS.BUSERRCH0).
+    Bus,
+    /// The device's ID isn't the profile's.
+    WrongId([u8; 3]),
+    /// An offset or length isn't a multiple of the write or erase size.
+    NotAligned,
+    /// The range runs past the device.
+    OutOfBounds,
+}
+
+/// CDTBUFn (44.2.2.7) for `c` with `data_len` bytes, a read if `read`.
+pub(crate) fn cdtbuf(c: &Command, data_len: u8, read: bool) -> u32 {
+    let cmdsize = match c.protocol {
+        Protocol::S1 => 1,
+        Protocol::D8 => 2,
+    };
+    let addsize = c.addr.map_or(0, |(_, n)| n as u32 & 0b111);
+    cmdsize
+        | addsize << 2
+        | (data_len as u32 & 0xF) << 5
+        | (c.latency as u32 & 0x1F) << 9
+        | (!read as u32) << 15
+        | (c.cmd as u32) << 16
+}
+
+/// A manual command moves at most 8 data bytes (CDD0BUF + CDD1BUF), and a read at least 1.
+pub(crate) fn check_data_len(n: usize, read: bool) {
+    let min = read as usize;
+    assert!(
+        (min..=8).contains(&n),
+        "embassy-ra: an OSPI manual command moves 1 to 8 data bytes ({} asked)",
+        n
+    );
+}
+
+// CDCTL0 (44.2.2.4): TRREQ 0, CSSEL 3. INTS/INTC (44.2.4): CMDCMP 0, PATCMP 1, DSTOCS0/1 4/5,
+// BUSERRCH0 20. LIOCTL (44.2.2.13): bits 0 and 17 written 1, RSTCS0 16.
+const CDCTL0_TRREQ: u32 = 1 << 0;
+const INT_CMDCMP: u32 = 1 << 0;
+const INT_PATCMP: u32 = 1 << 1;
+const INT_DSTOCS0: u32 = 1 << 4;
+const INT_BUSERR: u32 = 1 << 20;
+const LIOCTL_FIXED: u32 = (1 << 0) | (1 << 17);
+const LIOCTL_RSTCS0: u32 = 1 << 16;
+/// Polls before a manual command or pattern counts as stuck (well over a frame at 5 MHz).
+const POLLS: u32 = 1_000_000;
+
 /// A SIO pin's (PSEL, index) and the pin.
 fn sio<'d>(p: Peri<'d, impl SioPin>) -> (u8, u8, Peri<'d, crate::gpio::AnyPin>) {
     (p.psel(), p.number(), p.into())
@@ -239,6 +320,7 @@ impl<'d> Ospi<'d> {
             PeripheralPin::new(dqs, dqs_psel, Drive::HighSpeedHigh),
         ];
         set_clock(div);
+        configure(cs_n, Protocol::S1, &config);
         Self {
             cs: cs_n,
             sclk: sclk_hz,
@@ -258,7 +340,145 @@ impl<'d> Ospi<'d> {
     pub fn chip_select(&self) -> u8 {
         self.cs
     }
+
+    /// Issue `c` with no data.
+    pub fn command(&mut self, c: &Command) -> Result<(), Error> {
+        self.transfer(c, &mut [], false)
+    }
+
+    /// Issue `c` and read `data` (1–8 bytes). Panics on other lengths.
+    pub fn read(&mut self, c: &Command, data: &mut [u8]) -> Result<(), Error> {
+        check_data_len(data.len(), true);
+        self.transfer(c, data, true)
+    }
+
+    /// Issue `c` and write `data` (0–8 bytes). Panics on more.
+    pub fn write(&mut self, c: &Command, data: &[u8]) -> Result<(), Error> {
+        check_data_len(data.len(), false);
+        let mut buf = [0u8; 8];
+        buf[..data.len()].copy_from_slice(data);
+        self.transfer(c, &mut buf[..data.len()], false)
+    }
+
+    /// One manual command in direct mode (44.3.2.1, Table 44.5): buffer 0, then TRREQ, then
+    /// CMDCMP; data in CDD0BUF0/CDD1BUF0, byte 0 lowest.
+    fn transfer(&mut self, c: &Command, data: &mut [u8], read: bool) -> Result<(), Error> {
+        let r = pac::OSPI0_B;
+        poll(|| r.cdctl0().read().0 & CDCTL0_TRREQ == 0)?;
+        r.intc()
+            .write_value(pac::ospi::regs::Intc(INT_CMDCMP | self.ds_timeout_bit() | INT_BUSERR));
+        r.cdtbuf(0)
+            .write_value(pac::ospi::regs::Cdtbuf(cdtbuf(c, data.len() as u8, read)));
+        r.cdabuf(0)
+            .write_value(pac::ospi::regs::Cdabuf(c.addr.map_or(0, |(a, _)| a)));
+        if !read {
+            let mut b = [0u8; 8];
+            b[..data.len()].copy_from_slice(data);
+            r.cdd0buf(0)
+                .write_value(pac::ospi::regs::Cdd0buf(u32::from_le_bytes([b[0], b[1], b[2], b[3]])));
+            r.cdd1buf(0)
+                .write_value(pac::ospi::regs::Cdd1buf(u32::from_le_bytes([b[4], b[5], b[6], b[7]])));
+        }
+        r.cdctl0()
+            .write_value(pac::ospi::regs::Cdctl0(CDCTL0_TRREQ | (self.cs as u32) << 3));
+        if let Err(e) = poll(|| r.ints().read().0 & INT_CMDCMP != 0) {
+            r.cdctl0().write_value(pac::ospi::regs::Cdctl0(0));
+            return Err(e);
+        }
+        r.intc().write_value(pac::ospi::regs::Intc(INT_CMDCMP));
+        let ints = r.ints().read().0;
+        if ints & self.ds_timeout_bit() != 0 {
+            r.intc().write_value(pac::ospi::regs::Intc(self.ds_timeout_bit()));
+            return Err(Error::DsTimeout);
+        }
+        if ints & INT_BUSERR != 0 {
+            r.intc().write_value(pac::ospi::regs::Intc(INT_BUSERR));
+            return Err(Error::Bus);
+        }
+        if read {
+            let mut b = [0u8; 8];
+            b[..4].copy_from_slice(&r.cdd0buf(0).read().0.to_le_bytes());
+            b[4..].copy_from_slice(&r.cdd1buf(0).read().0.to_le_bytes());
+            data.copy_from_slice(&b[..data.len()]);
+        }
+        Ok(())
+    }
+
+    fn ds_timeout_bit(&self) -> u32 {
+        INT_DSTOCS0 << self.cs
+    }
+
+    /// Reset the device on OM_RESET (LIOCTL.RSTCS0): low for `config.reset_low_us`, then high and
+    /// `config.reset_recovery_us` before the next command. Panics without a reset pin.
+    pub fn reset_device(&mut self) {
+        assert!(
+            self._reset.is_some(),
+            "embassy-ra: OSPI reset_device needs the reset pin (new_with_reset)"
+        );
+        let r = pac::OSPI0_B;
+        r.lioctl().write_value(pac::ospi::regs::Lioctl(LIOCTL_FIXED));
+        delay_us(self.config.reset_low_us);
+        r.lioctl()
+            .write_value(pac::ospi::regs::Lioctl(LIOCTL_FIXED | LIOCTL_RSTCS0));
+        delay_us(self.config.reset_recovery_us);
+    }
+
+    /// The JEDEC reset signalling (44.3.4.2, LPCTL1.PATREQ = 01): CS toggled four times with SIO0
+    /// alternating, each phase 128 cycles (over 500 ns whichever OSPI clock the width counts), then
+    /// the reset recovery time.
+    pub fn send_reset_pattern(&mut self) {
+        let r = pac::OSPI0_B;
+        // PATREQ 1:0 = 01, CSSEL 3, RSTREP 5:4 = 0 (4 toggles), RSTWID 10:8 = 6 (2^7 cycles),
+        // RSTSU 14:12 = 3 (4 cycles).
+        r.intc().write_value(pac::ospi::regs::Intc(INT_PATCMP));
+        r.lpctl1()
+            .write_value(pac::ospi::regs::Lpctl1(0b01 | (self.cs as u32) << 3 | 6 << 8 | 3 << 12));
+        poll(|| r.ints().read().0 & INT_PATCMP != 0)
+            .unwrap_or_else(|_| panic!("embassy-ra: OSPI reset pattern timed out"));
+        r.intc().write_value(pac::ospi::regs::Intc(INT_PATCMP));
+        delay_us(self.config.reset_recovery_us);
+    }
 }
+
+/// Configure chip select `cs` for `protocol` (44.3.7.1): PRTMD, the frame format, the CS idle time.
+fn configure(cs: u8, protocol: Protocol, config: &Config) {
+    let r = pac::OSPI0_B;
+    let (prtmd, ffmt) = match protocol {
+        Protocol::S1 => (0x000, 0b00),
+        Protocol::D8 => (0x3FF, 0b01),
+    };
+    let csmin = (config.cs_idle_cycles.clamp(1, 16) - 1) as u32;
+    r.liocfgcs(cs as usize)
+        .write_value(pac::ospi::regs::Liocfgcs(prtmd | csmin << 16));
+    // FFMT, a 4-byte address for memory-mapped frames (ADDSIZE 3:2 = 11).
+    r.cmcfg0cs(cs as usize)
+        .write_value(pac::ospi::regs::Cmcfg0cs(ffmt | 0b11 << 2));
+    // OM_RESET released (RSTCS0 = 1).
+    r.lioctl()
+        .write_value(pac::ospi::regs::Lioctl(LIOCTL_FIXED | LIOCTL_RSTCS0));
+}
+
+/// Poll `done` up to POLLS times.
+fn poll(mut done: impl FnMut() -> bool) -> Result<(), Error> {
+    if (0..POLLS).any(|_| done()) {
+        Ok(())
+    } else {
+        Err(Error::Timeout)
+    }
+}
+
+/// Busy-wait at least `us` microseconds at this core's clock.
+#[cfg(not(test))]
+fn delay_us(us: u32) {
+    let c = crate::rcc::clocks();
+    let hz = match crate::cpu::Core::current() {
+        crate::cpu::Core::Cpu0 => c.cpu0,
+        crate::cpu::Core::Cpu1 => c.cpu1,
+    };
+    cortex_m::asm::delay((hz.0 / 1_000_000).saturating_mul(us));
+}
+#[cfg(test)]
+fn delay_us(_us: u32) {}
 
 /// OCTACLK = PLL1Q / `div`, then OSPI0 out of module stop once it's stable (ch17 note 3).
 #[cfg(not(test))]
@@ -291,6 +511,52 @@ impl Drop for Ospi<'_> {
 mod tests {
     use super::*;
     use crate::time::Hertz;
+
+    #[test]
+    fn cdtbuf_encodings() {
+        // CDTBUFn (44.2.2.7): CMDSIZE 1:0, ADDSIZE 4:2, DATASIZE 8:5, LATE 13:9, TRTYPE 15 (1 = not
+        // a read), CMD 31:16.
+        let rdid = Command {
+            protocol: Protocol::S1,
+            cmd: 0x9F00,
+            addr: None,
+            latency: 0,
+        };
+        assert_eq!(cdtbuf(&rdid, 3, true), 0x9F00_0061);
+        let sfdp = Command {
+            protocol: Protocol::S1,
+            cmd: 0x5A00,
+            addr: Some((0, 3)),
+            latency: 8,
+        };
+        assert_eq!(cdtbuf(&sfdp, 8, true), 0x5A00_110D);
+        let se4b = Command {
+            protocol: Protocol::D8,
+            cmd: 0x21DE,
+            addr: Some((0x03F0_0000, 4)),
+            latency: 0,
+        };
+        assert_eq!(cdtbuf(&se4b, 0, false), 0x21DE_8012);
+        let rdsr = Command {
+            protocol: Protocol::D8,
+            cmd: 0x05FA,
+            addr: Some((0, 4)),
+            latency: 4,
+        };
+        assert_eq!(cdtbuf(&rdsr, 2, true), 0x05FA_0852);
+    }
+
+    #[test]
+    #[should_panic(expected = "1 to 8")]
+    fn data_over_8_bytes_panics() {
+        check_data_len(9, true);
+    }
+
+    #[test]
+    #[should_panic(expected = "1 to 8")]
+    fn empty_read_panics() {
+        check_data_len(0, true);
+    }
 
     #[test]
     fn sclk_from_pll1q() {
