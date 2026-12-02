@@ -189,6 +189,43 @@ const COMSTT_WRBUFNE: u32 = 1 << 6;
 /// Polls before a manual command or pattern counts as stuck (well over a frame at 5 MHz).
 const POLLS: u32 = 1_000_000;
 
+/// The DS shift to use from a calibration pass bitmap (CASTTCSn, bit x = shift x passed): the
+/// middle of the longest run of passes; `None` if nothing passed.
+pub(crate) fn pick_ds_shift(pass: u32) -> Option<u8> {
+    let (mut best, mut run_start, mut best_len) = (None, 0u32, 0u32);
+    for x in 0..=32u32 {
+        let on = x < 32 && pass & (1 << x) != 0;
+        if !on {
+            let len = x - run_start;
+            if len > best_len {
+                best_len = len;
+                best = Some(((run_start + x - 1) / 2) as u8);
+            }
+            run_start = x + 1;
+        }
+    }
+    best
+}
+
+/// LIOCFGCSn.DDRSMPEX for DDR at `sclk`: the smallest n with tPERIOD × (1 + n) − 8.5 ns (12.5 ns
+/// at 1.8 V) at least the device's clock-to-DQS delay `t_ckdqs_ns` (Table 62.64), at most 7.
+pub(crate) fn ddrsmpex(sclk: Hertz, t_ckdqs_ns: u32, vcc_3v: bool) -> u8 {
+    let period_ps = 1_000_000_000_000u64 / sclk.0 as u64;
+    let margin_ps = if vcc_3v { 8_500 } else { 12_500 };
+    (0..=7u8)
+        .find(|&n| period_ps * (1 + n as u64) >= margin_ps + t_ckdqs_ns as u64 * 1000)
+        .unwrap_or(7)
+}
+
+// LIOCFGCSn (44.2.1.7): CSASTEX 20, DDRSMPEX 31:28. COMCFG (44.2.1.2): OEASTEX 16. CCCTL0CSn
+// (44.2.2.14): CAEN 0, CANOWR 1, CASFTEND 28:24. INTS: CAFAILCS0/1 28/29, CASUCCS0/1 30/31.
+const LIOCFG_CSASTEX: u32 = 1 << 20;
+const COMCFG_OEASTEX: u32 = 1 << 16;
+const CCCTL0_CAEN: u32 = 1 << 0;
+const CCCTL0_CANOWR: u32 = 1 << 1;
+const INT_CAFAILCS0: u32 = 1 << 28;
+const INT_CASUCCS0: u32 = 1 << 30;
+
 /// A SIO pin's (PSEL, index) and the pin.
 fn sio<'d>(p: Peri<'d, impl SioPin>) -> (u8, u8, Peri<'d, crate::gpio::AnyPin>) {
     (p.psel(), p.number(), p.into())
@@ -332,7 +369,10 @@ impl<'d> Ospi<'d> {
             PeripheralPin::new(dqs, dqs_psel, Drive::HighSpeedHigh),
         ];
         set_clock(div);
-        configure(cs_n, Protocol::S1, &config);
+        // The map off, with no drain read: the device's protocol is unknown until it's reset, and
+        // BMCTL0's reset value enables accesses (44.2.2.1).
+        pac::OSPI0_B.bmctl0().write_value(pac::ospi::regs::Bmctl0(0));
+        configure(cs_n, Protocol::S1, &config, 0);
         Self {
             cs: cs_n,
             sclk: sclk_hz,
@@ -439,6 +479,76 @@ impl<'d> Ospi<'d> {
         }
     }
 
+    /// Switch the controller to `protocol` (the device must already be in it): communication stop,
+    /// SCLK for the protocol's limit, PRTMD and the frame format, and for 8D the DDR sampling window
+    /// for a device whose clock-to-DQS delay is `t_ckdqs_ns` with the output-enable and CS-assert
+    /// extensions the AC timing assumes (Table 62.64 conditions). The map is left off.
+    pub(crate) fn set_protocol(&mut self, protocol: Protocol, t_ckdqs_ns: u32) {
+        self.map_stop();
+        let max = match protocol {
+            Protocol::S1 => self.config.max_sclk_s1,
+            Protocol::D8 => self.config.max_sclk_d8,
+        };
+        let (div, sclk) =
+            sclk_plan(pll1q(), max).unwrap_or_else(|| panic!("embassy-ra: no OSPI clock at or below {} Hz", max.0));
+        set_clock(div);
+        self.sclk = sclk;
+        let smpex = match protocol {
+            Protocol::S1 => 0,
+            Protocol::D8 => ddrsmpex(sclk, t_ckdqs_ns, true),
+        };
+        configure(self.cs, protocol, &self.config, smpex);
+    }
+
+    /// Automatic DS calibration (44.3.1.4) against the 16-byte `pattern` already in the device at
+    /// `offset`, read back with `read` at every DS shift (no write: CANOWR). On success the shift
+    /// is set to the middle of the longest passing run and the pass bitmap returned. The map is
+    /// left off.
+    pub(crate) fn calibrate(&mut self, read: &Command, offset: u32, pattern: &[u8; 16]) -> Result<u32, Error> {
+        self.map_stop();
+        let r = pac::OSPI0_B;
+        let cs = self.cs as usize;
+        r.ccctl0cs(cs).write_value(pac::ospi::regs::Ccctl0cs(0));
+        let cmdsize = match read.protocol {
+            Protocol::S1 => 1,
+            Protocol::D8 => 2,
+        };
+        // CACMDSIZE 1:0, CAADDSIZE 4:2 (4 bytes), CADATASIZE 8:5 (16 − 1), CARDLATE 28:24.
+        r.ccctl1cs(cs).write_value(pac::ospi::regs::Ccctl1cs(
+            cmdsize | 4 << 2 | 15 << 5 | (read.latency as u32 & 0x1F) << 24,
+        ));
+        r.ccctl2cs(cs)
+            .write_value(pac::ospi::regs::Ccctl2cs((read.cmd as u32) << 16));
+        r.ccctl3cs(cs).write_value(pac::ospi::regs::Ccctl3cs(offset));
+        let w = |i: usize| u32::from_le_bytes(pattern[4 * i..4 * i + 4].try_into().unwrap());
+        r.ccctl4cs(cs).write_value(pac::ospi::regs::Ccctl4cs(w(0)));
+        r.ccctl5cs(cs).write_value(pac::ospi::regs::Ccctl5cs(w(1)));
+        r.ccctl6cs(cs).write_value(pac::ospi::regs::Ccctl6cs(w(2)));
+        r.ccctl7cs(cs).write_value(pac::ospi::regs::Ccctl7cs(w(3)));
+        let (ok, fail) = (INT_CASUCCS0 << cs, INT_CAFAILCS0 << cs);
+        r.intc()
+            .write_value(pac::ospi::regs::Intc(ok | fail | self.ds_timeout_bit()));
+        r.ccctl0cs(cs)
+            .write_value(pac::ospi::regs::Ccctl0cs(CCCTL0_CAEN | CCCTL0_CANOWR | 31 << 24));
+        let done = poll(|| r.ints().read().0 & (ok | fail) != 0);
+        // Clearing CAEN lets the running sequence finish (44.2.2.14): give it a moment.
+        r.ccctl0cs(cs).write_value(pac::ospi::regs::Ccctl0cs(0));
+        delay_us(100);
+        let ints = r.ints().read().0;
+        // A DS timeout during calibration only needs clearing (Table 44.8).
+        r.intc()
+            .write_value(pac::ospi::regs::Intc(ok | fail | self.ds_timeout_bit()));
+        done?;
+        if ints & ok == 0 {
+            return Err(Error::Calibration);
+        }
+        let pass = r.casttcs(cs).read().0;
+        let shift = pick_ds_shift(pass).ok_or(Error::Calibration)? as u32;
+        let sh = if cs == 0 { 8 } else { 24 };
+        r.wrapcfg().modify(|v| v.0 = v.0 & !(0x1F << sh) | shift << sh);
+        Ok(pass)
+    }
+
     /// Whether a reset pin was given.
     pub(crate) fn has_reset(&self) -> bool {
         self._reset.is_some()
@@ -518,6 +628,9 @@ impl<'d> Ospi<'d> {
             self._reset.is_some(),
             "embassy-ra: OSPI reset_device needs the reset pin (new_with_reset)"
         );
+        // Nothing may be in flight or mapped across the reset: the device comes back in 1S, which
+        // a read in another protocol would turn into a bus error.
+        self.map_stop();
         let r = pac::OSPI0_B;
         r.lioctl().write_value(pac::ospi::regs::Lioctl(LIOCTL_FIXED));
         delay_us(self.config.reset_low_us);
@@ -543,16 +656,27 @@ impl<'d> Ospi<'d> {
     }
 }
 
-/// Configure chip select `cs` for `protocol` (44.3.7.1): PRTMD, the frame format, the CS idle time.
-fn configure(cs: u8, protocol: Protocol, config: &Config) {
+/// Configure chip select `cs` for `protocol` (44.3.7.1): PRTMD, the frame format, the CS idle time,
+/// and for 8D the DDR sampling extension `ddrsmpex` with the CS-assert and output-enable extensions.
+fn configure(cs: u8, protocol: Protocol, config: &Config, ddrsmpex: u8) {
     let r = pac::OSPI0_B;
     let (prtmd, ffmt) = match protocol {
         Protocol::S1 => (0x000, 0b00),
         Protocol::D8 => (0x3FF, 0b01),
     };
     let csmin = (config.cs_idle_cycles.clamp(1, 16) - 1) as u32;
+    let ddr = match protocol {
+        Protocol::S1 => 0,
+        Protocol::D8 => LIOCFG_CSASTEX | (ddrsmpex as u32 & 0xF) << 28,
+    };
     r.liocfgcs(cs as usize)
-        .write_value(pac::ospi::regs::Liocfgcs(prtmd | csmin << 16));
+        .write_value(pac::ospi::regs::Liocfgcs(prtmd | csmin << 16 | ddr));
+    r.comcfg()
+        .write_value(pac::ospi::regs::Comcfg(if protocol == Protocol::D8 {
+            COMCFG_OEASTEX
+        } else {
+            0
+        }));
     // FFMT, a 4-byte address for memory-mapped frames (ADDSIZE 3:2 = 11).
     r.cmcfg0cs(cs as usize)
         .write_value(pac::ospi::regs::Cmcfg0cs(ffmt | 0b11 << 2));
@@ -659,6 +783,26 @@ mod tests {
     #[should_panic(expected = "1 to 8")]
     fn empty_read_panics() {
         check_data_len(0, true);
+    }
+
+    #[test]
+    fn ds_shift_middle_of_longest_run() {
+        // CASTTCSn bit x: calibration passed at DS shift x (44.2.3.2).
+        assert_eq!(pick_ds_shift(0b0000_0000_0011_1111_1100_0000_0000_0000), Some(17));
+        assert_eq!(pick_ds_shift(0), None);
+        assert_eq!(pick_ds_shift(0b111 | 0b1_1111 << 10), Some(12), "the longer run wins");
+        assert_eq!(pick_ds_shift(1 << 31), Some(31));
+        assert_eq!(pick_ds_shift(u32::MAX), Some(15));
+    }
+
+    #[test]
+    fn ddr_sample_extension() {
+        // The smallest n with tPERIOD × (1 + n) − 8.5 ns ≥ the device's clock-to-DQS delay (Table
+        // 62.64; −12.5 ns at 1.8 V). The manual's example: 133 MHz, 6 ns → 1.
+        assert_eq!(ddrsmpex(Hertz(133_333_333), 6, true), 1);
+        assert_eq!(ddrsmpex(Hertz(83_333_333), 9, true), 1);
+        assert_eq!(ddrsmpex(Hertz(55_555_555), 9, true), 0);
+        assert_eq!(ddrsmpex(Hertz(166_666_666), 8, false), 3);
     }
 
     #[test]

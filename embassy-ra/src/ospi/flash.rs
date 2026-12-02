@@ -72,6 +72,8 @@ pub trait FlashDevice {
     const T_ERASE_SMALL_MAX_US: u32;
     /// Bits of the [`Op::ReadError`] register that flag a failure.
     const ERROR_MASK: u8 = 0;
+    /// The device's clock-to-DQS delay in DDR reads, ns (sets the controller's sampling window).
+    const T_CKDQS_NS: u32;
 
     /// The command for `op` in `p` (an address field holds 0 for the driver to fill), or `None` if
     /// the device has no such command.
@@ -124,6 +126,8 @@ impl FlashDevice for Mx25lw51245g {
     const T_ERASE_SMALL_MAX_US: u32 = 400_000;
     /// Security register (9-4): P_FAIL bit 5, E_FAIL bit 6.
     const ERROR_MASK: u8 = 0x60;
+    /// tQSV, clock transient to DQS valid (AC characteristics).
+    const T_CKDQS_NS: u32 = 9;
 
     fn cmd(op: Op, p: Protocol) -> Option<Command> {
         Some(match (op, p) {
@@ -198,6 +202,8 @@ impl FlashDevice for S28hl512t {
     const T_PROGRAM_MAX_US: u32 = 2_175;
     const T_ERASE_MAX_US: u32 = 2_677_000;
     const T_ERASE_SMALL_MAX_US: u32 = 335_000;
+    /// tCKDS ≤ 7.25 ns (HL-T, Table 89), rounded up.
+    const T_CKDQS_NS: u32 = 8;
 
     fn cmd(op: Op, p: Protocol) -> Option<Command> {
         Some(match (op, p) {
@@ -330,6 +336,19 @@ impl NorFlashError for Error {
     }
 }
 
+/// Where [`OspiFlash::enter_d8`] keeps the DS calibration pattern: a 16-byte-aligned device offset
+/// the driver may erase (its whole erase unit) and program if the pattern isn't there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct Calibration {
+    pub pattern_offset: u32,
+}
+
+/// The DS calibration pattern: 16 bytes in which no byte pair repeats and every line toggles.
+const PATTERN: [u8; 16] = [
+    0x00, 0xFF, 0x55, 0xAA, 0x0F, 0xF0, 0x33, 0xCC, 0x96, 0x69, 0x5A, 0xA5, 0x01, 0xFE, 0x80, 0x7F,
+];
+
 /// A flash device on OSPI0, driven through its profile `D`.
 pub struct OspiFlash<'d, D: FlashDevice> {
     ospi: Ospi<'d>,
@@ -341,13 +360,21 @@ impl<'d, D: FlashDevice> OspiFlash<'d, D> {
     /// Take the device: reset it to 1S-1S-1S (OM_RESET if the OSPI has the pin, else the
     /// profile's software reset), check its ID, run the profile's setup, and map it. A device
     /// that isn't `D` gets no command past the reset and the ID read: `Err(WrongId)`.
+    ///
+    /// Without a reset pin the device may be in 8D (left there by a program that stopped, or a
+    /// debugger reset): the software reset goes out in 8D, then in 1S. A frame in the wrong
+    /// protocol is no command to the device. Dropping an `OspiFlash` doesn't touch the device.
     pub fn new(mut ospi: Ospi<'d>, device: D) -> Result<Self, Error> {
         if ospi.has_reset() {
             ospi.reset_device();
         } else {
-            for op in [Op::ResetEnable, Op::Reset] {
-                if let Some(c) = D::cmd(op, Protocol::S1) {
-                    ospi.command(&c)?;
+            for p in [Protocol::D8, Protocol::S1] {
+                ospi.set_protocol(p, D::T_CKDQS_NS);
+                for op in [Op::ResetEnable, Op::Reset] {
+                    if let Some(c) = D::cmd(op, p) {
+                        // A DS timeout is what an 8D read of a 1S device gets; these are no reads.
+                        ospi.command(&c)?;
+                    }
                 }
             }
             delay_us(ospi.config.reset_recovery_us);
@@ -383,6 +410,83 @@ impl<'d, D: FlashDevice> OspiFlash<'d, D> {
     fn map(&mut self) {
         let (read, program) = (self.cmd(Op::Read), self.cmd(Op::Program));
         self.ospi.map_setup(&read, &program, addrpen(D::SIZE));
+    }
+
+    /// The protocol the device and controller are in.
+    pub fn protocol(&self) -> Protocol {
+        self.protocol
+    }
+
+    /// The bus clock now.
+    pub fn sclk(&self) -> crate::time::Hertz {
+        self.ospi.sclk()
+    }
+
+    /// Switch to 8D-8D-8D: the profile's switch (volatile registers only), the controller at
+    /// `Config::max_sclk_d8`, an ID check in 8D, and DS calibration against the pattern at
+    /// `cal.pattern_offset` (erased and programmed in 8D if the first calibration fails). On any
+    /// failure the device is reset to 1S and the error returned.
+    pub fn enter_d8(&mut self, cal: Calibration) -> Result<(), Error> {
+        if cal.pattern_offset % 16 != 0 {
+            return Err(Error::NotAligned);
+        }
+        if cal.pattern_offset > D::SIZE - 16 {
+            return Err(Error::OutOfBounds);
+        }
+        if self.protocol == Protocol::D8 {
+            return Ok(());
+        }
+        for s in D::enter_d8() {
+            self.step(s)?;
+        }
+        self.ospi.set_protocol(Protocol::D8, D::T_CKDQS_NS);
+        self.protocol = Protocol::D8;
+        let r = self.d8_bring_up(cal);
+        if r.is_err() {
+            let _ = self.exit_d8();
+        }
+        r
+    }
+
+    fn d8_bring_up(&mut self, cal: Calibration) -> Result<(), Error> {
+        let mut id = [0u8; 4];
+        let c = self.cmd(Op::ReadId);
+        self.ospi.read(&c, &mut id)?;
+        if id[0] != D::ID[0] {
+            return Err(Error::WrongId([id[0], id[1], id[2]]));
+        }
+        let read = self.cmd(Op::Read);
+        if self.ospi.calibrate(&read, cal.pattern_offset, &PATTERN).is_err() {
+            // The pattern isn't there (or reads wrong): put it there in 8D, and calibrate again.
+            self.map();
+            let unit = cal.pattern_offset / D::ERASE_SIZE * D::ERASE_SIZE;
+            self.erase(unit, unit + D::ERASE_SIZE)?;
+            self.write(cal.pattern_offset, &PATTERN)?;
+            self.ospi.calibrate(&read, cal.pattern_offset, &PATTERN)?;
+        }
+        self.map();
+        Ok(())
+    }
+
+    /// Back to 1S-1S-1S: OM_RESET if the OSPI has the pin, else the profile's software reset in
+    /// 8D; then the controller at `Config::max_sclk_s1`, the 1S setup, and the map.
+    pub fn exit_d8(&mut self) -> Result<(), Error> {
+        if self.ospi.has_reset() {
+            self.ospi.reset_device();
+        } else if self.protocol == Protocol::D8 {
+            for op in [Op::ResetEnable, Op::Reset] {
+                let c = self.cmd(op);
+                self.ospi.command(&c)?;
+            }
+            delay_us(self.ospi.config.reset_recovery_us);
+        }
+        self.ospi.set_protocol(Protocol::S1, D::T_CKDQS_NS);
+        self.protocol = Protocol::S1;
+        for s in D::setup_s1() {
+            self.step(s)?;
+        }
+        self.map();
+        Ok(())
     }
 
     /// The device's bytes through the memory map (borrowed: nothing programs meanwhile).
