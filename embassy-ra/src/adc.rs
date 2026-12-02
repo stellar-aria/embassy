@@ -237,8 +237,8 @@ const TEMPRCR_TSNKEEP: u8 = 1 << 3;
 const PRCR_KEY: u16 = 0xA5 << 8;
 const PRCR_PRC5: u16 = 1 << 5;
 /// TSCDR (CAL105/CAL125) and TSCDR2 (CAL−40), in the TSD area (55.2.2, 55.2.3).
-const TSCDR: *const u32 = 0x02C1_EDA0 as *const u32;
-const TSCDR2: *const u32 = 0x02C1_EDA4 as *const u32;
+const TSCDR: *const u32 = 0x02C1_EDA0 as *const u32; // raw-reg: flash-resident calibration data, not a register
+const TSCDR2: *const u32 = 0x02C1_EDA4 as *const u32; // raw-reg: flash-resident calibration data, not a register
 /// Polls before a wait on the converter (clock, calibration, scan) is declared stuck.
 const POLLS: u32 = 10_000_000;
 /// Virtual channels a SAR scan can hold (53.3.6), and the ones this driver uses (0..8).
@@ -672,8 +672,8 @@ impl<'d> Temperature<'d> {
         // Safety: the TSD area's read-only calibration words, read as 32-bit words as required.
         unsafe {
             (
-                (TSCDR2.read_volatile() & 0xFFF) as u16,
-                (TSCDR.read_volatile() & 0xFFF) as u16,
+                (TSCDR2.read_volatile() & 0xFFF) as u16, // raw-reg: flash-resident calibration data, not a register
+                (TSCDR.read_volatile() & 0xFFF) as u16,  // raw-reg: flash-resident calibration data, not a register
             )
         }
     }

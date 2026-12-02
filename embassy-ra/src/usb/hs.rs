@@ -163,11 +163,11 @@ impl sealed::Instance for USBHS {
         let fifo = pac::USBHS.cfifo();
         let mut chunks = buf.chunks_exact_mut(4);
         for c in &mut chunks {
-            c.copy_from_slice(&fifo.read().0.to_le_bytes());
+            c.copy_from_slice(&fifo.read().0.to_le_bytes()); // raw-reg: FIFO data word
         }
         let rest = chunks.into_remainder();
         if !rest.is_empty() {
-            let w = fifo.read().0.to_le_bytes();
+            let w = fifo.read().0.to_le_bytes(); // raw-reg: FIFO data word
             rest.copy_from_slice(&w[..rest.len()]);
         }
     }

@@ -7,6 +7,8 @@
 //!
 //! The by-address operations always cover whole 32-byte lines: a range that doesn't start or end
 //! on a line boundary includes the lines at its edges.
+//!
+//! raw-reg-file: Arm core registers (Armv8-M cache maintenance), not in the SVD.
 // Host builds (unit tests) have no caller of most of these: the callers are target-only.
 #![cfg_attr(not(target_os = "none"), allow(dead_code))]
 

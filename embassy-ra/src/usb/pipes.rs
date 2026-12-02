@@ -164,7 +164,11 @@ impl Allocator {
             dblb,
             bufnmb,
             bufsize,
-            iitv: if ep_type == EndpointType::Isochronous { iitv(interval) } else { 0 },
+            iitv: if ep_type == EndpointType::Isochronous {
+                iitv(interval)
+            } else {
+                0
+            },
         })
     }
 }

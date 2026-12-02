@@ -77,7 +77,7 @@ pub trait FlashDevice {
     /// The device's clock-to-DQS delay in DDR reads, ns (sets the controller's sampling window).
     const T_CKDQS_NS: u32;
     /// The status bits that read 1 while the device is busy (or stuck on an error).
-    const BUSY_MASK: u8 = 0x01;
+    const BUSY_MASK: u8 = 0x01; // raw-reg: the flash chip's status register, not the MCU's
     /// The longest a device takes to answer again after a reset, interrupted operations included.
     const T_RESET_MAX_US: u32;
 
@@ -138,7 +138,7 @@ impl FlashDevice for Mx25lw51245g {
     const T_ERASE_MAX_US: u32 = 400_000;
     const T_ERASE_SMALL_MAX_US: u32 = 400_000;
     /// Security register (9-4): P_FAIL bit 5, E_FAIL bit 6.
-    const ERROR_MASK: u8 = 0x60;
+    const ERROR_MASK: u8 = 0x60; // raw-reg: the flash chip's status register, not the MCU's
     /// tQSV, clock transient to DQS valid (AC characteristics).
     const T_CKDQS_NS: u32 = 9;
     /// tREADY2 (Table 15): up to 100 ms after a reset that interrupts a chip erase (12 ms for a
@@ -576,7 +576,7 @@ impl<'d, D: FlashDevice> OspiFlash<'d, D> {
     pub fn mapped(&self) -> &[u8] {
         // Safety: the device's map window, mapped for reads, D::SIZE bytes; the borrow of self
         // keeps programs and erases (which take &mut self) out while the slice lives.
-        unsafe { core::slice::from_raw_parts(self.ospi.map_base() as *const u8, D::SIZE as usize) }
+        unsafe { core::slice::from_raw_parts(self.ospi.map_base() as *const u8, D::SIZE as usize) } // raw-reg: the memory-mapped flash window
     }
 
     /// Read the status byte.

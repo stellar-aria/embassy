@@ -5,6 +5,8 @@
 //! there would also update (and allocate into) the D-cache, and the controller's write combining
 //! needs exactly the 64-bit stores the driver makes reach it, unmerged and uncached. So a program
 //! through the map runs with the target mapped Normal non-cacheable for the few stores it takes.
+//!
+//! raw-reg-file: Arm core registers (Armv8-M MPU), not in the SVD.
 #![cfg_attr(not(target_os = "none"), allow(dead_code))]
 
 use cortex_m::asm::{dsb, isb};

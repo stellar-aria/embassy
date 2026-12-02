@@ -138,7 +138,7 @@ impl<'d> Dtc<'d> {
         let n = slot as usize;
         // Safety: info is pinned and borrowed for the whole run; only its live copy is rewritten.
         let info = unsafe { info.get_unchecked_mut() };
-        unsafe { core::ptr::write_volatile(&mut info.live, info.pristine) };
+        unsafe { core::ptr::write_volatile(&mut info.live, info.pristine) }; // raw-reg: transfer information in RAM, not a register
         let info_ptr = info as *const TransferInfo;
         DONE[n].store(false, Ordering::Relaxed);
         VECTORS.0[n].store(crate::dma::bus_addr(info_ptr as usize), Ordering::Relaxed);
@@ -150,7 +150,7 @@ impl<'d> Dtc<'d> {
             cortex_m::peripheral::NVIC::mask(slot);
             // Stop new activations, then let a unit already in progress for this slot finish
             // (DTCSTS: ACT 15, VECN 7:0, 18.2.14) before `info`'s borrow ends.
-            pac::ICU.ielsr(n).write_value(0);
+            pac::ICU.ielsr(n).write(|_| {});
             let busy = || {
                 let s = pac::DTC0.dtcsts().read().0;
                 s & (1 << 15) != 0 && (s & 0xFF) as usize == n

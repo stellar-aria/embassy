@@ -180,7 +180,9 @@ fn main() {
             if f.psel != 28 || !pins.iter().any(|p| p.name == f.pin) {
                 continue;
             }
-            let Some(sig) = f.signal.strip_prefix("OM_0_") else { continue };
+            let Some(sig) = f.signal.strip_prefix("OM_0_") else {
+                continue;
+            };
             let (tr, n) = match sig {
                 "SCLK" => ("SclkPin", 0),
                 "DQS" => ("DqsPin", 0),

@@ -42,12 +42,12 @@ const MOSCWTCR: u8 = 0x09;
 /// MSCR, the Cortex-M85 Memory System Control Register (Arm Cortex-M85 TRM, IMPLEMENTATION
 /// DEFINED registers). ICACTIVE (13) and DCACTIVE (12) must be cleared around the voltage change
 /// on chip version A (RA8M2 User's Manual, Table 1.1 note).
-const MSCR: *mut u32 = 0xE001_E000 as *mut u32;
-const MSCR_ICACTIVE: u32 = 1 << 13;
-const MSCR_DCACTIVE: u32 = 1 << 12;
+const MSCR: *mut u32 = 0xE001_E000 as *mut u32; // raw-reg: Arm core register (M85 MSCR), not in the SVD
+const MSCR_ICACTIVE: u32 = 1 << 13; // raw-reg: Arm core register (M85 MSCR), not in the SVD
+const MSCR_DCACTIVE: u32 = 1 << 12; // raw-reg: Arm core register (M85 MSCR), not in the SVD
 /// MCUVER, the chip version register in the device information area (RA8M2 User's Manual,
 /// "MCU Version Register"): 1 on chip version A.
-const MCUVER: *const u8 = 0x02C1_EC48 as *const u8;
+const MCUVER: *const u8 = 0x02C1_EC48 as *const u8; // raw-reg: flash-resident chip version, not a register
 
 const OSCSF_PLL2SF: u8 = 1 << 6;
 /// Polls before an oscillator, PLL or clock-switch wait gives up. Far longer than any
@@ -174,12 +174,12 @@ pub(crate) fn apply(config: &Config, clocks: &Clocks) {
     crate::cache::disable_dcache();
     crate::cache::disable_icache();
     // Safety: MCUVER is a read-only byte in the device information area.
-    let version_a = unsafe { MCUVER.read_volatile() } == 1;
+    let version_a = unsafe { MCUVER.read_volatile() } == 1; // raw-reg: flash-resident chip version, not a register
     let mscr_saved = if version_a {
         // Safety: MSCR is a CM85 system register; only the two ACTIVE bits are changed.
         unsafe {
-            let v = MSCR.read_volatile();
-            MSCR.write_volatile(v & !(MSCR_ICACTIVE | MSCR_DCACTIVE));
+            let v = MSCR.read_volatile(); // raw-reg: Arm core register (M85 MSCR), not in the SVD
+            MSCR.write_volatile(v & !(MSCR_ICACTIVE | MSCR_DCACTIVE)); // raw-reg: Arm core register (M85 MSCR), not in the SVD
             cortex_m::asm::dsb();
             cortex_m::asm::isb();
             Some(v)
@@ -264,7 +264,7 @@ pub(crate) fn apply(config: &Config, clocks: &Clocks) {
     if let Some(v) = mscr_saved {
         // Safety: restores the MSCR value read above.
         unsafe {
-            MSCR.write_volatile(v);
+            MSCR.write_volatile(v); // raw-reg: Arm core register (M85 MSCR), not in the SVD
             cortex_m::asm::dsb();
             cortex_m::asm::isb();
         }
@@ -280,20 +280,18 @@ pub(crate) fn apply(config: &Config, clocks: &Clocks) {
 // GTCLKCR.BPEN (User's Manual 22.2.47): the GPT core clock is PCLKD through the synchronous path.
 // It is common to every GPT channel and may only change while GPT0 is module-stopped, so the
 // primary sets it here, before any time driver starts a channel.
-const GTCLKCR_BPEN: u32 = 1 << 0;
 const MSTPE31: u32 = 1 << 31;
 
 pub(crate) fn gpt_sync_clock() {
-    // Safety: GPT_GTCLK is GTCLKCR's block (0x4032_3F10), a 32-bit register.
-    let gtclkcr = pac::GPT_GTCLK as *mut u32;
-    if unsafe { gtclkcr.read_volatile() } & GTCLKCR_BPEN != 0 {
+    let gtclkcr = pac::GPT_GTCLK.gtclkcr();
+    if gtclkcr.read().bpen() {
         return;
     }
     assert!(
         pac::MSTP.mstpcre().read().0 & MSTPE31 != 0,
         "GTCLKCR can't change: GPT320 is already running"
     );
-    unsafe { gtclkcr.write_volatile(GTCLKCR_BPEN) };
+    gtclkcr.write(|w| w.set_bpen(true));
 }
 
 // OCTACKCR (9.2.45): OCTACKSEL 3:0, OCTACKSREQ 6, OCTACKSRDY 7. OCTACKDIVCR (9.2.40): OCTACKDIV 3:0.

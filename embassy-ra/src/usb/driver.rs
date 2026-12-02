@@ -26,15 +26,15 @@ use crate::interrupt::typelevel::{Binding, Handler, Interrupt};
 
 /// Events the interrupt handler latches for the tasks (the driver's own encoding, not register
 /// bits): INTSTS0's VBINT, RESM, DVST, CTRT and VALID (36.2.16).
-pub(crate) const EV_VBINT: u16 = 1 << 0;
-pub(crate) const EV_RESM: u16 = 1 << 1;
-pub(crate) const EV_DVST: u16 = 1 << 2;
-pub(crate) const EV_CTRT: u16 = 1 << 3;
-pub(crate) const EV_VALID: u16 = 1 << 4;
+pub(crate) const EV_VBINT: u16 = 1 << 0; // raw-reg: the driver's own event bits, not register bits
+pub(crate) const EV_RESM: u16 = 1 << 1; // raw-reg: the driver's own event bits, not register bits
+pub(crate) const EV_DVST: u16 = 1 << 2; // raw-reg: the driver's own event bits, not register bits
+pub(crate) const EV_CTRT: u16 = 1 << 3; // raw-reg: the driver's own event bits, not register bits
+pub(crate) const EV_VALID: u16 = 1 << 4; // raw-reg: the driver's own event bits, not register bits
 /// Device-state changes seen at a DVST, latched apart so a later DVST can't hide them: a bus
 /// reset (DVSQ 001) and a suspend (DVSQ 1xx).
-const EV_RESET: u16 = 1 << 8;
-const EV_SUSPEND: u16 = 1 << 9;
+const EV_RESET: u16 = 1 << 8; // raw-reg: the driver's own event bits, not register bits
+const EV_SUSPEND: u16 = 1 << 9; // raw-reg: the driver's own event bits, not register bits
 /// Polls before a FIFO or pipe wait counts as stuck.
 const POLLS: u32 = 1_000_000;
 
@@ -538,9 +538,14 @@ impl<'d, T: Instance> Driver<'d, T> {
         interval_ms: u8,
     ) -> Result<(PipePlan, EndpointInfo), EndpointAllocError> {
         let dir_in = dir == Direction::In;
-        let plan = self
-            .alloc
-            .alloc(ep_type, dir_in, ep_addr.map(|a| a.index() as u8), mps, interval_ms, self.cap)?;
+        let plan = self.alloc.alloc(
+            ep_type,
+            dir_in,
+            ep_addr.map(|a| a.index() as u8),
+            mps,
+            interval_ms,
+            self.cap,
+        )?;
         self.plans[plan.pipe as usize] = Some(plan);
         let info = EndpointInfo {
             addr: EndpointAddress::from_parts(plan.epnum as usize, dir),
