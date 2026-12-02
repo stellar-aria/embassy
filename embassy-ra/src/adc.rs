@@ -79,10 +79,10 @@ pub struct Channel<'a> {
 }
 
 // Conversion channels (ADCHCRn.CNVCS, 53.2.3.1).
-const CH_DIAG0: u8 = 0x60;
-const CH_DIAG1: u8 = 0x61;
-const CH_TEMPERATURE: u8 = 0x64;
-const CH_VREF: u8 = 0x65;
+const CH_DIAG0: u8 = 0x60; // raw-reg: a channel number (ADCHCR.CNVCS value)
+const CH_DIAG1: u8 = 0x61; // raw-reg: a channel number (ADCHCR.CNVCS value)
+const CH_TEMPERATURE: u8 = 0x64; // raw-reg: a channel number (ADCHCR.CNVCS value)
+const CH_VREF: u8 = 0x65; // raw-reg: a channel number (ADCHCR.CNVCS value)
 
 impl<'a> Channel<'a> {
     const fn new(cnvcs: u8) -> Self {
@@ -173,11 +173,14 @@ pub(crate) const SST_INTERNAL: u8 = 3;
 
 /// ADSSTR0 and ADSSTR1 for sampling state tables 0–3: each register holds two tables, the even
 /// one in bits 9:0 and the odd one in bits 25:16 (53.2.4.2–3).
-pub(crate) fn sst_registers(sst: &[u16; 4]) -> [u32; 2] {
-    [
-        sst[0] as u32 | (sst[1] as u32) << 16,
-        sst[2] as u32 | (sst[3] as u32) << 16,
-    ]
+pub(crate) fn sst_registers(sst: &[u16; 4]) -> (Adsstr0, Adsstr1) {
+    let mut a = Adsstr0(0);
+    a.set_sst0(sst[0]);
+    a.set_sst1(sst[1]);
+    let mut b = Adsstr1(0);
+    b.set_sst2(sst[2]);
+    b.set_sst3(sst[3]);
+    (a, b)
 }
 
 pub(crate) fn timing(adclk: Hertz) -> Timing {
@@ -200,8 +203,8 @@ pub(crate) fn timing(adclk: Hertz) -> Timing {
 
 /// A data register's result (ADDRn/ADEXDRn: DATA 15:0) and its ERR flag (bit 31), which is set
 /// by a converter error or by an overflow (53.5.12); [`Adc`] tells them apart with ADERSR.
-pub(crate) fn data_word(raw: u32) -> (u16, bool) {
-    (raw as u16, raw & (1 << 31) != 0)
+pub(crate) fn data_word(raw: Addr) -> (u16, bool) {
+    (raw.data(), raw.err())
 }
 
 /// A scan's outcome from its results' ERR flags and the unit's error flag: ERR without a converter
@@ -222,18 +225,101 @@ pub fn celsius(code: u16, cal_m40: u16, cal_high: u16, high: CalPoint) -> f32 {
     -40.0 + (code as f32 - cal_m40 as f32) * (high.celsius() + 40.0) / span
 }
 
-// Registers (53.2): MSTPCRD bits (11.2), ADCLKCR, ADSTOPR, ADSR, ADCHCRn, ADDOPCRCn, TSCR (55.2.1).
-const ADCLKCR_PCLKA: u32 = 0b10;
-const ADSTOPR_BOTH: u32 = 1 | 1 << 8;
-const ADCHCR_AINMD: u32 = 1 << 15;
-const ADDOPCRC_12BIT: u32 = 0b10 << 16;
-const ADDOPCRC_UNSIGNED: u32 = 1 << 20;
-const TSCR_TSOE: u8 = 1 << 4;
-const TSCR_TSEN: u8 = 1 << 7;
-/// TEMPRCR.TSNKEEP (6.2.9), TEMPRLR.LOCK (6.2.10), PRCR key and PRC5 (19.2.1).
-const TEMPRCR_TSNKEEP: u8 = 1 << 3;
-const PRCR_KEY: u16 = 0xA5 << 8;
-const PRCR_PRC5: u16 = 1 << 5;
+use pac::adc::regs::{
+    Adcalstcr, Adcalstr, Adchcr, Adclkcr, Adcnvstr, Addopcrc, Addr, Aderscr, Adovfchscr0, Adovferscr, Adovfexscr,
+    Adsstr0, Adsstr1, Adstopr,
+};
+
+/// ADCLKCR (53.2.2): PCLKA as the source (CLKSEL = 10), divided by `div` (DIVR = div − 1).
+fn adclkcr(div: u8) -> Adclkcr {
+    let mut v = Adclkcr(0);
+    v.set_clksel(0b10);
+    v.set_divr(div - 1);
+    v
+}
+
+/// ADCNVSTR (53.2.30): both units' conversion states.
+fn adcnvstr(t: &Timing) -> Adcnvstr {
+    let mut v = Adcnvstr(0);
+    v.set_cst(0, t.cst);
+    v.set_cst(1, t.cst);
+    v
+}
+
+/// ADCALSTCR (53.2.31): the calibration's sampling and conversion states.
+fn adcalstcr(t: &Timing) -> Adcalstcr {
+    let mut v = Adcalstcr(0);
+    v.set_caladsst(t.cal_sst);
+    v.set_caladcst(t.cal_cst);
+    v
+}
+
+/// ADCHCRn (53.2.10) for channel `cnvcs` in scan group 0 (SGSEL = 1), with its sampling state
+/// table; the self-diagnosis channels convert differentially (AINMD).
+fn adchcr(cnvcs: u8) -> Adchcr {
+    let mut v = Adchcr(0);
+    v.set_sgsel(1);
+    v.set_cnvcs(cnvcs);
+    v.set_ainmd(matches!(cnvcs, CH_DIAG0 | CH_DIAG1));
+    v.set_sstsel(sst_table(cnvcs));
+    v
+}
+
+/// ADDOPCRCn (53.2.13): 12-bit unsigned results (ADPRC = 10, SIGNSEL); self-diagnosis 16-bit
+/// signed (Tables 53.19/53.20).
+fn addopcrc(cnvcs: u8) -> Addopcrc {
+    let mut v = Addopcrc(0);
+    if !matches!(cnvcs, CH_DIAG0 | CH_DIAG1) {
+        v.set_adprc(0b10);
+        v.set_signsel(true);
+    }
+    v
+}
+
+/// The writes that clear every error and overflow flag: ADERSCR, ADOVFERSCR, ADOVFCHSCR0
+/// (AN000..AN022), ADOVFEXSCR (53.2.x clear registers, write 1).
+fn error_clears() -> (Aderscr, Adovferscr, Adovfchscr0, Adovfexscr) {
+    let mut e = Aderscr(0);
+    let mut o = Adovferscr(0);
+    for u in 0..2 {
+        e.set_aderclr(u, true);
+        o.set_adovfec(u, true);
+    }
+    let mut c = Adovfchscr0(0);
+    for n in 0..23 {
+        c.set_ovfchc(n, true);
+    }
+    let mut x = Adovfexscr(0);
+    x.set_ovfexc0(true);
+    x.set_ovfexc1(true);
+    x.set_ovfexc4(true);
+    x.set_ovfexc5(true);
+    x.set_ovfexc6(true);
+    x.set_ovfexf8(true);
+    x.set_ovfexf9(true);
+    x.set_ovfexf16(true);
+    x.set_ovfexf17(true);
+    x.set_ovfexc18(true);
+    x.set_ovfexc20(true);
+    x.set_ovfexc21(true);
+    x.set_ovfexc22(true);
+    (e, o, c, x)
+}
+
+/// ADCALSTR (53.2.29): internal circuit, then gain and offset calibration (ADCALST = 011) for
+/// `unit`, the other unit's field 0.
+fn calibration_start(unit: Unit) -> Adcalstr {
+    let mut v = Adcalstr(0);
+    v.set_adcalst(unit as usize, 0b011);
+    v
+}
+
+/// ADSTOPR (53.2.21): force-stop `unit`.
+fn stop_unit(unit: Unit) -> Adstopr {
+    let mut v = Adstopr(0);
+    v.set_adstop(unit as usize, true);
+    v
+}
 /// TSCDR (CAL105/CAL125) and TSCDR2 (CAL−40), in the TSD area (55.2.2, 55.2.3).
 const TSCDR: *const u32 = 0x02C1_EDA0 as *const u32; // raw-reg: flash-resident calibration data, not a register
 const TSCDR2: *const u32 = 0x02C1_EDA4 as *const u32; // raw-reg: flash-resident calibration data, not a register
@@ -261,7 +347,7 @@ pub enum Diag {
 
 impl Diag {
     /// ADSGDCRn.DIAGVAL.
-    fn diagval(self) -> u32 {
+    fn diagval(self) -> u8 {
         match self {
             Diag::Zero => 0b100,
             Diag::NegativeFull => 0b101,
@@ -351,29 +437,26 @@ impl<'d, M: Mode> Adc<'d, M> {
         let (div, adclk) =
             adclk_for(pclka).unwrap_or_else(|p| panic!("embassy-ra: PCLKA {} can't give ADCLK 25-50 MHz", p.0));
         // ADCLK changes with its supply off (53.8.2).
-        r.adclkenr().write_value(pac::adc::regs::Adclkenr(0));
-        wait("clock stop", || r.adclksr().read().0 & 1 == 0);
-        r.adclkcr()
-            .write_value(pac::adc::regs::Adclkcr(ADCLKCR_PCLKA | (div as u32 - 1) << 16));
-        r.adclkenr().write_value(pac::adc::regs::Adclkenr(1));
-        wait("clock start", || r.adclksr().read().0 & 1 == 1);
+        r.adclkenr().write(|_| {});
+        wait("clock stop", || !r.adclksr().read().clksr());
+        r.adclkcr().write_value(adclkcr(div));
+        r.adclkenr().write(|w| w.set_clken(true));
+        wait("clock start", || r.adclksr().read().clksr());
 
         // SAR mode, single scan, both units; software start only, no interrupts, no channels.
-        r.admdr().write_value(pac::adc::regs::Admdr(0));
-        r.adtrgenr().write_value(pac::adc::regs::Adtrgenr(0));
-        r.adintcr().write_value(pac::adc::regs::Adintcr(0));
-        r.adsger().write_value(pac::adc::regs::Adsger(0));
+        r.admdr().write(|_| {});
+        r.adtrgenr().write(|_| {});
+        r.adintcr().write(|_| {});
+        r.adsger().write(|_| {});
         for n in 0..33 {
-            r.adchcr(n).write_value(pac::adc::regs::Adchcr(0));
+            r.adchcr(n).write(|_| {});
         }
         let t = timing(adclk);
-        r.adcnvstr()
-            .write_value(pac::adc::regs::Adcnvstr(t.cst as u32 | (t.cst as u32) << 8));
-        let [s01, s23] = sst_registers(&t.sst);
-        r.adsstr0().write_value(pac::adc::regs::Adsstr0(s01));
-        r.adsstr1().write_value(pac::adc::regs::Adsstr1(s23));
-        r.adcalstcr()
-            .write_value(pac::adc::regs::Adcalstcr(t.cal_sst as u32 | (t.cal_cst as u32) << 16));
+        r.adcnvstr().write_value(adcnvstr(&t));
+        let (s01, s23) = sst_registers(&t.sst);
+        r.adsstr0().write_value(s01);
+        r.adsstr1().write_value(s23);
+        r.adcalstcr().write_value(adcalstcr(&t));
         // A/D start-up time (Table 62.91), then calibration, one unit at a time, error and overflow
         // flags cleared first (Table 53.17 step 4; they survive a module stop).
         delay_us(2);
@@ -403,29 +486,22 @@ impl<'d, M: Mode> Adc<'d, M> {
         clear_error_flags();
         for n in 0..MAX_SCAN {
             let Some(ch) = chs.get(n) else {
-                r.adchcr(n).write_value(pac::adc::regs::Adchcr(0));
+                r.adchcr(n).write(|_| {});
                 continue;
             };
-            let diag_ch = matches!(ch.cnvcs, CH_DIAG0 | CH_DIAG1);
-            // Scan group 0 (SGSEL = 1), the channel, its sampling table.
-            let ainmd = if diag_ch { ADCHCR_AINMD } else { 0 };
-            r.adchcr(n).write_value(pac::adc::regs::Adchcr(
-                1 | (ch.cnvcs as u32) << 8 | ainmd | (sst_table(ch.cnvcs) as u32) << 16,
-            ));
-            r.addopcra(n).write_value(pac::adc::regs::Addopcra(0));
-            r.addopcrb(n).write_value(pac::adc::regs::Addopcrb(0));
-            // 12-bit unsigned; self-diagnosis 16-bit signed (Tables 53.19/53.20).
-            let fmt = if diag_ch { 0 } else { ADDOPCRC_12BIT | ADDOPCRC_UNSIGNED };
-            r.addopcrc(n).write_value(pac::adc::regs::Addopcrc(fmt));
+            r.adchcr(n).write_value(adchcr(ch.cnvcs));
+            r.addopcra(n).write(|_| {});
+            r.addopcrb(n).write(|_| {});
+            r.addopcrc(n).write_value(addopcrc(ch.cnvcs));
         }
-        let vref = chs.iter().any(|c| c.cnvcs == CH_VREF) as u32;
-        r.adrefcr().write_value(pac::adc::regs::Adrefcr(vref));
-        r.adsgcr0().write_value(pac::adc::regs::Adsgcr0(unit as u32));
-        r.adsgdcr(0)
-            .write_value(pac::adc::regs::Adsgdcr(diag.map_or(0, |d| d.diagval())));
-        r.adsger().write_value(pac::adc::regs::Adsger(1));
-        r.adscanendscr().write_value(pac::adc::regs::Adscanendscr(1));
-        r.adstr(0).write_value(pac::adc::regs::Adstr(1));
+        let vref = chs.iter().any(|c| c.cnvcs == CH_VREF);
+        r.adrefcr().write(|w| w.set_vde(vref));
+        // Scan group 0 on `unit` (SGADS0: 0 unit 0, 1 unit 1).
+        r.adsgcr0().write(|w| w.set_sgads(0, unit as u8));
+        r.adsgdcr(0).write(|w| w.set_diagval(diag.map_or(0, |d| d.diagval())));
+        r.adsger().write(|w| w.set_sgre(0, true));
+        r.adscanendscr().write(|w| w.set_scendc(0, true));
+        r.adstr(0).write(|w| w.set_adst(true));
         Ok(unit)
     }
 
@@ -435,25 +511,25 @@ impl<'d, M: Mode> Adc<'d, M> {
     /// (53.5.12, 53.7.2).
     fn finish(&mut self, unit: Unit, chs: &[Channel<'_>], out: &mut [u16]) -> Result<(), Error> {
         let r = pac::ADC_B;
-        r.adscanendscr().write_value(pac::adc::regs::Adscanendscr(1));
-        r.adrefcr().write_value(pac::adc::regs::Adrefcr(0));
+        r.adscanendscr().write(|w| w.set_scendc(0, true));
+        r.adrefcr().write(|_| {});
         let mut flagged = false;
         for (o, ch) in out.iter_mut().zip(chs) {
-            let raw = if ch.cnvcs < CH_DIAG0 {
-                r.addr(ch.cnvcs as usize).read().0
+            let (v, err) = if ch.cnvcs < CH_DIAG0 {
+                data_word(r.addr(ch.cnvcs as usize).read())
             } else {
-                r.adexdr((ch.cnvcs - CH_DIAG0) as usize).read().0
+                let d = r.adexdr((ch.cnvcs - CH_DIAG0) as usize).read();
+                (d.data(), d.err())
             };
-            let (v, err) = data_word(raw);
             *o = v;
             flagged |= err;
         }
-        scan_result(flagged, r.adersr().read().0 & (1 << unit as u32) != 0)
+        scan_result(flagged, r.adersr().read().aderf(unit as usize))
     }
 
     fn blocking_scan(&mut self, chs: &[Channel<'_>], out: &mut [u16], diag: Option<Diag>) -> Result<(), Error> {
         let unit = self.start(chs, diag)?;
-        wait("scan", || pac::ADC_B.adscanendsr().read().0 & 1 != 0);
+        wait("scan", || pac::ADC_B.adscanendsr().read().scendf(0));
         self.finish(unit, chs, out)
     }
 
@@ -502,7 +578,7 @@ impl<'d> Adc<'d, Async> {
         cortex_m::peripheral::NVIC::unpend(I::IRQ);
         // Safety: InterruptHandler is bound to this slot.
         unsafe { cortex_m::peripheral::NVIC::unmask(I::IRQ) };
-        pac::ADC_B.adintcr().write_value(pac::adc::regs::Adintcr(1));
+        pac::ADC_B.adintcr().write(|w| w.set_adie(0, true));
         this.slot = Some(I::IRQ);
         this
     }
@@ -515,18 +591,18 @@ impl<'d> Adc<'d, Async> {
         let guard = OnDrop::new(move || {
             let r = pac::ADC_B;
             // Force-stop only a unit still converting (Table 53.56).
-            if r.adsr().read().0 & (1 << unit as u32) != 0 {
-                r.adstopr().write_value(pac::adc::regs::Adstopr(1 << (8 * unit as u32)));
-                wait("stop", || r.adsr().read().0 & (1 << unit as u32) == 0);
+            if r.adsr().read().adact(unit as usize) {
+                r.adstopr().write_value(stop_unit(unit));
+                wait("stop", || !r.adsr().read().adact(unit as usize));
             }
-            r.adscanendscr().write_value(pac::adc::regs::Adscanendscr(1));
-            r.adrefcr().write_value(pac::adc::regs::Adrefcr(0));
+            r.adscanendscr().write(|w| w.set_scendc(0, true));
+            r.adrefcr().write(|_| {});
             icu::clear(slot);
             cortex_m::peripheral::NVIC::unpend(slot);
         });
         poll_fn(|cx| {
             WAKER.register(cx.waker());
-            if pac::ADC_B.adscanendsr().read().0 & 1 != 0 {
+            if pac::ADC_B.adscanendsr().read().scendf(0) {
                 Poll::Ready(())
             } else {
                 Poll::Pending
@@ -563,24 +639,25 @@ impl<'d> Adc<'d, Async> {
 /// Clear the error flags (ADERSR) and the overflow flags (ADOVFERSR, ADOVFCHSR0, ADOVFEXSR).
 fn clear_error_flags() {
     let r = pac::ADC_B;
-    r.aderscr().write_value(pac::adc::regs::Aderscr(0b11));
-    r.adovferscr().write_value(pac::adc::regs::Adovferscr(0b11));
-    r.adovfchscr0().write_value(pac::adc::regs::Adovfchscr0(0x7F_FFFF)); // AN000..AN022
-    r.adovfexscr().write_value(pac::adc::regs::Adovfexscr(0x0077_0373)); // ADOVFEXSCR's bits
+    let (e, o, c, x) = error_clears();
+    r.aderscr().write_value(e);
+    r.adovferscr().write_value(o);
+    r.adovfchscr0().write_value(c);
+    r.adovfexscr().write_value(x);
 }
 
 /// Self-calibrate `unit`: internal circuit, then gain and offset, both started by one write; the
 /// hardware runs them in order (ADCALSTR note 1, 53.3.8.2).
 fn calibrate(unit: Unit) {
     let r = pac::ADC_B;
-    let u = unit as u32;
-    r.adcalendscr().write_value(pac::adc::regs::Adcalendscr(1 << u));
-    r.adcalstr().write_value(pac::adc::regs::Adcalstr(0b011 << (8 * u)));
+    let u = unit as usize;
+    r.adcalendscr().write(|w| w.set_calendc(u, true));
+    r.adcalstr().write_value(calibration_start(unit));
     wait("calibration", || {
-        r.adcalendsr().read().0 & (1 << u) != 0 && r.adsr().read().0 & (1 << (16 + u)) == 0
+        r.adcalendsr().read().calendf(u) && !r.adsr().read().calact(u)
     });
-    r.adcalendscr().write_value(pac::adc::regs::Adcalendscr(1 << u));
-    if r.adersr().read().0 & (1 << u) != 0 {
+    r.adcalendscr().write(|w| w.set_calendc(u, true));
+    if r.adersr().read().aderf(u) {
         panic!("embassy-ra: ADC unit {} calibration error", u);
     }
 }
@@ -589,20 +666,27 @@ impl<M: Mode> Drop for Adc<'_, M> {
     fn drop(&mut self) {
         let r = pac::ADC_B;
         if let Some(slot) = self.slot {
-            r.adintcr().write_value(pac::adc::regs::Adintcr(0));
+            r.adintcr().write(|_| {});
             cortex_m::peripheral::NVIC::mask(slot);
             icu::unbind(slot, EVENT_ADI0);
             icu::clear(slot);
             cortex_m::peripheral::NVIC::unpend(slot);
         }
         // Force-stop only a unit still converting (Table 53.56).
-        if r.adsr().read().0 & 0b11 != 0 {
-            r.adstopr().write_value(pac::adc::regs::Adstopr(ADSTOPR_BOTH));
-            wait("stop", || r.adsr().read().0 & 0b11 == 0);
+        let busy = || {
+            let s = r.adsr().read();
+            s.adact(0) || s.adact(1)
+        };
+        if busy() {
+            r.adstopr().write(|w| {
+                w.set_adstop(0, true);
+                w.set_adstop(1, true);
+            });
+            wait("stop", || !busy());
         }
-        r.adsger().write_value(pac::adc::regs::Adsger(0));
-        r.adclkenr().write_value(pac::adc::regs::Adclkenr(0));
-        wait("clock stop", || r.adclksr().read().0 & 1 == 0);
+        r.adsger().write(|_| {});
+        r.adclkenr().write(|_| {});
+        wait("clock stop", || !r.adclksr().read().clksr());
         crate::shared::set_module_stop(crate::shared::Module::Adc, true);
         // The A/D shut-down time before anyone releases the module stop again (53.11.6, Table
         // 62.91: 1 µs).
@@ -654,9 +738,13 @@ impl<'d> Temperature<'d> {
         close_tsn_latch();
         crate::shared::set_module_stop(crate::shared::Module::Tsn, false);
         let r = pac::TSN;
-        r.tscr().write_value(pac::tsn::regs::Tscr(TSCR_TSEN));
+        // TSCR (55.2.1): the sensor on, 30 µs, then its output.
+        r.tscr().write(|w| w.set_tsen(true));
         delay_us(30);
-        r.tscr().write_value(pac::tsn::regs::Tscr(TSCR_TSEN | TSCR_TSOE));
+        r.tscr().write(|w| {
+            w.set_tsen(true);
+            w.set_tsoe(true);
+        });
         Self {
             high,
             cal: Self::calibration(),
@@ -692,20 +780,23 @@ impl<'d> Temperature<'d> {
 /// often already set.
 fn close_tsn_latch() {
     let s = pac::SYSC;
-    if s.temprcr().read().0 & TEMPRCR_TSNKEEP != 0 {
+    if s.temprcr().read().tsnkeep() {
         return;
     }
     crate::shared::with_register_lock(|| {
-        let prcr = s.prcr_s().read().0 & 0xFF;
-        s.prcr_s()
-            .write_value(pac::sysc::regs::PrcrS(PRCR_KEY | prcr | PRCR_PRC5));
-        s.temprlr().write_value(pac::sysc::regs::Temprlr(0));
-        s.temprcr()
-            .write_value(pac::sysc::regs::Temprcr(s.temprcr().read().0 | TEMPRCR_TSNKEEP));
-        s.temprlr().write_value(pac::sysc::regs::Temprlr(1));
-        s.prcr_s().write_value(pac::sysc::regs::PrcrS(PRCR_KEY | prcr));
+        // PRCR (19.2.1): the key with PRC5 opened, the other PRC bits as they were.
+        let mut prcr = s.prcr_s().read();
+        prcr.set_prkey(0xA5);
+        let prc5 = prcr.prc5();
+        prcr.set_prc5(true);
+        s.prcr_s().write_value(prcr);
+        s.temprlr().write(|_| {});
+        s.temprcr().modify(|w| w.set_tsnkeep(true));
+        s.temprlr().write(|w| w.set_lock(true));
+        prcr.set_prc5(prc5);
+        s.prcr_s().write_value(prcr);
     });
-    if s.temprcr().read().0 & TEMPRCR_TSNKEEP == 0 {
+    if !s.temprcr().read().tsnkeep() {
         panic!("embassy-ra: TEMPRCR is locked with TSNKEEP clear; the temperature sensor needs it set (Fig 6.7)");
     }
 }
@@ -713,8 +804,8 @@ fn close_tsn_latch() {
 impl Drop for Temperature<'_> {
     fn drop(&mut self) {
         // Output off, then the sensor (Fig 55.2 steps 10b, 11b).
-        pac::TSN.tscr().write_value(pac::tsn::regs::Tscr(TSCR_TSEN));
-        pac::TSN.tscr().write_value(pac::tsn::regs::Tscr(0));
+        pac::TSN.tscr().write(|w| w.set_tsen(true));
+        pac::TSN.tscr().write(|_| {});
         crate::shared::set_module_stop(crate::shared::Module::Tsn, true);
         crate::claim::release_own(Resource::Peripheral(crate::peripheral_index::TSN));
     }
@@ -780,7 +871,40 @@ mod tests {
 
     #[test]
     fn sst_registers() {
-        assert_eq!(super::sst_registers(&[9, 8, 17, 173]), [9 | 8 << 16, 17 | 173 << 16]);
+        let (a, b) = super::sst_registers(&[9, 8, 17, 173]);
+        assert_eq!([a.0, b.0], [9 | 8 << 16, 17 | 173 << 16]);
+    }
+
+    /// The ADC register values equal what the bit-constant code before the PAC conversion wrote
+    /// (ADCLKCR: CLKSEL 1:0 = 10, DIVR 18:16; ADCNVSTR: CST0 5:0, CST1 13:8; ADCALSTCR: CALADSST
+    /// 9:0, CALADCST 21:16; ADCHCR: SGSEL 4:0 = 1, CNVCS 14:8, AINMD 15, SSTSEL 19:16; ADDOPCRC:
+    /// ADPRC 17:16 = 10, SIGNSEL 20; the clear words), for each ADCLK the dividers give.
+    #[test]
+    fn adc_values() {
+        for pclka in [Hertz(125_000_000), Hertz(100_000_000), Hertz(62_500_000)] {
+            let (div, adclk) = super::adclk_for(pclka).unwrap();
+            assert_eq!(adclkcr(div).0, 0b10 | (div as u32 - 1) << 16);
+            let t = timing(adclk);
+            assert_eq!(adcnvstr(&t).0, t.cst as u32 | (t.cst as u32) << 8);
+            assert_eq!(adcalstcr(&t).0, t.cal_sst as u32 | (t.cal_cst as u32) << 16);
+        }
+        for cnvcs in [0u8, 11, 12, 16, 22, CH_DIAG0, CH_DIAG1, CH_TEMPERATURE, CH_VREF] {
+            let diag = matches!(cnvcs, CH_DIAG0 | CH_DIAG1);
+            let ainmd = if diag { 1 << 15 } else { 0 };
+            assert_eq!(
+                adchcr(cnvcs).0,
+                1 | (cnvcs as u32) << 8 | ainmd | (sst_table(cnvcs) as u32) << 16
+            );
+            let fmt = if diag { 0 } else { 0b10 << 16 | 1 << 20 };
+            assert_eq!(addopcrc(cnvcs).0, fmt);
+        }
+        let c = error_clears();
+        assert_eq!((c.0.0, c.1.0, c.2.0, c.3.0), (0b11, 0b11, 0x7F_FFFF, 0x0077_0373));
+        for u in [Unit::Adc0, Unit::Adc1] {
+            let u32_ = u as u32;
+            assert_eq!(calibration_start(u).0, 0b011 << (8 * u32_));
+            assert_eq!(stop_unit(u).0, 1 << (8 * u32_));
+        }
     }
 
     #[test]
@@ -806,8 +930,14 @@ mod tests {
 
     #[test]
     fn data_word() {
-        assert_eq!(super::data_word(0x0000_0ABC), (0xABC, false));
-        assert_eq!(super::data_word(0x8000_0FFF), (0xFFF, true));
+        assert_eq!(
+            super::data_word(crate::pac::adc::regs::Addr(0x0000_0ABC)),
+            (0xABC, false)
+        );
+        assert_eq!(
+            super::data_word(crate::pac::adc::regs::Addr(0x8000_0FFF)),
+            (0xFFF, true)
+        );
     }
 
     #[test]
