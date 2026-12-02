@@ -139,13 +139,7 @@ pub(crate) fn bits_per_frame(c: &Config) -> u32 {
     channels(c) * system_word(c)
 }
 
-// SSICR (46.2.1).
-const SSICR_REN: u32 = 1 << 0;
-const SSICR_TEN: u32 = 1 << 1;
-const SSICR_PDTA: u32 = 1 << 9;
-const SSICR_LRCKP: u32 = 1 << 12;
-const SSICR_MST: u32 = 1 << 14;
-const SSICR_CKS: u32 = 1 << 30;
+use pac::ssie::regs::{Ssicr, Ssifcr, Ssiofr};
 
 /// SSICR for `c` with bit-clock divider code `ckdv`: master mode on GTIOC2A, data one bit clock
 /// after the LRCK/FS edge (DEL = 0) changing on falling BCK edges (BCKP = 0); LRCKP per Table 46.5
@@ -153,7 +147,7 @@ const SSICR_CKS: u32 = 1 << 30;
 /// rising edge starts the frame); SWL/DWL from the data bits (16/16, 32/24, 32/32), 24-bit data
 /// right-justified in the FIFO word (PDTA = 1); FRM from the channel count (00 for I²S, 01/10/11
 /// for 4/6/8 TDM channels, Fig 46.13). TEN/REN are left 0.
-pub(crate) fn ssicr(c: &Config, ckdv: u8) -> Result<u32, &'static str> {
+pub(crate) fn ssicr(c: &Config, ckdv: u8) -> Result<Ssicr, &'static str> {
     let (swl, dwl) = match c.data_bits {
         DataBits::B16 => (0b001, 0b001),
         DataBits::B24 => (0b011, 0b101),
@@ -166,26 +160,28 @@ pub(crate) fn ssicr(c: &Config, ckdv: u8) -> Result<u32, &'static str> {
         Format::Tdm { channels: 8 } => 0b11,
         Format::Tdm { .. } => return Err("TDM takes 4, 6 or 8 channels (SSICR.FRM, Fig 46.13)"),
     };
-    let lrckp = match c.format {
-        Format::I2s => 0,
-        Format::Tdm { .. } => SSICR_LRCKP,
-    };
-    let pdta = match c.data_bits {
-        DataBits::B24 => SSICR_PDTA,
-        _ => 0,
-    };
-    Ok(SSICR_MST | SSICR_CKS | pdta | lrckp | (ckdv as u32 & 0xF) << 4 | swl << 16 | dwl << 19 | frm << 22)
+    let mut v = Ssicr(0);
+    v.set_mst(true);
+    v.set_cks(true);
+    v.set_pdta(c.data_bits == DataBits::B24);
+    v.set_lrckp(matches!(c.format, Format::Tdm { .. }));
+    v.set_ckdv(ckdv);
+    v.set_swl(swl);
+    v.set_dwl(dwl);
+    v.set_frm(frm);
+    Ok(v)
 }
 
 /// SSIOFR (46.2.7): OMOD 00 for I²S, 01 for TDM; LRCK/FS keeps running while idle (LRCONT, 46.9.2).
-pub(crate) fn ssiofr(c: &Config) -> u32 {
-    let omod = match c.format {
+pub(crate) fn ssiofr(c: &Config) -> Ssiofr {
+    let mut v = Ssiofr(0);
+    v.set_omod(match c.format {
         Format::I2s => 0b00,
         Format::Tdm { .. } => 0b01,
-    };
-    omod | SSIOFR_LRCONT
+    });
+    v.set_lrcont(true);
+    v
 }
-const SSIOFR_LRCONT: u32 = 1 << 8;
 
 /// [`crate::gpio::check_groups`], for the hardware tests.
 #[cfg(feature = "_test")]
@@ -224,15 +220,22 @@ macro_rules! impl_ssie_pin {
 }
 foreach_ssie_pin!(impl_ssie_pin);
 
-// SSIFCR (46.2.3).
-const SSIFCR_RFRST: u32 = 1 << 0;
-const SSIFCR_TFRST: u32 = 1 << 1;
-const SSIFCR_RIE: u32 = 1 << 2;
-const SSIFCR_TIE: u32 = 1 << 3;
-const SSIFCR_SSIRST: u32 = 1 << 16;
-const SSIFCR_AUCKE: u32 = 1 << 31;
-// SSISR (46.2.2).
-const SSISR_IIRQ: u32 = 1 << 25;
+/// SSIFCR (46.2.3): the audio clock in (AUCKE), with the DMA requests (TIE, RIE) or not.
+fn ssifcr(requests: bool) -> Ssifcr {
+    let mut v = Ssifcr(0);
+    v.set_aucke(true);
+    v.set_tie(requests);
+    v.set_rie(requests);
+    v
+}
+
+/// SSICR.TEN / REN together: start or halt both directions.
+fn set_running(r: pac::ssie::Ssie, on: bool) {
+    r.ssicr().modify(|w| {
+        w.set_ten(on);
+        w.set_ren(on);
+    });
+}
 /// SSI0_SSITXI, SSI0_SSIRXI (Table 14.5).
 const EVENT_TXI: Event = Event(0x0B3);
 const EVENT_RXI: Event = Event(0x0B4);
@@ -326,13 +329,6 @@ pub(crate) fn block_passed(start: u64, now: u64, half: u64) -> bool {
     now / half != start / half
 }
 
-// SSISR (46.2.2): error flags, cleared by writing 0.
-const SSISR_ROIRQ: u32 = 1 << 26;
-const SSISR_RUIRQ: u32 = 1 << 27;
-const SSISR_TOIRQ: u32 = 1 << 28;
-const SSISR_TUIRQ: u32 = 1 << 29;
-const SSISR_ERRORS: u32 = SSISR_ROIRQ | SSISR_RUIRQ | SSISR_TOIRQ | SSISR_TUIRQ;
-
 /// The stream's restarts (one SSIE0, so one set): each restart bumps `EPOCH` after storing both
 /// rings' snapshots, taken with the DMA quiet, from which each side finds its new slot phase.
 static EPOCH: AtomicU32 = AtomicU32::new(0);
@@ -342,7 +338,12 @@ static CHANNELS: [AtomicU8; 2] = [const { AtomicU8::new(0) }; 2];
 
 /// A hardware fault: a FIFO error flag, or a ring's DMA channel stopped by a transfer error.
 fn hw_fault() -> bool {
-    pac::SSIE0.ssisr().read().0 & SSISR_ERRORS != 0
+    // SSISR (46.2.2): the FIFO error flags (cleared by writing 0).
+    let s = pac::SSIE0.ssisr().read();
+    s.roirq()
+        || s.ruirq()
+        || s.toirq()
+        || s.tuirq()
         || !crate::dma::channel_running(CHANNELS[0].load(Ordering::Relaxed))
         || !crate::dma::channel_running(CHANNELS[1].load(Ordering::Relaxed))
 }
@@ -359,10 +360,11 @@ fn restart() {
         }
         let r = pac::SSIE0;
         let (tx, rx) = (CHANNELS[0].load(Ordering::Relaxed), CHANNELS[1].load(Ordering::Relaxed));
-        r.ssicr().modify(|v| v.0 &= !(SSICR_TEN | SSICR_REN));
-        wait("idle", || r.ssisr().read().0 & SSISR_IIRQ != 0);
-        r.ssifcr().write_value(pac::ssie::regs::Ssifcr(SSIFCR_AUCKE));
-        r.ssisr().write_value(pac::ssie::regs::Ssisr(0));
+        set_running(r, false);
+        wait("idle", || r.ssisr().read().iirq());
+        r.ssifcr().write_value(ssifcr(false));
+        // Every error flag written 0 (cleared); IIRQ is read-only.
+        r.ssisr().write(|_| {});
         crate::dma::ring_rearm(tx, EVENT_TXI);
         crate::dma::ring_rearm(rx, EVENT_RXI);
         crate::dma::ring_quiesce(tx);
@@ -375,10 +377,9 @@ fn restart() {
             SNAP[i].store(v, Ordering::Relaxed);
         }
         reset_fifos();
-        r.ssifcr()
-            .write_value(pac::ssie::regs::Ssifcr(SSIFCR_AUCKE | SSIFCR_TIE | SSIFCR_RIE));
-        r.ssicr().modify(|v| v.0 |= SSICR_TEN | SSICR_REN);
-        wait("start", || r.ssisr().read().0 & SSISR_IIRQ == 0);
+        r.ssifcr().write_value(ssifcr(true));
+        set_running(r, true);
+        wait("start", || !r.ssisr().read().iirq());
         EPOCH.fetch_add(1, Ordering::Release);
     })
 }
@@ -386,11 +387,14 @@ fn restart() {
 /// Empty both FIFOs (46.8.1 (2), (3)): reset, release, and see the reset bits read 0.
 fn reset_fifos() {
     let r = pac::SSIE0;
-    r.ssifcr()
-        .write_value(pac::ssie::regs::Ssifcr(SSIFCR_AUCKE | SSIFCR_TFRST | SSIFCR_RFRST));
-    r.ssifcr().write_value(pac::ssie::regs::Ssifcr(SSIFCR_AUCKE));
+    let mut v = ssifcr(false);
+    v.set_tfrst(true);
+    v.set_rfrst(true);
+    r.ssifcr().write_value(v);
+    r.ssifcr().write_value(ssifcr(false));
     wait("FIFO reset", || {
-        r.ssifcr().read().0 & (SSIFCR_TFRST | SSIFCR_RFRST) == 0
+        let f = r.ssifcr().read();
+        !f.tfrst() && !f.rfrst()
     });
 }
 
@@ -681,16 +685,17 @@ impl<'d, W: Sample> Ssie<'d, W> {
         let r = pac::SSIE0;
         // Software reset (Fig 46.62): set, then write 0 to release (it doesn't clear by itself)
         // and see it read 0 before going on.
-        r.ssifcr().write_value(pac::ssie::regs::Ssifcr(SSIFCR_SSIRST));
-        r.ssifcr().write_value(pac::ssie::regs::Ssifcr(0));
-        wait("reset", || r.ssifcr().read().0 & SSIFCR_SSIRST == 0);
+        r.ssifcr().write(|w| w.set_ssirst(true));
+        r.ssifcr().write(|_| {});
+        wait("reset", || !r.ssifcr().read().ssirst());
         // Format, then LRCONT (46.6.1 note 1); one free / filled stage per DMA request.
-        r.ssicr()
-            .write_value(pac::ssie::regs::Ssicr(ssicr_v | (plan.ckdv as u32) << 4));
-        r.ssiofr().write_value(pac::ssie::regs::Ssiofr(ssiofr(&config)));
-        r.ssiscr().write_value(pac::ssie::regs::Ssiscr(0));
+        let mut cr = ssicr_v;
+        cr.set_ckdv(plan.ckdv);
+        r.ssicr().write_value(cr);
+        r.ssiofr().write_value(ssiofr(&config));
+        r.ssiscr().write(|_| {});
         // Audio clock in, FIFOs emptied; the DMA requests come on once the rings listen (below).
-        r.ssifcr().write_value(pac::ssie::regs::Ssifcr(SSIFCR_AUCKE));
+        r.ssifcr().write_value(ssifcr(false));
         reset_fifos();
 
         tx_ring.fill(W::default());
@@ -723,11 +728,10 @@ impl<'d, W: Sample> Ssie<'d, W> {
         CHANNELS[1].store(rx_dma.channel(), Ordering::Relaxed);
         crate::dma::ring_pair(tx_dma.channel(), rx_dma.channel());
         // The requests on with both channels armed: an empty transmit FIFO requests at once.
-        r.ssifcr()
-            .write_value(pac::ssie::regs::Ssifcr(SSIFCR_AUCKE | SSIFCR_TIE | SSIFCR_RIE));
-        r.ssicr().modify(|v| v.0 |= SSICR_TEN | SSICR_REN);
+        r.ssifcr().write_value(ssifcr(true));
+        set_running(r, true);
         // Communicating (46.9.4.1): IIRQ goes to 0 once the first frame starts.
-        wait("start", || r.ssisr().read().0 & SSISR_IIRQ == 0);
+        wait("start", || !r.ssisr().read().iirq());
         let epoch = EPOCH.load(Ordering::Acquire);
         let side = |dma, (ring, len), tx| Side {
             dma,
@@ -783,7 +787,7 @@ impl<'d, W: Sample> Ssie<'d, W> {
     #[cfg(feature = "_test")]
     #[doc(hidden)]
     pub fn __test_ssisr(&self) -> u32 {
-        pac::SSIE0.ssisr().read().0
+        pac::SSIE0.ssisr().read().0 // raw-reg: the whole register, for the tests
     }
 }
 
@@ -793,26 +797,18 @@ impl<W: Sample> Drop for Ssie<'_, W> {
     /// CPU fetched meanwhile, and module-stop SSIE0.
     fn drop(&mut self) {
         let r = pac::SSIE0;
-        r.ssicr().modify(|v| v.0 &= !(SSICR_TEN | SSICR_REN));
-        wait("idle", || r.ssisr().read().0 & SSISR_IIRQ != 0);
-        r.ssifcr().write_value(pac::ssie::regs::Ssifcr(SSIFCR_AUCKE));
+        set_running(r, false);
+        wait("idle", || r.ssisr().read().iirq());
+        r.ssifcr().write_value(ssifcr(false));
         self.tx.dma.stop_ring();
         self.rx.dma.stop_ring();
         reset_fifos();
-        r.ssifcr().write_value(pac::ssie::regs::Ssifcr(0));
+        r.ssifcr().write(|_| {});
         crate::dma::dcache_invalidate_after(self.rx.ring as usize, self.rx.len * size_of::<W>());
         crate::shared::set_module_stop(crate::shared::Module::Ssie0, true);
         crate::claim::release_own(crate::claim::Resource::Peripheral(crate::peripheral_index::SSIE0));
     }
 }
-
-// GPT32 registers (22.2): GTWP key, GTCR (CST, TPCS = PCLKD/1), GTUDDTYC up-counting, GTIOR.
-const GTWP_UNLOCK: u32 = 0xA500;
-const GTCR_CST: u32 = 1 << 0;
-const GTUDDTYC_UP: u32 = 0b11;
-/// GTIOR.GTIOA = 0b01100 (initial low, toggled at cycle end, retained at compare match, Table
-/// 22.4), OAE (bit 8).
-const GTIOR_TOGGLE_A: u32 = 0b01100 | 1 << 8;
 
 /// GPT322 toggling GTIOC2A as SSIE's master clock.
 pub(crate) struct AudioClock<'d> {
@@ -826,13 +822,22 @@ impl<'d> AudioClock<'d> {
         crate::claim::claim_or_panic(crate::claim::Resource::Peripheral(crate::peripheral_index::GPT322));
         crate::shared::set_module_stop(crate::shared::Module::Gpt322, false);
         let g = pac::GPT322;
-        g.gtwp().write_value(pac::gpt32::regs::Gtwp(GTWP_UNLOCK));
-        g.gtcr().write_value(pac::gpt32::regs::Gtcr(0));
-        g.gtuddtyc().write_value(pac::gpt32::regs::Gtuddtyc(GTUDDTYC_UP));
-        g.gtpr().write_value(pac::gpt32::regs::Gtpr(plan.gtpr));
-        g.gtcnt().write_value(pac::gpt32::regs::Gtcnt(0));
-        g.gtior().write_value(pac::gpt32::regs::Gtior(GTIOR_TOGGLE_A));
-        g.gtcr().write_value(pac::gpt32::regs::Gtcr(GTCR_CST));
+        // GPT32 (22.2): GTWP key with WP = 0; GTCR TPCS = PCLKD/1, stopped; up-counting
+        // (GTUDDTYC UD, UDF); GTIOR GTIOA = 0b01100 (initial low, toggled at cycle end, retained at
+        // compare match, Table 22.4) with the output on (OAE); then CST.
+        g.gtwp().write(|w| w.set_prkey(0xA5));
+        g.gtcr().write(|_| {});
+        g.gtuddtyc().write(|w| {
+            w.set_ud(true);
+            w.set_udf(true);
+        });
+        g.gtpr().write(|w| w.set_gtpr(plan.gtpr));
+        g.gtcnt().write(|w| w.set_gtcnt(0));
+        g.gtior().write(|w| {
+            w.set_gtioa(0b01100);
+            w.set_oae(true);
+        });
+        g.gtcr().write(|w| w.set_cst(true));
         Self { _p: PhantomData }
     }
 }
@@ -840,8 +845,8 @@ impl<'d> AudioClock<'d> {
 impl Drop for AudioClock<'_> {
     fn drop(&mut self) {
         let g = pac::GPT322;
-        g.gtcr().write_value(pac::gpt32::regs::Gtcr(0));
-        g.gtior().write_value(pac::gpt32::regs::Gtior(0));
+        g.gtcr().write(|_| {});
+        g.gtior().write(|_| {});
         crate::shared::set_module_stop(crate::shared::Module::Gpt322, true);
         crate::claim::release_own(crate::claim::Resource::Peripheral(crate::peripheral_index::GPT322));
     }
@@ -904,9 +909,38 @@ mod tests {
         }
     }
 
+    /// SSICR and SSIOFR equal what the bit-constant code before the PAC conversion built (SSICR:
+    /// MST 14, CKS 30, PDTA 9, LRCKP 12, CKDV 7:4, SWL 18:16, DWL 21:19, FRM 23:22; SSIOFR: OMOD
+    /// 1:0, LRCONT 8), for every data width, format and divider code.
+    #[test]
+    fn ssicr_values() {
+        for bits in [DataBits::B16, DataBits::B24, DataBits::B32] {
+            for (format, frm, lrckp, omod) in [
+                (Format::I2s, 0u32, 0u32, 0u32),
+                (Format::Tdm { channels: 4 }, 0b01, 1 << 12, 0b01),
+                (Format::Tdm { channels: 6 }, 0b10, 1 << 12, 0b01),
+                (Format::Tdm { channels: 8 }, 0b11, 1 << 12, 0b01),
+            ] {
+                let mut c = Config::default();
+                c.data_bits = bits;
+                c.format = format;
+                let (swl, dwl, pdta) = match bits {
+                    DataBits::B16 => (0b001, 0b001, 0),
+                    DataBits::B24 => (0b011, 0b101, 1 << 9),
+                    DataBits::B32 => (0b011, 0b110, 0),
+                };
+                for ckdv in 0..16u8 {
+                    let old = 1 << 14 | 1 << 30 | pdta | lrckp | (ckdv as u32) << 4 | swl << 16 | dwl << 19 | frm << 22;
+                    assert_eq!(ssicr(&c, ckdv).unwrap().0, old);
+                }
+                assert_eq!(ssiofr(&c).0, omod | 1 << 8);
+            }
+        }
+    }
+
     // SSICR fields (46.2.1).
-    const MST: u32 = 1 << 14;
-    const CKS: u32 = 1 << 30;
+    const MST: u32 = 1 << 14; // raw-reg: a test value
+    const CKS: u32 = 1 << 30; // raw-reg: a test value
     fn swl(v: u32) -> u32 {
         v << 16
     }
@@ -918,7 +952,7 @@ mod tests {
     fn ssicr_i2s_32() {
         // Standard I²S (46.3.1): data one BCK after the LRCK edge (DEL = 0), LRCK falling edge starts
         // the frame (LRCKP = 0), data changes on the falling BCK edge (BCKP = 0).
-        let v = ssicr(&Config::default(), 2).unwrap();
+        let v = ssicr(&Config::default(), 2).unwrap().0;
         assert_eq!(v, MST | CKS | swl(0b011) | dwl(0b110) | 2 << 4);
     }
 
@@ -926,7 +960,7 @@ mod tests {
     fn ssicr_i2s_16() {
         let mut c = Config::default();
         c.data_bits = DataBits::B16;
-        assert_eq!(ssicr(&c, 0).unwrap(), MST | CKS | swl(0b001) | dwl(0b001));
+        assert_eq!(ssicr(&c, 0).unwrap().0, MST | CKS | swl(0b001) | dwl(0b001));
     }
 
     #[test]
@@ -935,12 +969,12 @@ mod tests {
         c.format = Format::Tdm { channels: 8 };
         // TDM frame sync starts low and its rising edge starts the frame: LRCKP = 1 (Table 46.5).
         assert_eq!(
-            ssicr(&c, 1).unwrap(),
+            ssicr(&c, 1).unwrap().0,
             MST | CKS | 1 << 12 | swl(0b011) | dwl(0b110) | 1 << 4 | 0b11 << 22
         );
         assert_eq!(bits_per_frame(&c), 256);
-        assert_eq!(ssiofr(&c) & 0b11, 0b01);
-        assert_eq!(ssiofr(&Config::default()) & 0b11, 0b00);
+        assert_eq!(ssiofr(&c).0 & 0b11, 0b01);
+        assert_eq!(ssiofr(&Config::default()).0 & 0b11, 0b00);
     }
 
     #[test]
@@ -948,7 +982,7 @@ mod tests {
         // 24-bit samples sit in bits 23:0 of the FIFO word: PDTA = 1 (46.2.1, Figs 46.8/46.9).
         let mut c = Config::default();
         c.data_bits = DataBits::B24;
-        assert_eq!(ssicr(&c, 0).unwrap(), MST | CKS | 1 << 9 | swl(0b011) | dwl(0b101));
+        assert_eq!(ssicr(&c, 0).unwrap().0, MST | CKS | 1 << 9 | swl(0b011) | dwl(0b101));
     }
 
     #[test]
