@@ -196,7 +196,7 @@ fn main() {
     }
     writeln!(g, "}} }}").unwrap();
 
-    // USB VBUS sense pins (Table 20.x): `USB_VBUS` (USBFS) at PSEL 19, `USBHS_VBUS` at PSEL 20.
+    // USB VBUS sense pins (Tables 20.8–20.20, e.g. 20.13 for PORT5): `USB_VBUS` (USBFS) at PSEL 19, `USBHS_VBUS` at PSEL 20.
     writeln!(
         g,
         "#[allow(unused_macros)]\nmacro_rules! foreach_usb_pin {{ ($m:ident) => {{"

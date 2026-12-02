@@ -86,13 +86,19 @@ Only the RA8M2 (`r7ka8m2jf` feature), on both cores, running Secure:
 - **USB device** (`usb`): `embassy-usb-driver` for USBFS (full speed) and USBHS (high speed, or full speed with
   `HsConfig { high_speed: false }`), one driver over Renesas's pipe controller. `usb::Driver::new_fs(p.USBFS, Irqs,
   p.P814, p.P815)` needs USBCLK = 48 MHz from PLL2 (`rcc::Config::pll_1ghz_usb`); `usb::Driver::new_hs(p.USBHS,
-  Irqs, config)` runs its PHY from the 24 MHz crystal. `_with_vbus` constructors sense VBUS (USB_VBUS P407 / USBHS_VBUS
-  P408); without one the device attaches when enabled. Endpoints map to pipes: up to 5 bulk (8/16/32/64 B, 512 B at
-  high speed), 4 interrupt (≤ 64 B), 2 isochronous; the allocator refuses what the hardware can't carry. SET_ADDRESS
-  is answered by the hardware; LPM tokens are STALLed (USBHS, bcdUSB 0x0210 without LPM). FIFO transfers are CPU
-  copies (no DMA yet): bulk echo ~0.9 MB/s at full speed, ~29 MB/s at high speed (both directions, EK-RA8M2). On the
-  EK-RA8M2 the device role needs P500 low (J11, USBFS) or PD07 low (J7, USBHS). Host-side tests: `tests/ra-usb-host`
-  (nusb) through `tests/ra/run-usb.sh usb_fs`, `usb_hs`, `usb_hs_fs`; install `99-embassy-ra-usb.rules` for access.
+  Irqs, config)` runs its PHY from the main oscillator, which must be 12, 20, 24 or 48 MHz. Both can run at once (the
+  USBCLK switch happens only when USBCLK actually changes, and refuses while USBHS runs). `_with_vbus` constructors
+  sense VBUS (USB_VBUS P407 / USBHS_VBUS P408); without one the device attaches when enabled. Endpoint 0 takes 8, 16,
+  32 or 64 B (`max_packet_size_0`). Endpoints map to pipes: up to 5 bulk (8/16/32/64 B at full speed, 512 B at high
+  speed), 4 interrupt (≤ 64 B), 2 isochronous (USBFS ≤ 256 B, USBHS ≤ 1023 B at full speed / 1024 B at high speed;
+  `bInterval` sets PIPEPERI.IITV); the allocator refuses what the hardware can't carry. A device built for high speed
+  has 512-byte bulk endpoints, which a full-speed-only port can't use: for such ports build it with `HsConfig {
+  high_speed: false }` and 64-byte endpoints. SET_ADDRESS is answered by the hardware (the stack still sees it); LPM
+  tokens are STALLed (USBHS, bcdUSB 0x0210 without LPM). FIFO transfers are CPU copies (no DMA yet): bulk echo ~0.9 MB/s
+  at full speed, ~27–29 MB/s at high speed (both directions, EK-RA8M2); isochronous 1024-byte packets every
+  microframe without loss. On the EK-RA8M2 the device role needs P500 low (J11, USBFS) or PD07 low (J7, USBHS).
+  Host-side tests: `tests/ra-usb-host` (nusb, plus raw usbfs ioctls for isochronous) through `tests/ra/run-usb.sh
+  usb_fs`, `usb_fs_ep0_8`, `usb_hs`, `usb_hs_fs`; install `99-embassy-ra-usb.rules` for access.
 - **ELC software events** (`elc::software_event(n)`): `icu::Event::ELC_SWEVT0`/`ELC_SWEVT1`, for starting a DTC or DMA
   transfer from software.
 

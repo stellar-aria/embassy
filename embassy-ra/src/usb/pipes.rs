@@ -46,14 +46,32 @@ pub struct PipePlan {
     pub dblb: bool,
     pub bufnmb: u8,
     pub bufsize: u8,
+    /// PIPEPERI.IITV (isochronous pipes; 0 otherwise).
+    pub iitv: u8,
+}
+
+/// PIPEPERI.IITV for an isochronous endpoint's `bInterval` (every 2^(b−1) (micro)frames; IITV n
+/// is every 2^n, 36.2.34), clamped to the field's 0–7.
+pub(crate) const fn iitv(b_interval: u8) -> u8 {
+    let n = b_interval.saturating_sub(1);
+    if n > 7 { 7 } else { n }
+}
+
+/// Endpoint 0's packet sizes (DCPMAXP.MXPS, 36.2.29; USB 2.0 5.5.3).
+pub(crate) const fn valid_ep0_mps(mps: u16) -> bool {
+    matches!(mps, 8 | 16 | 32 | 64)
 }
 
 /// Whether `mps` is a packet size the hardware carries for `ep_type`, with the controller
-/// limited to `cap` (36.3.4.4, 37.3.7.4): bulk 8/16/32/64 (and 512 at high speed); interrupt
+/// limited to `cap` (36.3.4.4, 37.3.7.4): bulk 8/16/32/64 at full speed, 512 at high speed
+/// (USB 2.0 5.8.3); interrupt
 /// 1–64 at either speed; isochronous 1–256 on USBFS, 1–1023 (FS) or 1–1024 (HS) on USBHS.
 pub(crate) fn valid_mps(ep_type: EndpointType, mps: u16, cap: Speed, hs_hw: bool) -> bool {
     match ep_type {
-        EndpointType::Bulk => matches!(mps, 8 | 16 | 32 | 64) || (cap == Speed::High && mps == 512),
+        EndpointType::Bulk => match cap {
+            Speed::Full => matches!(mps, 8 | 16 | 32 | 64),
+            Speed::High => mps == 512,
+        },
         EndpointType::Interrupt => (1..=64).contains(&mps),
         EndpointType::Isochronous => match (hs_hw, cap) {
             (false, _) => (1..=256).contains(&mps),
@@ -95,6 +113,7 @@ impl Allocator {
         dir_in: bool,
         epnum: Option<u8>,
         mps: u16,
+        interval: u8,
         cap: Speed,
     ) -> Result<PipePlan, EndpointAllocError> {
         if !valid_mps(ep_type, mps, cap, self.hs_hw) {
@@ -145,6 +164,7 @@ impl Allocator {
             dblb,
             bufnmb,
             bufsize,
+            iitv: if ep_type == EndpointType::Isochronous { iitv(interval) } else { 0 },
         })
     }
 }
@@ -157,7 +177,36 @@ mod tests {
     use super::*;
 
     fn alloc(a: &mut Allocator, t: EndpointType, dir_in: bool, mps: u16, cap: Speed) -> Result<PipePlan, ()> {
-        a.alloc(t, dir_in, None, mps, cap).map_err(|_| ())
+        a.alloc(t, dir_in, None, mps, 1, cap).map_err(|_| ())
+    }
+
+    #[test]
+    fn bulk_at_high_speed_is_512_only() {
+        // USB 2.0 5.8.3: high-speed bulk endpoints are 512 bytes; full speed 8–64.
+        assert!(!valid_mps(EndpointType::Bulk, 64, Speed::High, true));
+        assert!(valid_mps(EndpointType::Bulk, 512, Speed::High, true));
+        assert!(valid_mps(EndpointType::Bulk, 64, Speed::Full, true));
+        assert!(!valid_mps(EndpointType::Bulk, 512, Speed::Full, true));
+    }
+
+    #[test]
+    fn iso_interval_to_iitv() {
+        // bInterval b: every 2^(b−1) (micro)frames; PIPEPERI.IITV n: every 2^n (36.2.34).
+        assert_eq!(iitv(1), 0);
+        assert_eq!(iitv(4), 3);
+        assert_eq!(iitv(8), 7);
+        assert_eq!(iitv(16), 7);
+        assert_eq!(iitv(0), 0);
+    }
+
+    #[test]
+    fn ep0_sizes() {
+        for m in [8, 16, 32, 64] {
+            assert!(valid_ep0_mps(m));
+        }
+        for m in [0, 7, 9, 128] {
+            assert!(!valid_ep0_mps(m));
+        }
     }
 
     #[test]
@@ -224,9 +273,9 @@ mod tests {
         let i2 = alloc(&mut a, EndpointType::Interrupt, true, 8, Speed::Full).unwrap();
         assert_eq!(i2.epnum, 2);
         // A requested address in use is refused.
-        assert!(a.alloc(EndpointType::Bulk, true, Some(1), 64, Speed::Full).is_err());
+        assert!(a.alloc(EndpointType::Bulk, true, Some(1), 64, 0, Speed::Full).is_err());
         assert_eq!(
-            a.alloc(EndpointType::Bulk, true, Some(5), 64, Speed::Full)
+            a.alloc(EndpointType::Bulk, true, Some(5), 64, 0, Speed::Full)
                 .unwrap()
                 .epnum,
             5
@@ -236,11 +285,11 @@ mod tests {
     #[test]
     fn bulk_mps_rules() {
         for (mps, fs_ok, hs_ok) in [
-            (8, true, true),
-            (64, true, true),
+            (8, true, false),
+            (64, true, false),
             (512, false, true),
             (100, false, false),
-            (32, true, true),
+            (32, true, false),
         ] {
             assert_eq!(
                 alloc(&mut Allocator::new(false), EndpointType::Bulk, true, mps, Speed::Full).is_ok(),

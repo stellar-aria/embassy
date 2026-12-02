@@ -13,6 +13,7 @@ use crate::icu::Event;
 use crate::interrupt::typelevel::{Binding, Interrupt};
 use crate::pac;
 use crate::peripherals::USBHS;
+use crate::time::Hertz;
 
 static STATE: State = State::new();
 static PHY_UP: AtomicBool = AtomicBool::new(false);
@@ -20,11 +21,34 @@ static PHY_UP: AtomicBool = AtomicBool::new(false);
 /// PL1CTRL1.L1RESPMD = 10: STALL LPM tokens (embassy-usb's bcdUSB 0x0210 with LPM = 0,
 /// Table 37.35).
 const L1RESPMD_STALL: u8 = 0b10;
-/// PHYSET.CLKSEL = 11: 24 MHz reference (37.2.17).
-const CLKSEL_24MHZ: u8 = 0b11;
+/// PHYSET.CLKSEL (37.2.17) for the PHY's reference, the main oscillator: 12, 48, 20 or 24 MHz.
+fn phy_clksel(mosc: Hertz) -> Option<u8> {
+    match mosc.0 {
+        12_000_000 => Some(0b00),
+        48_000_000 => Some(0b01),
+        20_000_000 => Some(0b10),
+        24_000_000 => Some(0b11),
+        _ => None,
+    }
+}
+
+#[cfg(not(test))]
+fn clksel() -> u8 {
+    let mosc = crate::rcc::clocks().mosc;
+    phy_clksel(mosc).unwrap_or_else(|| {
+        panic!(
+            "embassy-ra: the USBHS PHY needs a 12, 20, 24 or 48 MHz main oscillator; it's {} Hz",
+            mosc.0
+        )
+    })
+}
+#[cfg(test)]
+fn clksel() -> u8 {
+    0b11
+}
 /// MSTPCRB.MSTPB12: USBHS (ch17).
 const MSTPB_USBHS: u32 = 1 << 12;
-/// CFIFOSEL.MBW codes (37.2.7): 00 8-bit, 10 32-bit.
+/// CFIFOSEL.MBW codes (37.2.8): 00 8-bit, 10 32-bit.
 const MBW_8: u8 = 0b00;
 const MBW_32: u8 = 0b10;
 
@@ -42,7 +66,7 @@ impl Default for HsConfig {
     }
 }
 
-/// The speed USBHS negotiated at the last bus reset (DVSTCTR0.RHST: 010 full, 011 high, 37.2.3),
+/// The speed USBHS negotiated at the last bus reset (DVSTCTR0.RHST: 010 full, 011 high, 37.2.5),
 /// if it has.
 pub fn hs_speed() -> Option<Speed> {
     match pac::USBHS.dvstctr0().read().rhst() {
@@ -86,9 +110,9 @@ impl sealed::Instance for USBHS {
         // Device mode, high speed if allowed (HSE changes only with DPRPU = 0), no pull-down.
         r.syscfg().write(|w| w.set_hse(cap == Speed::High));
         if !PHY_UP.load(Ordering::Acquire) {
-            // PHY start-up (Fig 37.2): 24 MHz reference, 1 µs; power up, 1 ms; PLL out of reset.
+            // PHY start-up (Fig 37.2): reference clock, 1 µs; power up, 1 ms; PLL out of reset.
             r.physet().write(|w| {
-                w.set_clksel(CLKSEL_24MHZ);
+                w.set_clksel(clksel());
                 w.set_pllreset(true);
                 w.set_dirpd(true);
             });
@@ -125,10 +149,6 @@ impl sealed::Instance for USBHS {
         // CNEN, then the D+ pull-up (37.2.1, 37.3.2).
         pac::USBHS.syscfg().modify(|w| w.set_cnen(true));
         Self::set_dprpu(true);
-    }
-
-    fn after_reset() {
-        pac::USBHS.dcpmaxp().write(|w| w.set_mxps(64));
     }
 
     fn pipe_buffer(plan: &PipePlan) {
@@ -201,7 +221,25 @@ impl<'d> Driver<'d, USBHS> {
         vbus: Option<PeripheralPin<'d>>,
         config: HsConfig,
     ) -> Self {
+        // The PHY's reference must be usable: checked here, not first at Bus::enable.
+        let _ = clksel();
         let cap = if config.high_speed { Speed::High } else { Speed::Full };
         Self::new_inner(peri, irq, vbus, None, cap)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phy_clksel_from_mosc() {
+        // PHYSET.CLKSEL (37.2.17): 00 12 MHz, 01 48 MHz, 10 20 MHz, 11 24 MHz.
+        assert_eq!(phy_clksel(Hertz::mhz(12)), Some(0b00));
+        assert_eq!(phy_clksel(Hertz::mhz(48)), Some(0b01));
+        assert_eq!(phy_clksel(Hertz::mhz(20)), Some(0b10));
+        assert_eq!(phy_clksel(Hertz::mhz(24)), Some(0b11));
+        assert_eq!(phy_clksel(Hertz::mhz(16)), None);
+        assert_eq!(phy_clksel(Hertz(0)), None);
     }
 }

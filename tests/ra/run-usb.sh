@@ -23,6 +23,7 @@ wait $fw_pid
 fwrc=$?
 grep -E 'INFO|WARN|ERROR|panicked' "$log" | grep -v defmt-1 | cut -c1-200
 grep -q 'Test OK' "$log" && fwok=0 || fwok=1
-cp "$log" /tmp/claude-1000/-home-kate-GitHub-embassy/69c29de9-bff8-4ef0-a0d7-4934e64f2923/scratchpad/usb-last.log 2>/dev/null; rm -f "$log"
+# The whole log (trace included) stays in target/usb-last.log for a look after a failure.
+cp "$log" target/usb-last.log 2>/dev/null; rm -f "$log"
 if [ $host -eq 0 ] && [ $fwok -eq 0 ]; then echo "usb test $fw/$checks: OK"; exit 0; fi
 echo "usb test $fw/$checks: FAILED (host $host, firmware rc $fwrc)"; exit 1

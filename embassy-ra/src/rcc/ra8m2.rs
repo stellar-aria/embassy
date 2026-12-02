@@ -336,14 +336,29 @@ const USBCKCR_SRDY: u8 = 1 << 7;
 /// MSTPCRB.MSTPB11/12: USBFS and USBHS (ch17).
 const MSTPB_USB: u32 = (1 << 11) | (1 << 12);
 
+/// MSTPCRB.MSTPB12: USBHS.
+const MSTPB_USBHS: u32 = 1 << 12;
+
 /// Switch USBCLK to source `sel` (USBCKSEL code) divided by `div` (USBCKDIV code), by the
 /// procedure in 9.2.44: both USB modules stopped first when leaving a 1/n setting (n ≠ 1), then
 /// the USBCKSREQ / USBCKSRDY handshake. Returns MSTPB11/12 as they were.
+///
+/// Does nothing if USBCLK already is `sel` / `div`. A real switch away from 1/n would module-stop
+/// USBHS, so it panics while USBHS runs.
 pub(crate) fn set_usbclk(sel: u8, div: u8) -> u32 {
     let sysc = pac::SYSC;
     crate::shared::with_register_lock(|| {
         let mstp = pac::MSTP.mstpcrb().read().0 & MSTPB_USB;
-        if sysc.usbckdivcr().read().0 & 0xF != 0 {
+        let cur_sel = sysc.usbckcr().read().0 & 0xF;
+        let cur_div = sysc.usbckdivcr().read().0 & 0xF;
+        if cur_sel == sel & 0xF && cur_div == div & 0xF {
+            return mstp;
+        }
+        if cur_div != 0 {
+            assert!(
+                mstp & MSTPB_USBHS != 0,
+                "embassy-ra: USBCLK can't change while USBHS runs (the switch stops both USB modules, 9.2.44)"
+            );
             pac::MSTP.mstpcrb().modify(|v| v.0 |= MSTPB_USB);
             wait_for("USB module stop", || {
                 pac::MSTP.mstpcrb().read().0 & MSTPB_USB == MSTPB_USB

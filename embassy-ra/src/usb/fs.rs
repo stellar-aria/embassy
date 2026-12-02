@@ -21,7 +21,7 @@ impl sealed::Instance for USBFS {
     const EVENT: Event = Event(0x09A);
     const HS: bool = false;
 
-    // MBW = 1: 16-bit FIFO access (36.2.7).
+    // MBW = 1: 16-bit FIFO access (36.2.6).
     common_ops!(USBFS, usbfs, true);
 
     fn state() -> &'static State {
@@ -48,10 +48,6 @@ impl sealed::Instance for USBFS {
         Self::set_dprpu(true);
     }
 
-    fn after_reset() {
-        pac::USBFS.dcpmaxp().write(|w| w.set_mxps(64));
-    }
-
     fn pipe_buffer(_plan: &PipePlan) {}
 
     fn read_fifo(buf: &mut [u8]) {
@@ -69,7 +65,7 @@ impl sealed::Instance for USBFS {
 
     fn write_fifo(data: &[u8]) {
         // 16-bit writes; an odd last byte as one 8-bit access at the low lane (byte access is
-        // allowed with MBW = 1, 36.2.7).
+        // allowed with MBW = 1, 36.2.6).
         let r = pac::USBFS;
         let mut chunks = data.chunks_exact(2);
         for c in &mut chunks {
@@ -115,6 +111,9 @@ impl<'d> Driver<'d, USBFS> {
         dm: Peri<'d, P815>,
         vbus: Option<PeripheralPin<'d>>,
     ) -> Self {
+        // USBCLK must be possible: checked here, not first at Bus::enable.
+        #[cfg(not(test))]
+        super::usbfs_usbclk_div();
         // P814/P815 to USB_DP/USB_DM (PMR = 1) before USBFS is touched (36.4.4).
         let pins = [
             PeripheralPin::new(dp, PSEL_USB, Drive::Low),

@@ -22,6 +22,17 @@ async fn main(_spawner: Spawner) {
     let p = embassy_ra::init_primary(embassy_ra::Config::with_rcc(rcc::Config::pll_1ghz_usb(Hertz::mhz(24))));
     let _role = Output::new(p.P500, Level::Low, Drive::Low);
     let driver = usb::Driver::new_fs(p.USBFS, Irqs, p.P814, p.P815);
-    embassy_ra_tests::usb_echo::run(driver, 0xCAFE, "usb_fs", 64, 8).await;
+    embassy_ra_tests::usb_echo::run(
+        driver,
+        embassy_ra_tests::usb_echo::Options {
+            pid: 0xCAFE,
+            product: "usb_fs",
+            bulk_mps: 64,
+            int_mps: 8,
+            ep0_mps: 64,
+            iso_mps: 192,
+        },
+    )
+    .await;
     embassy_ra_tests::pass()
 }

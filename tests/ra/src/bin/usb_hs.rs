@@ -23,6 +23,17 @@ async fn main(_spawner: Spawner) {
     defmt::info!("usb_hs: starting");
     let _role = Output::new(p.PD07, Level::Low, Drive::Low);
     let driver = usb::Driver::new_hs(p.USBHS, Irqs, usb::HsConfig::default());
-    embassy_ra_tests::usb_echo::run(driver, 0xCAFF, "usb_hs", 512, 64).await;
+    embassy_ra_tests::usb_echo::run(
+        driver,
+        embassy_ra_tests::usb_echo::Options {
+            pid: 0xCAFF,
+            product: "usb_hs",
+            bulk_mps: 512,
+            int_mps: 64,
+            ep0_mps: 64,
+            iso_mps: 1024,
+        },
+    )
+    .await;
     embassy_ra_tests::pass()
 }

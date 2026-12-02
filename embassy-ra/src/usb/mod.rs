@@ -15,7 +15,7 @@ pub use pipes::Speed;
 
 use crate::time::Hertz;
 
-/// USBCKDIVCR.USBCKDIV codes and their divisions (9.2.x).
+/// USBCKDIVCR.USBCKDIV codes and their divisions (9.2.39).
 const USBCKDIV: [(u8, u32); 10] = [
     (0b0000, 1),
     (0b0001, 2),
@@ -56,8 +56,6 @@ pub(crate) mod sealed {
         fn stop();
         /// Turn the D+ pull-up on (connect).
         fn attach();
-        /// After a bus reset: the DCP back to 64-byte packets, the negotiated speed taken in.
-        fn after_reset();
         /// Read `buf.len()` bytes of the selected FIFO (the packet's length).
         fn read_fifo(buf: &mut [u8]);
         /// Write `data` into the selected FIFO.
@@ -85,6 +83,8 @@ pub(crate) mod sealed {
         fn fifo_len() -> usize;
         fn fifo_bclr();
         fn fifo_bval();
+        /// DCPMAXP = `mps`, the DCP buffer cleared.
+        fn set_dcp_mps(mps: u16);
         /// CFIFO off `pipe` if it's the current one.
         fn deselect(pipe: u8);
         fn request() -> [u8; 8];
@@ -125,17 +125,23 @@ foreach_usb_pin!(impl_usb_pin);
 /// MSTPCRB.MSTPB11: USBFS (ch17).
 const MSTPB_USBFS: u32 = 1 << 11;
 
-/// USBCLK = PLL2Q / (whatever gives 48 MHz), then USBFS out of module stop once it's stable.
-/// Panics if PLL2Q can't give 48 MHz.
+/// The USBCKDIV code that makes USBCLK 48 MHz from PLL2Q; panics if there is none.
 #[cfg(not(test))]
-pub(crate) fn usbfs_clock_on() {
+pub(crate) fn usbfs_usbclk_div() -> u8 {
     let q = crate::rcc::clocks().pll2q;
-    let div = usbclk_plan(q).unwrap_or_else(|| {
+    usbclk_plan(q).unwrap_or_else(|| {
         panic!(
             "embassy-ra: USBFS needs PLL2Q at a multiple of 48 MHz (rcc::Config::pll_1ghz_usb); it's {} Hz",
             q.0
         )
-    });
+    })
+}
+
+/// USBCLK = PLL2Q / (whatever gives 48 MHz), then USBFS out of module stop once it's stable.
+/// Panics if PLL2Q can't give 48 MHz.
+#[cfg(not(test))]
+pub(crate) fn usbfs_clock_on() {
+    let div = usbfs_usbclk_div();
     crate::rcc::set_usbclk(crate::rcc::UsbClkSrc::Pll2Q, div);
     crate::shared::modify_mstp(crate::shared::MstpReg::B, |v| v & !MSTPB_USBFS);
     while crate::pac::MSTP.mstpcrb().read().0 & MSTPB_USBFS != 0 {}
@@ -145,10 +151,17 @@ pub(crate) fn usbfs_clock_on() {
     while !r.syscfg().read().scke() {}
 }
 
-/// Stop USBFS's clock and module-stop it.
+/// Stop USBFS's clock and module-stop it, once any edge interrupt output is through
+/// (SOFCFG.EDGESTS = 0, 36.2.15 note 1).
 #[cfg(not(test))]
 pub(crate) fn usbfs_clock_off() {
-    crate::pac::USBFS.syscfg().modify(|w| w.set_scke(false));
+    let r = crate::pac::USBFS;
+    let mut n = 0u32;
+    while r.sofcfg().read().edgests() {
+        n += 1;
+        assert!(n < 1_000_000, "embassy-ra: USBFS edge interrupt output stuck");
+    }
+    r.syscfg().modify(|w| w.set_scke(false));
     crate::shared::modify_mstp(crate::shared::MstpReg::B, |v| v | MSTPB_USBFS);
     while crate::pac::MSTP.mstpcrb().read().0 & MSTPB_USBFS == 0 {}
 }
@@ -181,7 +194,7 @@ mod tests {
 
     #[test]
     fn usbclk_48mhz_only() {
-        // USBCKDIVCR codes (9.2.x): /1 0000, /10 0111.
+        // USBCKDIVCR codes (9.2.39): /1 0000, /10 0111.
         assert_eq!(usbclk_plan(Hertz(480_000_000)), Some(0b0111));
         assert_eq!(usbclk_plan(Hertz(48_000_000)), Some(0b0000));
         assert_eq!(usbclk_plan(Hertz(96_000_000)), Some(0b0001));

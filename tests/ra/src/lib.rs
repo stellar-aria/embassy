@@ -4,11 +4,11 @@
 use cortex_m::peripheral::syst::SystClkSource;
 use embassy_ra as _;
 
+pub mod usb_echo;
+
 /// Ends a hardware test successfully: logs `Test OK`, then exits through semihosting
 /// (a `bkpt 0xAB` SYS_EXIT) so `probe-rs run` returns 0. A panic ends in panic-probe's
 /// plain `bkpt`, which `probe-rs run` reports as a failure.
-pub mod usb_echo;
-
 pub fn pass() -> ! {
     defmt::info!("Test OK");
     cortex_m_semihosting::debug::exit(cortex_m_semihosting::debug::EXIT_SUCCESS);

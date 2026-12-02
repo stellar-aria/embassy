@@ -18,7 +18,7 @@ use embassy_usb_driver::{
     Direction, EndpointAddress, EndpointAllocError, EndpointError, EndpointInfo, EndpointType, Event, Unsupported,
 };
 
-use super::pipes::{Allocator, Pid, PipePlan, Speed, pid_writes};
+use super::pipes::{Allocator, Pid, PipePlan, Speed, pid_writes, valid_ep0_mps};
 use super::{Instance, VbusPin};
 use crate::gpio::{Drive, PeripheralPin};
 use crate::icu;
@@ -31,10 +31,14 @@ pub(crate) const EV_RESM: u16 = 1 << 1;
 pub(crate) const EV_DVST: u16 = 1 << 2;
 pub(crate) const EV_CTRT: u16 = 1 << 3;
 pub(crate) const EV_VALID: u16 = 1 << 4;
+/// Device-state changes seen at a DVST, latched apart so a later DVST can't hide them: a bus
+/// reset (DVSQ 001) and a suspend (DVSQ 1xx).
+const EV_RESET: u16 = 1 << 8;
+const EV_SUSPEND: u16 = 1 << 9;
 /// Polls before a FIFO or pipe wait counts as stuck.
 const POLLS: u32 = 1_000_000;
 
-/// INTSTS0 as read (36.2.16 / 37.2.x).
+/// INTSTS0 as read (36.2.16 / 37.2.18).
 #[derive(Clone, Copy)]
 pub struct Sts0 {
     pub ctsq: u8,
@@ -51,7 +55,7 @@ pub struct Sts0 {
 
 impl Sts0 {
     /// The latched events (`EV_*`) it shows.
-    fn events(&self) -> u16 {
+    pub(crate) fn events(&self) -> u16 {
         (self.vbint as u16 * EV_VBINT)
             | (self.resm as u16 * EV_RESM)
             | (self.dvst as u16 * EV_DVST)
@@ -140,20 +144,18 @@ macro_rules! common_ops {
 
         fn irq_init() {
             let r = $crate::pac::$inst;
-            r.intsts1().write_value($crate::pac::$m::regs::Intsts1(0));
-            Self::clear_sts0(
-                $crate::usb::driver::EV_VBINT
-                    | $crate::usb::driver::EV_RESM
-                    | $crate::usb::driver::EV_DVST
-                    | $crate::usb::driver::EV_CTRT
-                    | $crate::usb::driver::EV_VALID,
-            );
+            // Stale flags cleared: 0 written only to flags that read 1 (36.2.16 note 3). INTSTS1 is
+            // host-mode only and stays masked.
+            let stale = Self::sts0().events();
+            if stale != 0 {
+                Self::clear_sts0(stale);
+            }
             r.intenb1().write(|_| {});
             r.nrdyenb().write(|_| {});
             r.brdyenb().write(|w| w.set_pipebrdye(1));
             r.bempenb().write(|w| w.set_pipebempe(1));
             r.dcpcfg().write(|_| {});
-            r.dcpmaxp().write(|w| w.set_mxps(64));
+            Self::set_dcp_mps(Self::state().ep0_mps.load(core::sync::atomic::Ordering::Relaxed));
             r.intenb0().write(|w| {
                 w.set_brdye(true);
                 w.set_bempe(true);
@@ -211,6 +213,15 @@ macro_rules! common_ops {
 
         fn fifo_bval() {
             $crate::pac::$inst.cfifoctr().write(|w| w.set_bval(true));
+        }
+
+        fn set_dcp_mps(mps: u16) {
+            // A new MXPS takes effect with the buffer cleared (36.2.29 note 1); the DCP is at
+            // PID = NAK whenever this runs (start-up, bus reset).
+            $crate::pac::$inst.dcpmaxp().write(|w| w.set_mxps(mps as u8));
+            Self::select_fifo(0, false);
+            while !Self::fifo_selected(0, false) {}
+            Self::fifo_bclr();
         }
 
         fn deselect(pipe: u8) {
@@ -316,7 +327,9 @@ macro_rules! common_ops {
             });
             Self::pipe_buffer(plan);
             r.pipemaxp().write(|w| w.set_mxps(plan.mps));
-            r.pipeperi().write(|_| {});
+            // Isochronous: the (micro)frame interval; IFIS = 0 (an IN packet the host didn't
+            // take stays queued).
+            r.pipeperi().write(|w| w.set_iitv(plan.iitv));
             r.pipesel().write(|w| w.set_pipesel(0));
         }
 
@@ -340,6 +353,10 @@ pub struct State {
     pipe_wakers: [AtomicWaker; 10],
     /// INTSTS0 events seen: VBINT, RESM, DVST, CTRT, VALID (their INTSTS0 bit positions).
     events: AtomicU16,
+    /// Bus resets seen (wrapping), so the control pipe can tell a stage from before one.
+    resets: AtomicU8,
+    /// Endpoint 0's packet size, from `Driver::start`.
+    pub(crate) ep0_mps: AtomicU16,
     /// DVSQ at the last DVST; CTSQ at the last CTRT.
     dvsq: AtomicU8,
     ctsq: AtomicU8,
@@ -359,6 +376,8 @@ impl State {
             ep0_waker: AtomicWaker::new(),
             pipe_wakers: [const { AtomicWaker::new() }; 10],
             events: AtomicU16::new(0),
+            resets: AtomicU8::new(0),
+            ep0_mps: AtomicU16::new(64),
             dvsq: AtomicU8::new(0),
             ctsq: AtomicU8::new(0),
             brdy: AtomicU16::new(0),
@@ -392,27 +411,76 @@ impl<T: Instance, I: Interrupt> Handler<I> for InterruptHandler<T> {
             s.bemp.fetch_or(b, Ordering::AcqRel);
             wake_pipes(s, b);
         }
-        let ev = sts0.events();
-        if ev != 0 {
-            if sts0.dvst {
-                s.dvsq.store(sts0.dvsq, Ordering::Release);
-            }
-            if sts0.ctrt {
-                s.ctsq.store(sts0.ctsq, Ordering::Release);
-            }
-            T::clear_sts0(ev);
-            s.events.fetch_or(ev, Ordering::AcqRel);
-            if ev & (EV_VBINT | EV_RESM | EV_DVST) != 0 {
-                s.bus_waker.wake();
-            }
-            if ev & (EV_CTRT | EV_VALID) != 0 {
-                s.ep0_waker.wake();
-            }
+        let clear = latch(s, &sts0);
+        if clear != 0 {
+            T::clear_sts0(clear);
         }
         // One read back before the ICU flag is cleared (14.4: the source must have negated).
         let _ = T::sts0();
         icu::clear(I::IRQ);
+        // Anything that came in between the read and the clear: on USBFS's edge output it would
+        // otherwise wait for the next event; handled by going round again (re-entering pends it).
+        let again = T::sts0();
+        if again.brdy || again.bemp || again.events() & !EV_VALID != 0 {
+            cortex_m::peripheral::NVIC::pend(I::IRQ);
+        }
     }
+}
+
+/// Latch INTSTS0's events into `s` and wake whoever waits for them; returns the events to clear.
+/// VALID is latched but left set: `ControlPipe::setup` clears it once it has read the request,
+/// so until then the hardware refuses DCP PID = BUF (36.2.30 PID note) and a stage still running
+/// for an abandoned request can't send.
+fn latch(s: &State, sts0: &Sts0) -> u16 {
+    let ev = sts0.events();
+    if ev != 0 {
+        let mut latched = ev;
+        if sts0.dvst {
+            s.dvsq.store(sts0.dvsq, Ordering::Release);
+            if sts0.dvsq == 0b001 {
+                latched |= EV_RESET;
+                s.resets.fetch_add(1, Ordering::AcqRel);
+            } else if sts0.dvsq & 0b100 != 0 {
+                latched |= EV_SUSPEND;
+            }
+        }
+        if sts0.ctrt {
+            s.ctsq.store(sts0.ctsq, Ordering::Release);
+        }
+        s.events.fetch_or(latched, Ordering::AcqRel);
+        if ev & (EV_VBINT | EV_RESM | EV_DVST) != 0 {
+            s.bus_waker.wake();
+        }
+        if ev & (EV_CTRT | EV_VALID) != 0 {
+            s.ep0_waker.wake();
+        }
+    }
+    ev & !EV_VALID
+}
+
+/// A bus state change the latched events show, for `Bus::poll`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BusChange {
+    /// VBUS changed (VBINT): the caller reads VBSTS.
+    Vbus,
+    Reset,
+    Suspend,
+    Resume,
+}
+
+/// Take the next latched bus change from `s`, if any.
+fn next_bus_change(s: &State) -> Option<BusChange> {
+    // One change per call, in the order they matter; DVST itself only wakes the task.
+    s.take(EV_DVST);
+    [
+        (EV_VBINT, BusChange::Vbus),
+        (EV_RESET, BusChange::Reset),
+        (EV_SUSPEND, BusChange::Suspend),
+        (EV_RESM, BusChange::Resume),
+    ]
+    .into_iter()
+    .find(|&(bit, _)| s.take(bit) != 0)
+    .map(|(_, c)| c)
 }
 
 fn wake_pipes(s: &State, bits: u16) {
@@ -472,7 +540,7 @@ impl<'d, T: Instance> Driver<'d, T> {
         let dir_in = dir == Direction::In;
         let plan = self
             .alloc
-            .alloc(ep_type, dir_in, ep_addr.map(|a| a.index() as u8), mps, self.cap)?;
+            .alloc(ep_type, dir_in, ep_addr.map(|a| a.index() as u8), mps, interval_ms, self.cap)?;
         self.plans[plan.pipe as usize] = Some(plan);
         let info = EndpointInfo {
             addr: EndpointAddress::from_parts(plan.epnum as usize, dir),
@@ -532,6 +600,11 @@ impl<'d, T: Instance> embassy_usb_driver::Driver<'d> for Driver<'d, T> {
     }
 
     fn start(self, control_max_packet_size: u16) -> (Self::Bus, Self::ControlPipe) {
+        assert!(
+            valid_ep0_mps(control_max_packet_size),
+            "embassy-ra: USB endpoint 0 packet size must be 8, 16, 32 or 64"
+        );
+        T::state().ep0_mps.store(control_max_packet_size, Ordering::Relaxed);
         (
             Bus {
                 plans: self.plans,
@@ -543,7 +616,7 @@ impl<'d, T: Instance> embassy_usb_driver::Driver<'d> for Driver<'d, T> {
             },
             ControlPipe {
                 mps: control_max_packet_size,
-                nodata_in: false,
+                nodata_in: None,
                 _p: PhantomData,
             },
         )
@@ -630,28 +703,27 @@ impl<'d, T: Instance> embassy_usb_driver::Bus for Bus<'d, T> {
                 }
                 return Poll::Pending;
             }
-            let ev = s.take(EV_VBINT | EV_RESM | EV_DVST);
-            if ev & EV_VBINT != 0 && self.vbus.is_some() && !self.vbus_present() {
-                self.power_reported = false;
-                return Poll::Ready(Event::PowerRemoved);
-            }
-            if ev & EV_DVST != 0 {
-                let dvsq = s.dvsq.load(Ordering::Acquire);
-                if dvsq & 0b100 != 0 {
-                    return Poll::Ready(Event::Suspend);
-                }
-                if dvsq == 0b001 {
-                    // Bus reset: hardware NAKed every pipe and cleared the address (36.3.3.3).
-                    s.enabled.store(0, Ordering::Release);
-                    for w in &s.pipe_wakers {
-                        w.wake();
+            while let Some(change) = next_bus_change(s) {
+                match change {
+                    BusChange::Vbus => {
+                        if self.vbus.is_some() && !self.vbus_present() {
+                            self.power_reported = false;
+                            return Poll::Ready(Event::PowerRemoved);
+                        }
                     }
-                    T::after_reset();
-                    return Poll::Ready(Event::Reset);
+                    BusChange::Reset => {
+                        // Bus reset: hardware NAKed every pipe and cleared the address (36.3.3.4).
+                        s.enabled.store(0, Ordering::Release);
+                        for w in &s.pipe_wakers {
+                            w.wake();
+                        }
+                        // DCPMAXP back to the stack's endpoint-0 size.
+                        T::set_dcp_mps(s.ep0_mps.load(Ordering::Relaxed));
+                        return Poll::Ready(Event::Reset);
+                    }
+                    BusChange::Suspend => return Poll::Ready(Event::Suspend),
+                    BusChange::Resume => return Poll::Ready(Event::Resume),
                 }
-            }
-            if ev & EV_RESM != 0 {
-                return Poll::Ready(Event::Resume);
             }
             Poll::Pending
         })
@@ -737,12 +809,16 @@ fn set_pid<T: Instance>(n: u8, to: Pid) {
 /// PIPECFG / PIPEBUF / PIPEMAXP / PIPEPERI; ACLRM 1 → 0 clears its buffers; SQCLR starts DATA0.
 fn configure_pipe<T: Instance>(plan: &PipePlan) {
     let n = plan.pipe;
-    T::deselect(n);
-    T::pipe_config(plan);
-    T::aclrm(n, true);
-    cortex_m::asm::delay(200); // ≥ 100 ns (36.3.6)
-    T::aclrm(n, false);
-    T::sqclr(n);
+    // One critical section: CURPIPE must stay off the pipe, and PIPESEL on it, throughout
+    // (36.3.4.1), with endpoints possibly driven from an interrupt executor.
+    cortex_m::interrupt::free(|_| {
+        T::deselect(n);
+        T::pipe_config(plan);
+        T::aclrm(n, true);
+        cortex_m::asm::delay(200); // ≥ 100 ns (36.3.6(1))
+        T::aclrm(n, false);
+        T::sqclr(n);
+    });
     let s = T::state();
     s.brdy.fetch_and(!(1 << n), Ordering::AcqRel);
     s.bemp.fetch_and(!(1 << n), Ordering::AcqRel);
@@ -751,9 +827,14 @@ fn configure_pipe<T: Instance>(plan: &PipePlan) {
 /// Select pipe `n` on CFIFO (`isel` for the DCP's direction) at the instance's width, and wait
 /// until the port is ready (36.3.7: read CURPIPE back, then FRDY).
 fn select_fifo<T: Instance>(n: u8, isel: bool) {
+    select_checked::<T>(n, isel);
+    spin("FIFO ready", T::fifo_ready);
+}
+
+/// Select pipe `n` on CFIFO and read CURPIPE / ISEL back (36.2.6), without waiting for FRDY.
+fn select_checked<T: Instance>(n: u8, isel: bool) {
     T::select_fifo(n, isel);
     spin("FIFO select", || T::fifo_selected(n, isel));
-    spin("FIFO ready", T::fifo_ready);
 }
 
 /// Read the packet waiting in pipe `n` into `buf`: its length, or `BufferOverflow` if it doesn't
@@ -856,8 +937,9 @@ pub struct ControlPipe<'d, T: Instance> {
     mps: u16,
     /// An IN request with wLength 0 the stack answered without calling the driver: embassy-usb's
     /// `data_in_transfer` sends no chunk for empty data, and this hardware needs CCPL for the
-    /// status stage. Completed at the next `setup()` unless rejected first.
-    nodata_in: bool,
+    /// status stage. Completed at the next `setup()` unless rejected first, or unless a bus reset
+    /// (the reset count it holds moved on) or a newer SETUP came in meanwhile.
+    nodata_in: Option<u8>,
     _p: PhantomData<&'d T>,
 }
 
@@ -915,32 +997,44 @@ impl<'d, T: Instance> embassy_usb_driver::ControlPipe for ControlPipe<'d, T> {
     }
 
     async fn setup(&mut self) -> [u8; 8] {
-        if core::mem::take(&mut self.nodata_in) {
-            self.finish_nodata_in();
-        }
         let s = T::state();
+        if let Some(resets) = self.nodata_in.take() {
+            let current = s.resets.load(Ordering::Acquire) == resets;
+            if current && s.events.load(Ordering::Acquire) & EV_VALID == 0 {
+                self.finish_nodata_in();
+            }
+        }
         poll_fn(|cx| {
             s.ep0_waker.register(cx.waker());
-            if s.take(EV_VALID) != 0 {
+            if s.events.load(Ordering::Acquire) & EV_VALID != 0 {
                 Poll::Ready(())
             } else {
                 Poll::Pending
             }
         })
         .await;
-        // The request (36.2.22–25), read from the registers, not the FIFO.
-        let req = T::request();
+        // The request (36.2.24–27), read from the registers, not the FIFO; then VALID cleared
+        // (which lets PID = BUF be set again) and whatever an abandoned stage left in the DCP's
+        // buffer dropped (BCLR, allowed at PID = NAK, which the SETUP set: 36.3.9.2(1)).
+        let req = cortex_m::interrupt::free(|_| {
+            let req = T::request();
+            T::clear_sts0(EV_VALID);
+            s.take(EV_VALID);
+            req
+        });
+        select_checked::<T>(0, true);
+        T::fifo_bclr();
         s.brdy.fetch_and(!1, Ordering::AcqRel);
         s.bemp.fetch_and(!1, Ordering::AcqRel);
-        self.nodata_in = req[0] & 0x80 != 0 && req[6..] == [0, 0];
+        self.nodata_in = (req[0] & 0x80 != 0 && req[6..] == [0, 0]).then(|| s.resets.load(Ordering::Acquire));
         trace!("usb: setup {:x}, ctsq {}", req, s.ctsq.load(Ordering::Relaxed));
         req
     }
 
     async fn data_out(&mut self, buf: &mut [u8], first: bool, _last: bool) -> Result<usize, EndpointError> {
         if first {
-            // Receive direction, then let the host send.
-            T::select_fifo(0, false);
+            // Receive direction (read back, 36.2.6), then let the host send.
+            select_checked::<T>(0, false);
             set_pid::<T>(0, Pid::Buf);
         }
         self.wait_dcp(false).await?;
@@ -949,7 +1043,7 @@ impl<'d, T: Instance> embassy_usb_driver::ControlPipe for ControlPipe<'d, T> {
 
     async fn data_in(&mut self, data: &[u8], _first: bool, last: bool) -> Result<(), EndpointError> {
         let s = T::state();
-        self.nodata_in = false;
+        self.nodata_in = None;
         if data.is_empty() && last && s.ctsq.load(Ordering::Acquire) == CTSQ_NODATA {
             // No data stage (wLength 0): just the status stage.
             self.complete();
@@ -966,17 +1060,18 @@ impl<'d, T: Instance> embassy_usb_driver::ControlPipe for ControlPipe<'d, T> {
     }
 
     async fn accept(&mut self) {
-        self.nodata_in = false;
+        self.nodata_in = None;
         self.complete();
     }
 
     async fn reject(&mut self) {
-        self.nodata_in = false;
+        self.nodata_in = None;
         set_pid::<T>(0, Pid::Stall);
     }
 
     async fn accept_set_address(&mut self, addr: u8) {
-        // SET_ADDRESS is answered by the hardware (36.3.9.2(4)); USBADDR holds the result.
+        // SET_ADDRESS is answered by the hardware (36.3.9.2(4)), which still raises VALID, so the
+        // stack sees the request (checked on the EK-RA8M2); USBADDR holds the result.
         let _ = (addr, T::usbaddr());
     }
 }
@@ -985,4 +1080,55 @@ impl<'d, T: Instance> embassy_usb_driver::ControlPipe for ControlPipe<'d, T> {
 pub(crate) fn vbus_pin<'d, T: Instance>(pin: Peri<'d, impl VbusPin<T>>) -> PeripheralPin<'d> {
     let psel = pin.psel();
     PeripheralPin::new(pin, psel, Drive::Low)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dvst(dvsq: u8) -> Sts0 {
+        Sts0 {
+            ctsq: 0,
+            valid: false,
+            dvsq,
+            vbsts: true,
+            brdy: false,
+            bemp: false,
+            ctrt: false,
+            dvst: true,
+            resm: false,
+            vbint: false,
+        }
+    }
+
+    #[test]
+    fn reset_then_address_before_poll_is_still_a_reset() {
+        // A bus reset (DVSQ 001) and the hardware-answered SET_ADDRESS (DVSQ 010) both land
+        // before the task polls: the reset must not be lost (it ends pending transfers).
+        let s = State::new();
+        latch(&s, &dvst(0b001));
+        latch(&s, &dvst(0b010));
+        assert_eq!(next_bus_change(&s), Some(BusChange::Reset));
+        assert_eq!(next_bus_change(&s), None);
+    }
+
+    #[test]
+    fn suspend_after_reset_reports_both() {
+        let s = State::new();
+        latch(&s, &dvst(0b001));
+        latch(&s, &dvst(0b101));
+        assert_eq!(next_bus_change(&s), Some(BusChange::Reset));
+        assert_eq!(next_bus_change(&s), Some(BusChange::Suspend));
+        assert_eq!(next_bus_change(&s), None);
+    }
+
+    #[test]
+    fn resume_with_a_state_change_is_not_lost() {
+        let s = State::new();
+        let mut r = dvst(0b010);
+        r.resm = true;
+        latch(&s, &r);
+        assert_eq!(next_bus_change(&s), Some(BusChange::Resume));
+        assert_eq!(next_bus_change(&s), None);
+    }
 }

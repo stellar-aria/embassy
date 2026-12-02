@@ -21,6 +21,20 @@ async fn main(_spawner: Spawner) {
     defmt::assert_eq!(pac::SYSC.usbckdivcr().read().0, 0b0111, "USBCKDIVCR");
     defmt::assert_eq!(pac::MSTP.mstpcrb().read().0 & (1 << 11), 0, "USBFS module-stopped");
     defmt::assert_ne!(pac::USBFS.syscfg().read().0 & (1 << 10), 0, "SCKE");
+    // With USBHS running, starting USBFS again (USBCLK already right) must leave USBHS alone: the
+    // USBCLK switch module-stops both, so it may only run when the clock actually changes.
+    const B11: u32 = 1 << 11;
+    const B12: u32 = 1 << 12;
+    pac::MSTP.mstpcrb().modify(|v| v.0 &= !B12);
+    while pac::MSTP.mstpcrb().read().0 & B12 != 0 {}
+    embassy_ra::usb::__test_usbfs_clock_on();
+    defmt::assert_eq!(
+        pac::MSTP.mstpcrb().read().0 & B12,
+        0,
+        "USBHS module-stopped by a USBFS start"
+    );
+    defmt::assert_eq!(pac::MSTP.mstpcrb().read().0 & B11, 0, "USBFS module-stopped");
+    pac::MSTP.mstpcrb().modify(|v| v.0 |= B12);
     embassy_ra::usb::__test_usbfs_clock_off();
     defmt::assert_ne!(pac::MSTP.mstpcrb().read().0 & (1 << 11), 0, "USBFS still running");
     embassy_ra_tests::pass()

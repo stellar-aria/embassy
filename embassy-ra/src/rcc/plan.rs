@@ -406,6 +406,8 @@ pub struct Clocks {
     pub pll2p: Hertz,
     pub pll2q: Hertz,
     pub pll2r: Hertz,
+    /// The main oscillator; 0 when it's off.
+    pub mosc: Hertz,
 }
 
 /// Why a [`Config`] was rejected.
@@ -598,6 +600,7 @@ pub fn plan(config: &Config) -> Result<Clocks, ConfigError> {
         pll2p: pll2[0],
         pll2q: pll2[1],
         pll2r: pll2[2],
+        mosc: config.mosc.unwrap_or(Hertz(0)),
     };
 
     if config.voltage == VoltageScale::Vscr2 && clocks.cpu0.0 > CPU0_MAX_VSCR2 {
@@ -788,7 +791,7 @@ mod tests {
 
     #[test]
     fn pll_q_r_dividers_encode() {
-        // PLLCCR2.PLODIVQ/R (9.2.x): divisor - 1 for 2..9, and 9 for 1.5.
+        // PLLCCR2.PLODIVQ/R (9.2.7): divisor - 1 for 2..9, and 9 for 1.5.
         assert_eq!(PllQrDiv::Div1_5.bits(), 9);
         assert_eq!(PllQrDiv::Div5.bits(), 4);
         assert_eq!(PllQrDiv::Div9.bits(), 8);

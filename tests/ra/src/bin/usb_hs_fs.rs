@@ -27,6 +27,17 @@ async fn main(_spawner: Spawner) {
         c.high_speed = false;
         c
     });
-    embassy_ra_tests::usb_echo::run(driver, 0xCAFF, "usb_hs", 64, 8).await;
+    embassy_ra_tests::usb_echo::run(
+        driver,
+        embassy_ra_tests::usb_echo::Options {
+            pid: 0xCAFF,
+            product: "usb_hs",
+            bulk_mps: 64,
+            int_mps: 8,
+            ep0_mps: 64,
+            iso_mps: 512,
+        },
+    )
+    .await;
     embassy_ra_tests::pass()
 }
