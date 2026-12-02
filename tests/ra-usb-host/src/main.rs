@@ -45,7 +45,7 @@ fn set(name: &str) -> Result<Set> {
             echo_lens: &[0, 1, 511, 512, 513, 1024, 4095, 4096, 65536],
             throughput_bytes: 16 << 20,
             chunk: 65536,
-            min_mbps: 3.0,
+            min_mbps: 9.1,
         },
         "usb_hs_fs" => Set {
             pid: 0xCAFF,

@@ -122,6 +122,6 @@ impl<'d> Driver<'d, USBFS> {
             PeripheralPin::new(dp, PSEL_USB, Drive::Low),
             PeripheralPin::new(dm, PSEL_USB, Drive::Low),
         ];
-        Self::new_inner(peri, irq, vbus, pins, Speed::Full)
+        Self::new_inner(peri, irq, vbus, Some(pins), Speed::Full)
     }
 }

@@ -6,9 +6,11 @@
 
 mod driver;
 mod fs;
+mod hs;
 pub(crate) mod pipes;
 
 pub use driver::{Bus, ControlPipe, Driver, Endpoint, In, InterruptHandler, Out};
+pub use hs::{HsConfig, hs_speed};
 pub use pipes::Speed;
 
 use crate::time::Hertz;

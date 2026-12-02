@@ -103,10 +103,6 @@ impl Regs {
     pub(crate) fn modify(self, off: usize, f: impl FnOnce(u16) -> u16) {
         self.write(off, f(self.read(off)))
     }
-    pub(crate) fn read8(self, off: usize) -> u8 {
-        // Safety: a byte lane of a FIFO port.
-        unsafe { ((self.0 + off) as *const u8).read_volatile() }
-    }
     pub(crate) fn write8(self, off: usize, v: u8) {
         // Safety: as above.
         unsafe { ((self.0 + off) as *mut u8).write_volatile(v) }
@@ -230,7 +226,7 @@ pub struct Driver<'d, T: Instance> {
     plans: [Option<PipePlan>; 10],
     cap: Speed,
     vbus: Option<PeripheralPin<'d>>,
-    pins: [PeripheralPin<'d>; 2],
+    pins: Option<[PeripheralPin<'d>; 2]>,
     _p: PhantomData<&'d T>,
 }
 
@@ -239,7 +235,7 @@ impl<'d, T: Instance> Driver<'d, T> {
         _peri: Peri<'d, T>,
         _irq: impl Binding<I, InterruptHandler<T>> + 'd,
         vbus: Option<PeripheralPin<'d>>,
-        pins: [PeripheralPin<'d>; 2],
+        pins: Option<[PeripheralPin<'d>; 2]>,
         cap: Speed,
     ) -> Self {
         crate::claim::claim_or_panic(crate::claim::Resource::Peripheral(T::INDEX));
@@ -352,7 +348,7 @@ pub struct Bus<'d, T: Instance> {
     plans: [Option<PipePlan>; 10],
     cap: Speed,
     vbus: Option<PeripheralPin<'d>>,
-    _pins: [PeripheralPin<'d>; 2],
+    _pins: Option<[PeripheralPin<'d>; 2]>,
     power_reported: bool,
     _p: PhantomData<&'d T>,
 }
