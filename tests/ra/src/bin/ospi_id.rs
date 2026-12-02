@@ -66,7 +66,7 @@ async fn main(_spawner: Spawner) {
     ospi.command(&s1(0x04, None, 0)).unwrap();
     defmt::assert_eq!(status(&mut ospi) & 0b10, 0, "WEL after WRDI");
 
-    ospi.send_reset_pattern();
+    ospi.send_reset_pattern().unwrap();
     let mut id = [0u8; 3];
     ospi.read(&s1(0x9F, None, 0), &mut id).unwrap();
     defmt::assert_eq!(id, [0xC2, 0x86, 0x3A], "after the reset pattern");

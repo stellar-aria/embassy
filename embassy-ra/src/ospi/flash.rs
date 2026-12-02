@@ -35,6 +35,8 @@ pub enum Op {
     Reset,
     /// Read a register holding program/erase failure flags, if the status register doesn't.
     ReadError,
+    /// Read a volatile configuration register by address (for [`FlashDevice::check_config`]).
+    ReadRegister,
 }
 
 /// A decoded status byte.
@@ -76,6 +78,15 @@ pub trait FlashDevice {
     const T_CKDQS_NS: u32;
     /// The status bits that read 1 while the device is busy (or stuck on an error).
     const BUSY_MASK: u8 = 0x01;
+    /// The longest a device takes to answer again after a reset, interrupted operations included.
+    const T_RESET_MAX_US: u32;
+
+    /// Check the device's configuration is one the profile supports, reading registers through
+    /// `read` (register address → value). Called once in 1S after the setup.
+    fn check_config(read: &mut dyn FnMut(u32) -> Result<u8, Error>) -> Result<(), Error> {
+        let _ = read;
+        Ok(())
+    }
 
     /// The command for `op` in `p` (an address field holds 0 for the driver to fill), or `None` if
     /// the device has no such command.
@@ -130,6 +141,9 @@ impl FlashDevice for Mx25lw51245g {
     const ERROR_MASK: u8 = 0x60;
     /// tQSV, clock transient to DQS valid (AC characteristics).
     const T_CKDQS_NS: u32 = 9;
+    /// tREADY2 (Table 15): up to 100 ms after a reset that interrupts a chip erase (12 ms for a
+    /// 4 KB erase, 40 ms for a register write).
+    const T_RESET_MAX_US: u32 = 100_000;
 
     fn cmd(op: Op, p: Protocol) -> Option<Command> {
         Some(match (op, p) {
@@ -151,7 +165,7 @@ impl FlashDevice for Mx25lw51245g {
             (Op::ResetEnable, Protocol::D8) => d8(0x6699, false, 0),
             (Op::Reset, Protocol::D8) => d8(0x9966, false, 0),
             (Op::ReadError, Protocol::D8) => d8(0x2BD4, true, 4),
-            (Op::ClearErrors, _) => return None,
+            (Op::ClearErrors | Op::ReadRegister, _) => return None,
         })
     }
 
@@ -202,10 +216,14 @@ impl FlashDevice for S28hl512t {
     const PAGE: u32 = 256;
     const ERASE_SIZE: u32 = 256 << 10;
     const T_PROGRAM_MAX_US: u32 = 2_175;
-    const T_ERASE_MAX_US: u32 = 2_677_000;
+    /// tSE 256 KB, with Endurance Flex on (5869 ms; 2677 ms off, Table 89): the profile doesn't
+    /// check EFX, so it allows for it.
+    const T_ERASE_MAX_US: u32 = 5_869_000;
     const T_ERASE_SMALL_MAX_US: u32 = 335_000;
     /// tCKDS ≤ 7.25 ns (HL-T, Table 89), rounded up.
     const T_CKDQS_NS: u32 = 8;
+    /// tRH (RESET# low to CS# low) 450 µs, tSR 83 µs (Table 89), with margin.
+    const T_RESET_MAX_US: u32 = 1_000;
 
     fn cmd(op: Op, p: Protocol) -> Option<Command> {
         Some(match (op, p) {
@@ -230,6 +248,10 @@ impl FlashDevice for S28hl512t {
             (Op::ClearErrors, Protocol::D8) => d8(0x8282, false, 0),
             (Op::ResetEnable, Protocol::D8) => d8(0x6666, false, 0),
             (Op::Reset, Protocol::D8) => d8(0x9999, false, 0),
+            // RDARG (65h) of a volatile register: VRGLAT latency, 0 in SPI at its default, 5 in
+            // 8D once enter_d8 sets VRGLAT = 10 (Table 57).
+            (Op::ReadRegister, Protocol::S1) => s1(0x65, true, 0),
+            (Op::ReadRegister, Protocol::D8) => d8(0x6565, true, 5),
             (Op::ReadError, _) => return None,
         })
     }
@@ -284,6 +306,21 @@ impl FlashDevice for S28hl512t {
             },
         ];
         &S
+    }
+
+    fn check_config(read: &mut dyn FnMut(u32) -> Result<u8, Error>) -> Result<(), Error> {
+        // The erase map assumes the factory layout: hybrid with the 4 KB sectors grouped at the
+        // bottom (CFR1V SP4KBS bit 6 = 0, TB4KBS bit 2 = 0; CFR3V UNHYSA bit 3 = 0; Tables 51, 52,
+        // 56). In the uniform layout the device ignores 21h and an "erase" would erase nothing.
+        let cfr1 = read(0x0080_0002)?;
+        if cfr1 & 0x44 != 0 {
+            return Err(Error::Configuration(cfr1));
+        }
+        let cfr3 = read(0x0080_0004)?;
+        if cfr3 & 0x08 != 0 {
+            return Err(Error::Configuration(cfr3));
+        }
+        Ok(())
     }
 
     fn erase_span(addr: u32) -> (Op, u32) {
@@ -373,25 +410,7 @@ impl<'d, D: FlashDevice> OspiFlash<'d, D> {
     /// debugger reset): the software reset goes out in 8D, then in 1S. A frame in the wrong
     /// protocol is no command to the device. Dropping an `OspiFlash` doesn't touch the device.
     pub fn new(mut ospi: Ospi<'d>, device: D) -> Result<Self, Error> {
-        if ospi.has_reset() {
-            ospi.reset_device();
-        } else {
-            for p in [Protocol::D8, Protocol::S1] {
-                ospi.set_protocol(p, D::T_CKDQS_NS);
-                for op in [Op::ResetEnable, Op::Reset] {
-                    if let Some(c) = D::cmd(op, p) {
-                        // A DS timeout is what an 8D read of a 1S device gets; these are no reads.
-                        ospi.command(&c)?;
-                    }
-                }
-            }
-            delay_us(ospi.config.reset_recovery_us);
-        }
-        let mut id = [0u8; 3];
-        ospi.read(&D::cmd(Op::ReadId, Protocol::S1).expect("profile has ReadId"), &mut id)?;
-        if id != D::ID {
-            return Err(Error::WrongId(id));
-        }
+        reset_to_s1::<D>(&mut ospi, None)?;
         let mut f = Self {
             ospi,
             protocol: Protocol::S1,
@@ -399,11 +418,31 @@ impl<'d, D: FlashDevice> OspiFlash<'d, D> {
             dirty: None,
             _d: device,
         };
-        for s in D::setup_s1() {
-            f.step(s)?;
-        }
-        f.map();
+        f.finish_s1()?;
         Ok(f)
+    }
+
+    /// In 1S after a reset: the profile's setup, its configuration check, the map.
+    fn finish_s1(&mut self) -> Result<(), Error> {
+        for s in D::setup_s1() {
+            self.step(s)?;
+        }
+        if let Some(c) = D::cmd(Op::ReadRegister, Protocol::S1) {
+            let ospi = &mut self.ospi;
+            D::check_config(&mut |addr| {
+                let mut v = [0u8; 1];
+                ospi.read(
+                    &Command {
+                        addr: Some((addr, 4)),
+                        ..c
+                    },
+                    &mut v,
+                )?;
+                Ok(v[0])
+            })?;
+        }
+        self.map();
+        Ok(())
     }
 
     fn step(&mut self, s: &Step) -> Result<(), Error> {
@@ -446,19 +485,45 @@ impl<'d, D: FlashDevice> OspiFlash<'d, D> {
         if self.protocol == Protocol::D8 {
             return Ok(());
         }
-        for s in D::enter_d8() {
-            self.step(s)?;
+        // A dropped erase still running would ignore the switch (and a reset would abort it).
+        self.settle()?;
+        let present = self.pattern_present(cal.pattern_offset)?;
+        // Nothing mapped or in flight while the device changes protocol: a frame after the switch
+        // would go out in the old one.
+        self.ospi.stop();
+        let steps = D::enter_d8().iter().try_for_each(|s| self.step(s));
+        if let Err(e) = steps {
+            // Part-way through the switch: the device is still in 1S, with volatile settings
+            // that may be changed; a reset puts them back.
+            reset_to_s1::<D>(&mut self.ospi, Some(Protocol::S1))?;
+            self.finish_s1()?;
+            return Err(e);
         }
         self.ospi.set_protocol(Protocol::D8, D::T_CKDQS_NS);
         self.protocol = Protocol::D8;
-        let r = self.d8_bring_up(cal);
+        let r = self.d8_bring_up(cal, present);
         if r.is_err() {
             let _ = self.exit_d8();
         }
         r
     }
 
-    fn d8_bring_up(&mut self, cal: Calibration) -> Result<(), Error> {
+    /// Whether the calibration pattern is at `offset`, read in 1S (as written in 8D it may read
+    /// with its byte pairs swapped, MX25LW51245G 10-14).
+    fn pattern_present(&mut self, offset: u32) -> Result<bool, Error> {
+        let mut got = [0u8; 16];
+        let mut c = self.cmd(Op::Read);
+        for (i, half) in got.chunks_exact_mut(8).enumerate() {
+            c.addr = Some((offset + 8 * i as u32, 4));
+            self.ospi.read(&c, half)?;
+        }
+        let swapped: [u8; 16] = core::array::from_fn(|i| PATTERN[i ^ 1]);
+        Ok(got == PATTERN || got == swapped)
+    }
+
+    fn d8_bring_up(&mut self, cal: Calibration, present: bool) -> Result<(), Error> {
+        // In 8D the MX returns RDID's data in STR (8-2 note 6), so only the first byte compares
+        // reliably whatever the part; the 1S ID was checked in `new`.
         let mut id = [0u8; 4];
         let c = self.cmd(Op::ReadId);
         self.ospi.read(&c, &mut id)?;
@@ -466,8 +531,12 @@ impl<'d, D: FlashDevice> OspiFlash<'d, D> {
             return Err(Error::WrongId([id[0], id[1], id[2]]));
         }
         let read = self.cmd(Op::Read);
-        if self.ospi.calibrate(&read, cal.pattern_offset, &PATTERN).is_err() {
-            // The pattern isn't there (or reads wrong): put it there in 8D, and calibrate again.
+        if let Err(e) = self.ospi.calibrate(&read, cal.pattern_offset, &PATTERN) {
+            if present {
+                // The pattern is there and still no delay works: report it, erase nothing.
+                return Err(e);
+            }
+            // No pattern yet: put it there in 8D (its erase unit is the caller's), then calibrate.
             self.map();
             let unit = cal.pattern_offset / D::ERASE_SIZE * D::ERASE_SIZE;
             self.erase(unit, unit + D::ERASE_SIZE)?;
@@ -479,24 +548,13 @@ impl<'d, D: FlashDevice> OspiFlash<'d, D> {
     }
 
     /// Back to 1S-1S-1S: OM_RESET if the OSPI has the pin, else the profile's software reset in
-    /// 8D; then the controller at `Config::max_sclk_s1`, the 1S setup, and the map.
+    /// 8D; the device given time to answer; then the controller at `Config::max_sclk_s1`, the 1S
+    /// setup, and the map. Waits for a dropped program or erase first.
     pub fn exit_d8(&mut self) -> Result<(), Error> {
-        if self.ospi.has_reset() {
-            self.ospi.reset_device();
-        } else if self.protocol == Protocol::D8 {
-            for op in [Op::ResetEnable, Op::Reset] {
-                let c = self.cmd(op);
-                self.ospi.command(&c)?;
-            }
-            delay_us(self.ospi.config.reset_recovery_us);
-        }
-        self.ospi.set_protocol(Protocol::S1, D::T_CKDQS_NS);
+        self.settle()?;
+        reset_to_s1::<D>(&mut self.ospi, Some(self.protocol))?;
         self.protocol = Protocol::S1;
-        for s in D::setup_s1() {
-            self.step(s)?;
-        }
-        self.map();
-        Ok(())
+        self.finish_s1()
     }
 
     /// The bus address of device `offset` in the memory map, for reading and executing in place
@@ -512,7 +570,9 @@ impl<'d, D: FlashDevice> OspiFlash<'d, D> {
         self.ospi.map_base() + offset
     }
 
-    /// The device's bytes through the memory map (borrowed: nothing programs meanwhile).
+    /// The device's bytes through the memory map (borrowed: nothing programs meanwhile). Unlike
+    /// `read`, this doesn't wait for a dropped async program or erase to finish, and prefetch stays
+    /// on (44.5.2 asks for it off when reading the area's last 128 bytes; `read` does that).
     pub fn mapped(&self) -> &[u8] {
         // Safety: the device's map window, mapped for reads, D::SIZE bytes; the borrow of self
         // keeps programs and erases (which take &mut self) out while the slice lives.
@@ -619,6 +679,48 @@ impl<'d, D: FlashDevice> OspiFlash<'d, D> {
     }
 }
 
+/// Reset the device into 1S-1S-1S and wait until it answers with `D::ID` (up to
+/// `D::T_RESET_MAX_US`). `from` is the protocol the device is in, if known: with no reset pin the
+/// software reset goes out in it (or in 8D and then 1S if unknown; a frame in the wrong protocol
+/// is no command to the device). The controller is stopped before the device changes protocol.
+fn reset_to_s1<D: FlashDevice>(ospi: &mut Ospi<'_>, from: Option<Protocol>) -> Result<(), Error> {
+    if ospi.has_reset() {
+        ospi.reset_device();
+    } else {
+        let protocols: &[Protocol] = match from {
+            Some(Protocol::S1) => &[Protocol::S1],
+            Some(Protocol::D8) => &[Protocol::D8],
+            None => &[Protocol::D8, Protocol::S1],
+        };
+        for &p in protocols {
+            // set_protocol stops the controller first (its drain read is in the protocol the
+            // controller and, by then, the device are in).
+            ospi.set_protocol(p, D::T_CKDQS_NS);
+            for op in [Op::ResetEnable, Op::Reset] {
+                if let Some(c) = D::cmd(op, p) {
+                    ospi.command(&c)?;
+                }
+            }
+        }
+        delay_us(ospi.config.reset_recovery_us);
+    }
+    ospi.set_protocol(Protocol::S1, D::T_CKDQS_NS);
+    let c = D::cmd(Op::ReadId, Protocol::S1).expect("profile has ReadId");
+    let mut id = [0u8; 3];
+    let mut waited = 0;
+    loop {
+        ospi.read(&c, &mut id)?;
+        if id == D::ID {
+            return Ok(());
+        }
+        if waited >= D::T_RESET_MAX_US {
+            return Err(Error::WrongId(id));
+        }
+        delay_us(100);
+        waited += 100;
+    }
+}
+
 impl<D: FlashDevice> ErrorType for OspiFlash<'_, D> {
     type Error = Error;
 }
@@ -629,7 +731,15 @@ impl<D: FlashDevice> ReadNorFlash for OspiFlash<'_, D> {
     fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), Error> {
         Self::check(offset, bytes.len(), 1)?;
         self.settle()?;
+        // No prefetch for reads into the device's last 128 bytes (44.5.2).
+        let near_end = offset as usize + bytes.len() > (D::SIZE - 128) as usize;
+        if near_end {
+            self.ospi.set_prefetch(false);
+        }
         bytes.copy_from_slice(&self.mapped()[offset as usize..][..bytes.len()]);
+        if near_end {
+            self.ospi.set_prefetch(true);
+        }
         Ok(())
     }
 
@@ -768,7 +878,8 @@ mod tests {
     use super::*;
     use crate::ospi::Protocol;
 
-    const OPS: [Op; 11] = [
+    const OPS: [Op; 12] = [
+        Op::ReadRegister,
         Op::ReadId,
         Op::ReadStatus,
         Op::WriteEnable,
@@ -791,6 +902,65 @@ mod tests {
             .collect();
         v.extend(D::setup_s1().iter().chain(D::enter_d8()).map(|s| s.cmd));
         v
+    }
+
+    #[test]
+    fn profiles_send_only_allowed_opcodes() {
+        // An allowlist per profile: anything else (a lock, OTP, password or non-volatile write
+        // command) can't go out. The volatile-only test below checks addresses for the writes.
+        let mx: &[u8] = &[0x9F, 0x05, 0x06, 0x0C, 0x12, 0x21, 0x66, 0x99, 0x2B, 0xEE, 0x72];
+        for c in all_commands::<Mx25lw51245g>() {
+            assert!(mx.contains(&((c.cmd >> 8) as u8)), "MX {c:?}");
+            if c.protocol == Protocol::D8 {
+                assert_eq!(
+                    c.cmd as u8,
+                    !(c.cmd >> 8) as u8,
+                    "MX 8D extension is the inverse: {c:?}"
+                );
+            }
+        }
+        let s28: &[u8] = &[
+            0x9F, 0x05, 0x06, 0x0B, 0x12, 0xDC, 0x21, 0x82, 0x66, 0x99, 0xB7, 0x65, 0xEE, 0x71,
+        ];
+        for c in all_commands::<S28hl512t>() {
+            assert!(s28.contains(&((c.cmd >> 8) as u8)), "S28 {c:?}");
+            if c.protocol == Protocol::D8 {
+                assert_eq!(c.cmd as u8, (c.cmd >> 8) as u8, "S28 8D sends the opcode twice: {c:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn s28_layout_checked() {
+        // Factory default: hybrid, 4 KB sectors at the bottom (CFR3V[3] = 0, CFR1V[6] = 0,
+        // CFR1V[2] = 0, Tables 51/52/56). Anything else changes the erase map: refused.
+        let regs = |cfr1: u8, cfr3: u8| {
+            move |a: u32| match a {
+                0x0080_0002 => Ok(cfr1),
+                0x0080_0004 => Ok(cfr3),
+                _ => panic!("unexpected register {a:#x}"),
+            }
+        };
+        assert_eq!(S28hl512t::check_config(&mut regs(0x00, 0x00)), Ok(()));
+        assert_eq!(
+            S28hl512t::check_config(&mut regs(0x00, 0x08)),
+            Err(Error::Configuration(0x08)),
+            "uniform"
+        );
+        assert_eq!(
+            S28hl512t::check_config(&mut regs(0x04, 0x00)),
+            Err(Error::Configuration(0x04)),
+            "4 KB at top"
+        );
+        assert_eq!(
+            S28hl512t::check_config(&mut regs(0x40, 0x00)),
+            Err(Error::Configuration(0x40)),
+            "split 4 KB"
+        );
+        assert_eq!(
+            Mx25lw51245g::check_config(&mut |_| panic!("MX reads no registers")),
+            Ok(())
+        );
     }
 
     #[test]

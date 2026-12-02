@@ -9,7 +9,7 @@
 use defmt_rtt as _;
 use embassy_executor::Spawner;
 use embassy_ra::ospi::flash::{Calibration, Mx25lw51245g, OspiFlash, S28hl512t};
-use embassy_ra::ospi::{Config, Error, Ospi};
+use embassy_ra::ospi::{Command, Config, Error, Ospi, Protocol};
 use embassy_ra::rcc;
 use embassy_ra::time::Hertz;
 use embassy_ra_tests::{ospi_range, ospi_region};
@@ -56,6 +56,15 @@ macro_rules! ospi {
 
 const CAL: u32 = 0x03FF_F000;
 
+const fn s1(cmd: u8, addr: Option<(u32, u8)>) -> Command {
+    Command {
+        protocol: Protocol::S1,
+        cmd: (cmd as u16) << 8,
+        addr,
+        latency: 0,
+    }
+}
+
 #[embassy_executor::main]
 async fn main(_spawner: Spawner) {
     let mut p = embassy_ra::init_primary(embassy_ra::Config::with_rcc(rcc::Config::pll_1ghz(Hertz::mhz(24))));
@@ -85,6 +94,34 @@ async fn main(_spawner: Spawner) {
         })
         .unwrap();
         drop(f);
+    }
+    // exit_d8 with no reset pin (in-band reset from 8D).
+    {
+        let mut f = OspiFlash::new(ospi!(p), Mx25lw51245g).unwrap();
+        f.enter_d8(Calibration {
+            pattern_offset: ospi_region(CAL),
+        })
+        .unwrap();
+        f.exit_d8().unwrap();
+        let mut m = [0u8; 16];
+        f.read(marker, &mut m).unwrap();
+        defmt::assert_eq!(m, [0xA5; 16], "1S after an in-band exit_d8");
+    }
+    // A part reset in the middle of an erase (a debugger reset, a panic) recovers for up to
+    // tREADY2 (12 ms for a 4 KB erase, MX Table 15): OspiFlash::new waits it out.
+    let victim = ospi_region(0x03F6_0000);
+    for with_reset in [true, false] {
+        {
+            let mut o = ospi!(p);
+            o.command(&s1(0x06, None)).unwrap();
+            o.command(&s1(0x21, Some((victim, 4)))).unwrap();
+        } // dropped mid-erase
+        let f = if with_reset {
+            OspiFlash::new(ospi!(p, reset), Mx25lw51245g)
+        } else {
+            OspiFlash::new(ospi!(p), Mx25lw51245g)
+        };
+        defmt::assert!(f.is_ok(), "new after an interrupted erase (reset pin: {})", with_reset);
     }
     // The wrong profile, on a part left in 8D, with the reset pin.
     match OspiFlash::new(ospi!(p, reset), S28hl512t) {

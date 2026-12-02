@@ -47,11 +47,16 @@ async fn main(_spawner: Spawner) {
     let s1_data: [u8; 32] = core::array::from_fn(|i| i as u8);
     flash.write(s1_at, &s1_data).unwrap();
 
+    // OSPI1 (MSTPB17) running: the OCTACLK divider change module-stops both units (9.2.45) and
+    // must put OSPI1 back.
+    pac::MSTP.mstpcrb().modify(|v| v.0 &= !(1 << 17));
     flash
         .enter_d8(Calibration {
             pattern_offset: ospi_region(0x03FF_F000),
         })
         .unwrap();
+    defmt::assert_eq!(pac::MSTP.mstpcrb().read().0 & (1 << 17), 0, "OSPI1 left module-stopped");
+    pac::MSTP.mstpcrb().modify(|v| v.0 |= 1 << 17);
     defmt::assert_eq!(flash.protocol(), Protocol::D8);
     defmt::assert_eq!(flash.sclk(), Hertz(83_333_333));
     let pass = pac::OSPI0_B.casttcs(1).read().0;

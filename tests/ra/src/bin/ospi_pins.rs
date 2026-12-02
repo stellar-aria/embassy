@@ -74,6 +74,11 @@ async fn main(_spawner: Spawner) {
         defmt::assert_eq!(cr, 0b0111, "OCTACKCR {:x}", cr);
         defmt::assert_eq!(pac::SYSC.octackdivcr().read().0, 0b0101);
         defmt::assert_eq!(pac::MSTP.mstpcrb().read().0 & (1 << 16), 0, "OSPI0 module-stopped");
+        // LIOCTL keeps OM_0_WP1 high (WPCS1, reset value 1) and OM_RESET released (44.2.2.13).
+        defmt::assert_eq!(pac::OSPI0_B.lioctl().read().0, 0x0003_0003, "LIOCTL");
+        // The AC timing conditions hold in 1S too: CSASTEX and OEASTEX (Table 62.64 notes 2, 3).
+        defmt::assert_ne!(pac::OSPI0_B.liocfgcs(1).read().0 & (1 << 20), 0, "CSASTEX");
+        defmt::assert_ne!(pac::OSPI0_B.comcfg().read().0 & (1 << 16), 0, "OEASTEX");
     }
     defmt::assert_eq!(PINS.map(|(port, pin, _)| pfs(port, pin)), before);
     defmt::assert_ne!(pac::MSTP.mstpcrb().read().0 & (1 << 16), 0, "OSPI0 still running");

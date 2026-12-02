@@ -81,11 +81,20 @@ async fn main(_spawner: Spawner) {
 
     for d8 in [false, true] {
         if d8 {
+            // Switching right after a dropped erase waits for the part (the erase completes).
+            let (a, b) = ospi_range(at, at + 0x1000);
+            NorFlash::write(&mut flash, at, &[0u8; 16]).await.unwrap();
+            {
+                let mut f = core::pin::pin!(NorFlash::erase(&mut flash, a, b));
+                defmt::assert!(poll_once(f.as_mut()).is_pending());
+            }
             flash
                 .enter_d8(Calibration {
                     pattern_offset: ospi_region(0x03FF_F000),
                 })
                 .unwrap();
+            flash.read(at, &mut buf[..16]).unwrap();
+            defmt::assert!(buf[..16].iter().all(|&x| x == 0xFF), "the erase finished before 8D");
         }
         erase_beside_ticker(&mut flash, at).await;
         flash.read(at, buf).unwrap();

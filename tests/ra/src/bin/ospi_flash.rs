@@ -70,6 +70,15 @@ async fn main(_spawner: Spawner) {
         "page-crossing via map"
     );
 
+    // The prefetch path's 8-byte line buffer (44.3.3.5 note 3) must not keep old data across an
+    // erase: the same 8 bytes read uncached (D-cache off) before and after.
+    let line = |f: &OspiFlash<'_, Mx25lw51245g>| unsafe { (f.map_addr(off) as *const u64).read_volatile() };
+    defmt::assert_eq!(line(&flash), u64::from_le_bytes(big[..8].try_into().unwrap()));
+    let (e0, e1) = ospi_range(base, base + 0x1000);
+    flash.erase(e0, e1).unwrap();
+    defmt::assert_eq!(line(&flash), u64::MAX, "line buffer after erase");
+    flash.write(base, &page).unwrap();
+    flash.write(off, &big).unwrap();
     let kind = |r: Result<(), embassy_ra::ospi::Error>| r.unwrap_err().kind();
     defmt::assert!(kind(flash.write(base + 8, &page[..16])) == NorFlashErrorKind::NotAligned);
     defmt::assert!(kind(flash.write(base + 0x800, &page[..24])) == NorFlashErrorKind::NotAligned);

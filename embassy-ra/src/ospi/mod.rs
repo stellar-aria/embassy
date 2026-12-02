@@ -84,9 +84,22 @@ pub struct Config {
     pub max_sclk_d8: Hertz,
     /// Cycles CS stays high between frames (LIOCFGCSn.CSMIN + 1), from the device's tSHSL.
     pub cs_idle_cycles: u8,
-    /// OM_RESET low time and the recovery after it, in µs.
+    /// OM_RESET low time and the recovery after it, in µs (a flash profile may wait longer for
+    /// the device to answer, see `FlashDevice::T_RESET_MAX_US`).
     pub reset_low_us: u32,
     pub reset_recovery_us: u32,
+    /// The OSPI pins' supply (VCC2) is 1.62–2.0 V rather than ≥ 2.7 V: SDR without DQS is limited to
+    /// 50 MHz and the DDR sampling margin is 12.5 ns instead of 8.5 ns (Table 62.64).
+    pub vcc2_1v8: bool,
+}
+
+/// The fastest 1S SCLK for `c`: `max_sclk_s1`, at most 50 MHz with VCC2 at 1.8 V (Table 62.64).
+pub(crate) fn sdr_limit(c: &Config) -> Hertz {
+    if c.vcc2_1v8 {
+        Hertz(c.max_sclk_s1.0.min(50_000_000))
+    } else {
+        c.max_sclk_s1
+    }
 }
 
 impl Default for Config {
@@ -97,6 +110,7 @@ impl Default for Config {
             cs_idle_cycles: 8,
             reset_low_us: 10,
             reset_recovery_us: 450,
+            vcc2_1v8: false,
         }
     }
 }
@@ -129,14 +143,16 @@ pub struct Command {
 pub enum Error {
     /// A command, status poll or reset didn't finish in time.
     Timeout,
-    /// The device didn't toggle DQS during a read (INTS.DSTOCSn, Table 44.8).
+    /// The device didn't toggle DQS during a read (INTS.DSTOCSn). Table 44.8 calls this fatal
+    /// outside calibration (reset the master and the device): drop the flash and take it again
+    /// with `OspiFlash::new`, which resets the device.
     DsTimeout,
     /// DS calibration found no working delay.
     Calibration,
     /// The device reported a program or erase error (its status byte).
     Device(u8),
-    /// The bus returned an error (INTS.BUSERRCH0).
-    Bus,
+    /// The device's configuration isn't the one the profile supports (the register value).
+    Configuration(u8),
     /// The device's ID isn't the profile's.
     WrongId([u8; 3]),
     /// An offset or length isn't a multiple of the write or erase size.
@@ -147,6 +163,11 @@ pub enum Error {
 
 /// CDTBUFn (44.2.2.7) for `c` with `data_len` bytes, a read if `read`.
 pub(crate) fn cdtbuf(c: &Command, data_len: u8, read: bool) -> u32 {
+    assert!(
+        c.addr.is_none_or(|(_, n)| (1..=4).contains(&n)),
+        "embassy-ra: an OSPI address is 1 to 4 bytes"
+    );
+    assert!(c.latency <= 31, "embassy-ra: OSPI latency is 0 to 31 cycles");
     let cmdsize = match c.protocol {
         Protocol::S1 => 1,
         Protocol::D8 => 2,
@@ -176,8 +197,8 @@ const CDCTL0_TRREQ: u32 = 1 << 0;
 const INT_CMDCMP: u32 = 1 << 0;
 const INT_PATCMP: u32 = 1 << 1;
 const INT_DSTOCS0: u32 = 1 << 4;
-const INT_BUSERR: u32 = 1 << 20;
-const LIOCTL_FIXED: u32 = (1 << 0) | (1 << 17);
+// LIOCTL: bits 0 and 17 written 1; WPCS1 (bit 1, reset 1) keeps OM_0_WP1 high (not protecting).
+const LIOCTL_FIXED: u32 = (1 << 0) | (1 << 1) | (1 << 17);
 const LIOCTL_RSTCS0: u32 = 1 << 16;
 // BMCFGCH0 (44.2.1.3): MWRCOMB 7, MWRSIZE 15:8 (0x0F = 64 B), PREEN 16. BMCTL1 (44.2.2.2):
 // MWRPUSHCH0 8, PBUFCLRCH0 10. COMSTT (44.2.3.1): MEMACCCH0 0, WRBUFNECH0 6.
@@ -188,6 +209,9 @@ const BMCTL1_MWRPUSH: u32 = 1 << 8;
 const BMCTL1_PBUFCLR: u32 = 1 << 10;
 const COMSTT_MEMACC: u32 = 1 << 0;
 const COMSTT_WRBUFNE: u32 = 1 << 6;
+// (44.2.3.1 calls MEMACCCH0 and WRBUFNECH0 valid inside the stop flows 44.3.7.2/44.3.7.6; the
+// driver also polls them after a write push and before a prefetch clear, where they read as
+// expected on the RA8M2.)
 
 /// Polls before a manual command or pattern counts as stuck (well over a frame at 5 MHz).
 const POLLS: u32 = 1_000_000;
@@ -394,8 +418,8 @@ impl<'d> Ospi<'d> {
             pll1q.0 != 0,
             "embassy-ra: OSPI takes OCTACLK from PLL1Q, and PLL1 is off"
         );
-        let (div, sclk_hz) = sclk_plan(pll1q, config.max_sclk_s1)
-            .unwrap_or_else(|| panic!("embassy-ra: no OSPI clock at or below {} Hz", config.max_sclk_s1.0));
+        let (div, sclk_hz) = sclk_plan(pll1q, sdr_limit(&config))
+            .unwrap_or_else(|| panic!("embassy-ra: no OSPI clock at or below {} Hz", sdr_limit(&config).0));
         crate::claim::claim_or_panic(crate::claim::Resource::Peripheral(crate::peripheral_index::OSPI0_B));
         let cs_n = cs.number();
         let (sclk_psel, cs_psel, dqs_psel) = (sclk.psel(), cs.psel(), dqs.psel());
@@ -474,6 +498,17 @@ impl<'d> Ospi<'d> {
         r.bmctl0().write_value(pac::ospi::regs::Bmctl0(0b11 << (2 * cs)));
     }
 
+    /// Turn the map's prefetch on or off (BMCFGCH0.PREEN), with the map stopped around the change
+    /// (configuration registers change only after a communication stop, 44.3.7.2).
+    pub(crate) fn set_prefetch(&mut self, on: bool) {
+        let r = pac::OSPI0_B;
+        let acc = r.bmctl0().read().0;
+        self.map_stop();
+        r.bmcfgch(0)
+            .modify(|v| v.0 = if on { v.0 | BMCFG_PREEN } else { v.0 & !BMCFG_PREEN });
+        r.bmctl0().write_value(pac::ospi::regs::Bmctl0(acc));
+    }
+
     /// The memory-mapping stop flow (44.3.7.6): a last read to drain the channel if the map is
     /// on, then no access, then nothing in flight or buffered.
     pub(crate) fn map_stop(&mut self) {
@@ -496,9 +531,13 @@ impl<'d> Ospi<'d> {
         let addr = (self.map_base() + offset) as usize;
         let store = || {
             for (i, w) in data.chunks_exact(8).enumerate() {
-                let v = u64::from_le_bytes(w.try_into().unwrap());
-                // Safety: inside the device's map window, mapped for writes.
-                unsafe { ((addr + 8 * i) as *mut u64).write_volatile(v) };
+                let (lo, hi) = (
+                    u32::from_le_bytes(w[..4].try_into().unwrap()),
+                    u32::from_le_bytes(w[4..].try_into().unwrap()),
+                );
+                // One 64-bit store (write combination takes only 64-bit writes, 44.2.1.3 note 1).
+                // Safety: inside the device's map window, mapped for writes, 8-byte aligned.
+                unsafe { store64(addr + 8 * i, lo, hi) };
             }
             cortex_m::asm::dsb();
         };
@@ -518,7 +557,9 @@ impl<'d> Ospi<'d> {
     /// the new contents.
     pub(crate) fn map_changed(&mut self, offset: u32, len: u32) {
         let r = pac::OSPI0_B;
-        let _ = poll(|| r.comstt().read().0 & COMSTT_MEMACC == 0);
+        // PBUFCLRCH0 only with no memory access in progress (44.2.2.2).
+        poll(|| r.comstt().read().0 & COMSTT_MEMACC == 0)
+            .unwrap_or_else(|_| panic!("embassy-ra: OSPI memory access didn't finish"));
         r.bmctl1().write_value(pac::ospi::regs::Bmctl1(BMCTL1_PBUFCLR));
         let addr = (self.map_base() + offset) as usize;
         if crate::dma::dcache_on() {
@@ -529,14 +570,32 @@ impl<'d> Ospi<'d> {
         }
     }
 
+    /// The communication-stop flow (44.3.7.2, Fig 44.23): the map drained and off, calibration
+    /// off (CAEN = 0), no manual or periodic command (TRREQ = 0), OSPI interrupts masked. Needed
+    /// before configuration changes, protocol switches, resets and patterns. The drain read is a
+    /// frame in the controller's protocol: stop before changing the device's protocol, not after.
+    pub(crate) fn stop(&mut self) {
+        let r = pac::OSPI0_B;
+        self.map_stop();
+        let cs = self.cs as usize;
+        if r.ccctl0cs(cs).read().0 & CCCTL0_CAEN != 0 {
+            r.ccctl0cs(cs).write_value(pac::ospi::regs::Ccctl0cs(0));
+        }
+        poll(|| r.ccctl0cs(cs).read().0 & CCCTL0_CAEN == 0)
+            .unwrap_or_else(|_| panic!("embassy-ra: OSPI calibration didn't stop"));
+        stop_poll();
+        poll(|| r.cdctl0().read().0 & CDCTL0_TRREQ == 0)
+            .unwrap_or_else(|_| panic!("embassy-ra: OSPI command didn't stop"));
+    }
+
     /// Switch the controller to `protocol` (the device must already be in it): communication stop,
     /// SCLK for the protocol's limit, PRTMD and the frame format, and for 8D the DDR sampling window
     /// for a device whose clock-to-DQS delay is `t_ckdqs_ns` with the output-enable and CS-assert
     /// extensions the AC timing assumes (Table 62.64 conditions). The map is left off.
     pub(crate) fn set_protocol(&mut self, protocol: Protocol, t_ckdqs_ns: u32) {
-        self.map_stop();
+        self.stop();
         let max = match protocol {
-            Protocol::S1 => self.config.max_sclk_s1,
+            Protocol::S1 => sdr_limit(&self.config),
             Protocol::D8 => self.config.max_sclk_d8,
         };
         let (div, sclk) =
@@ -545,7 +604,7 @@ impl<'d> Ospi<'d> {
         self.sclk = sclk;
         let smpex = match protocol {
             Protocol::S1 => 0,
-            Protocol::D8 => ddrsmpex(sclk, t_ckdqs_ns, true),
+            Protocol::D8 => ddrsmpex(sclk, t_ckdqs_ns, !self.config.vcc2_1v8),
         };
         configure(self.cs, protocol, &self.config, smpex);
     }
@@ -555,7 +614,7 @@ impl<'d> Ospi<'d> {
     /// is set to the middle of the longest passing run and the pass bitmap returned. The map is
     /// left off.
     pub(crate) fn calibrate(&mut self, read: &Command, offset: u32, pattern: &[u8; 16]) -> Result<u32, Error> {
-        self.map_stop();
+        self.stop();
         let r = pac::OSPI0_B;
         let cs = self.cs as usize;
         r.ccctl0cs(cs).write_value(pac::ospi::regs::Ccctl0cs(0));
@@ -581,9 +640,9 @@ impl<'d> Ospi<'d> {
         r.ccctl0cs(cs)
             .write_value(pac::ospi::regs::Ccctl0cs(CCCTL0_CAEN | CCCTL0_CANOWR | 31 << 24));
         let done = poll(|| r.ints().read().0 & (ok | fail) != 0);
-        // Clearing CAEN lets the running sequence finish (44.2.2.14): give it a moment.
+        // Clearing CAEN lets the running sequence finish; CAEN reads 0 once it has (44.2.2.14).
         r.ccctl0cs(cs).write_value(pac::ospi::regs::Ccctl0cs(0));
-        delay_us(100);
+        poll(|| r.ccctl0cs(cs).read().0 & CCCTL0_CAEN == 0)?;
         let ints = r.ints().read().0;
         // A DS timeout during calibration only needs clearing (Table 44.8).
         r.intc()
@@ -647,6 +706,9 @@ impl<'d> Ospi<'d> {
             } else if ints & INT_CMDCMP != 0 {
                 core::task::Poll::Ready(PollEnd::Matched)
             } else {
+                // The handler masks the source; enable it again (it's level: a flag set meanwhile
+                // fires at once).
+                r.inte().write_value(pac::ospi::regs::Inte(INT_CMDCMP | INT_PERTO));
                 core::task::Poll::Pending
             }
         })
@@ -686,7 +748,7 @@ impl<'d> Ospi<'d> {
         let r = pac::OSPI0_B;
         poll(|| r.cdctl0().read().0 & CDCTL0_TRREQ == 0)?;
         r.intc()
-            .write_value(pac::ospi::regs::Intc(INT_CMDCMP | self.ds_timeout_bit() | INT_BUSERR));
+            .write_value(pac::ospi::regs::Intc(INT_CMDCMP | self.ds_timeout_bit()));
         r.cdtbuf(0)
             .write_value(pac::ospi::regs::Cdtbuf(cdtbuf(c, data.len() as u8, read)));
         r.cdabuf(0)
@@ -711,10 +773,6 @@ impl<'d> Ospi<'d> {
             r.intc().write_value(pac::ospi::regs::Intc(self.ds_timeout_bit()));
             return Err(Error::DsTimeout);
         }
-        if ints & INT_BUSERR != 0 {
-            r.intc().write_value(pac::ospi::regs::Intc(INT_BUSERR));
-            return Err(Error::Bus);
-        }
         if read {
             let mut b = [0u8; 8];
             b[..4].copy_from_slice(&r.cdd0buf(0).read().0.to_le_bytes());
@@ -737,7 +795,7 @@ impl<'d> Ospi<'d> {
         );
         // Nothing may be in flight or mapped across the reset: the device comes back in 1S, which
         // a read in another protocol would turn into a bus error.
-        self.map_stop();
+        self.stop();
         let r = pac::OSPI0_B;
         r.lioctl().write_value(pac::ospi::regs::Lioctl(LIOCTL_FIXED));
         delay_us(self.config.reset_low_us);
@@ -749,17 +807,19 @@ impl<'d> Ospi<'d> {
     /// The JEDEC reset signalling (44.3.4.2, LPCTL1.PATREQ = 01): CS toggled four times with SIO0
     /// alternating, each phase 128 cycles (over 500 ns whichever OSPI clock the width counts), then
     /// the reset recovery time.
-    pub fn send_reset_pattern(&mut self) {
+    pub fn send_reset_pattern(&mut self) -> Result<(), Error> {
+        // Patterns need the communication stopped first (Fig 44.29).
+        self.stop();
         let r = pac::OSPI0_B;
         // PATREQ 1:0 = 01, CSSEL 3, RSTREP 5:4 = 0 (4 toggles), RSTWID 10:8 = 6 (2^7 cycles),
         // RSTSU 14:12 = 3 (4 cycles).
         r.intc().write_value(pac::ospi::regs::Intc(INT_PATCMP));
         r.lpctl1()
             .write_value(pac::ospi::regs::Lpctl1(0b01 | (self.cs as u32) << 3 | 6 << 8 | 3 << 12));
-        poll(|| r.ints().read().0 & INT_PATCMP != 0)
-            .unwrap_or_else(|_| panic!("embassy-ra: OSPI reset pattern timed out"));
+        poll(|| r.ints().read().0 & INT_PATCMP != 0)?;
         r.intc().write_value(pac::ospi::regs::Intc(INT_PATCMP));
         delay_us(self.config.reset_recovery_us);
+        Ok(())
     }
 }
 
@@ -772,18 +832,15 @@ fn configure(cs: u8, protocol: Protocol, config: &Config, ddrsmpex: u8) {
         Protocol::D8 => (0x3FF, 0b01),
     };
     let csmin = (config.cs_idle_cycles.clamp(1, 16) - 1) as u32;
+    // CSASTEX (and OEASTEX, which needs it) in both protocols: the AC timings assume them (Table
+    // 62.64 notes 2 and 3), SDR included.
     let ddr = match protocol {
-        Protocol::S1 => 0,
+        Protocol::S1 => LIOCFG_CSASTEX,
         Protocol::D8 => LIOCFG_CSASTEX | (ddrsmpex as u32 & 0xF) << 28,
     };
     r.liocfgcs(cs as usize)
         .write_value(pac::ospi::regs::Liocfgcs(prtmd | csmin << 16 | ddr));
-    r.comcfg()
-        .write_value(pac::ospi::regs::Comcfg(if protocol == Protocol::D8 {
-            COMCFG_OEASTEX
-        } else {
-            0
-        }));
+    r.comcfg().write_value(pac::ospi::regs::Comcfg(COMCFG_OEASTEX));
     // FFMT, a 4-byte address for memory-mapped frames (ADDSIZE 3:2 = 11).
     r.cmcfg0cs(cs as usize)
         .write_value(pac::ospi::regs::Cmcfg0cs(ffmt | 0b11 << 2));
@@ -817,9 +874,32 @@ pub(crate) fn delay_us(_us: u32) {}
 /// OCTACLK = PLL1Q / `div`, then OSPI0 out of module stop once it's stable (ch17 note 3).
 #[cfg(not(test))]
 fn set_clock(div: u8) {
-    crate::rcc::set_octaclk(crate::rcc::OctaClkSrc::Pll1Q, div);
-    crate::shared::modify_mstp(crate::shared::MstpReg::B, |v| v & !MSTPB_OSPI0);
+    // The switch may module-stop both OSPI units (9.2.45 step 1): OSPI1/DOTF1 (MSTPB17) goes back
+    // to how it was, OSPI0 comes out, once OCTACLK is stable (ch17 note 3).
+    let before = crate::rcc::set_octaclk(crate::rcc::OctaClkSrc::Pll1Q, div);
+    const MSTPB_OSPI1: u32 = 1 << 17;
+    crate::shared::modify_mstp(crate::shared::MstpReg::B, |v| {
+        v & !MSTPB_OSPI0 & !MSTPB_OSPI1 | before & MSTPB_OSPI1
+    });
     while pac::MSTP.mstpcrb().read().0 & MSTPB_OSPI0 != 0 {}
+}
+
+/// One 64-bit store of `lo`, `hi` at `addr` (STRD).
+///
+/// # Safety
+///
+/// `addr` is 8-byte aligned and writable.
+#[cfg(target_arch = "arm")]
+unsafe fn store64(addr: usize, lo: u32, hi: u32) {
+    // Safety: the caller's.
+    unsafe {
+        core::arch::asm!("strd {lo}, {hi}, [{a}]", a = in(reg) addr, lo = in(reg) lo, hi = in(reg) hi, options(nostack, preserves_flags))
+    };
+}
+#[cfg(not(target_arch = "arm"))]
+unsafe fn store64(addr: usize, lo: u32, hi: u32) {
+    // Safety: the caller's.
+    unsafe { (addr as *mut u64).write_volatile(lo as u64 | (hi as u64) << 32) };
 }
 #[cfg(test)]
 fn set_clock(_div: u8) {}
@@ -836,7 +916,7 @@ fn pll1q() -> Hertz {
 impl Drop for Ospi<'_> {
     /// Module-stop OSPI0 and give it back; the pins return to what they were as they drop.
     fn drop(&mut self) {
-        stop_poll();
+        self.stop();
         if let Some(irqs) = self.irqs {
             for (slot, event) in irqs {
                 cortex_m::peripheral::NVIC::mask(slot);
@@ -845,6 +925,7 @@ impl Drop for Ospi<'_> {
             }
         }
         crate::shared::modify_mstp(crate::shared::MstpReg::B, |v| v | MSTPB_OSPI0);
+        while pac::MSTP.mstpcrb().read().0 & MSTPB_OSPI0 == 0 {}
         crate::claim::release_own(crate::claim::Resource::Peripheral(crate::peripheral_index::OSPI0_B));
     }
 }
@@ -886,6 +967,42 @@ mod tests {
             latency: 4,
         };
         assert_eq!(cdtbuf(&rdsr, 2, true), 0x05FA_0852);
+    }
+
+    #[test]
+    #[should_panic(expected = "address")]
+    fn command_address_over_4_bytes_panics() {
+        let c = Command {
+            protocol: Protocol::S1,
+            cmd: 0x0300,
+            addr: Some((0, 5)),
+            latency: 0,
+        };
+        cdtbuf(&c, 1, true);
+    }
+
+    #[test]
+    #[should_panic(expected = "latency")]
+    fn command_latency_over_31_panics() {
+        let c = Command {
+            protocol: Protocol::S1,
+            cmd: 0x0B00,
+            addr: Some((0, 4)),
+            latency: 32,
+        };
+        cdtbuf(&c, 1, true);
+    }
+
+    #[test]
+    fn supply_voltage_limits() {
+        // Table 62.64: SDR without DQS 60 MHz at VCC2 ≥ 2.7 V, 50 MHz at 1.62–2.0 V; the DDR margin
+        // 8.5 ns or 12.5 ns.
+        let mut c = Config::default();
+        assert_eq!(sdr_limit(&c), Hertz::mhz(60));
+        c.vcc2_1v8 = true;
+        assert_eq!(sdr_limit(&c), Hertz::mhz(50));
+        c.max_sclk_s1 = Hertz::mhz(20);
+        assert_eq!(sdr_limit(&c), Hertz::mhz(20));
     }
 
     #[test]

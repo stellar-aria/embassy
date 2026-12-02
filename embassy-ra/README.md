@@ -73,8 +73,12 @@ Only the RA8M2 (`r7ka8m2jf` feature), on both cores, running Secure:
   calibration (the driver keeps a 16-byte pattern at that offset); `exit_d8()` goes back. Reads, and code (XIP:
   call `map_addr(offset) | 1`), go through the memory map at 0x8000_0000 (CS0) or 0x9000_0000 (CS1); programs and
   erases drop the prefetch buffer and the D-/I-cache lines they change. With the D-cache on, programs briefly
-  borrow the MPU's highest region (an uncached window, restored after). Writes are 16-byte units, programmed once
+  borrow a free MPU region (an uncached window; any region overlapping it is off for those microseconds; all
+  restored after; privileged code only). Writes are 16-byte units, programmed once
   per erase (the parts' ECC chunk). `OspiFlash::new` brings back a part left in 8D (reset pin, or in-band resets).
+  After a reset it waits up to the profile's recovery time (MX: 100 ms, an interrupted erase) for the part to
+  answer. `Config::vcc2_1v8` selects the 1.8 V limits (SDR 50 MHz). A `DsTimeout` is fatal (Table 44.8): drop the
+  flash and take it again. The S28 profile refuses a part not in its factory (hybrid, bottom) sector layout.
   On the EK-RA8M2 the flash is on **CS1** (P104), so at 0x9000_0000; SCLK is 55.6 MHz in 1S and 83.3 MHz in 8D
   (OCTACLK from PLL1Q). The MX25LW51245G stores data pair-swapped between modes (D1 D0 D3 D2, seen on hardware):
   read in the mode you wrote in. The profiles never write OTP or non-volatile device settings (MX NV-CR2, WPSEL,
