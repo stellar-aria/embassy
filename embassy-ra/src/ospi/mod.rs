@@ -5,6 +5,8 @@
 //! select 0 maps the device at 0x8000_0000, chip select 1 at 0x9000_0000 (256 MB each, ch11 Fig
 //! 5.4); on the EK-RA8M2 the flash is on CS1 (P104).
 
+pub mod flash;
+
 use core::marker::PhantomData;
 
 use embassy_hal_internal::Peri;
@@ -174,6 +176,16 @@ const INT_DSTOCS0: u32 = 1 << 4;
 const INT_BUSERR: u32 = 1 << 20;
 const LIOCTL_FIXED: u32 = (1 << 0) | (1 << 17);
 const LIOCTL_RSTCS0: u32 = 1 << 16;
+// BMCFGCH0 (44.2.1.3): MWRCOMB 7, MWRSIZE 15:8 (0x0F = 64 B), PREEN 16. BMCTL1 (44.2.2.2):
+// MWRPUSHCH0 8, PBUFCLRCH0 10. COMSTT (44.2.3.1): MEMACCCH0 0, WRBUFNECH0 6.
+const BMCFG_MWRCOMB: u32 = 1 << 7;
+const BMCFG_MWRSIZE_64: u32 = 0x0F << 8;
+const BMCFG_PREEN: u32 = 1 << 16;
+const BMCTL1_MWRPUSH: u32 = 1 << 8;
+const BMCTL1_PBUFCLR: u32 = 1 << 10;
+const COMSTT_MEMACC: u32 = 1 << 0;
+const COMSTT_WRBUFNE: u32 = 1 << 6;
+
 /// Polls before a manual command or pattern counts as stuck (well over a frame at 5 MHz).
 const POLLS: u32 = 1_000_000;
 
@@ -189,7 +201,7 @@ const MSTPB_OSPI0: u32 = 1 << 16;
 pub struct Ospi<'d> {
     cs: u8,
     sclk: Hertz,
-    config: Config,
+    pub(crate) config: Config,
     _pins: [PeripheralPin<'d>; 11],
     _reset: Option<PeripheralPin<'d>>,
     _p: PhantomData<&'d ()>,
@@ -341,6 +353,97 @@ impl<'d> Ospi<'d> {
         self.cs
     }
 
+    /// Where the device's byte 0 appears: 0x8000_0000 for CS0, 0x9000_0000 for CS1 (ch11 Fig 5.4).
+    pub fn map_base(&self) -> u32 {
+        0x8000_0000 + 0x1000_0000 * self.cs as u32
+    }
+
+    /// Map the device for reads with `read` and for writes (programs, in combined frames of up to
+    /// 64 bytes, 44.3.3.3) with `write`, its address bits 31:24 masked by `addrpen` (replaced by
+    /// 0) so the frame carries the device offset (44.2.1.4); prefetch on (44.3.3.5). Stops the map
+    /// first (44.3.7.2).
+    pub(crate) fn map_setup(&mut self, read: &Command, write: &Command, addrpen: u8) {
+        self.map_stop();
+        let r = pac::OSPI0_B;
+        let cs = self.cs as usize;
+        let ffmt = match read.protocol {
+            Protocol::S1 => 0b00,
+            Protocol::D8 => 0b01,
+        };
+        r.cmcfg0cs(cs)
+            .write_value(pac::ospi::regs::Cmcfg0cs(ffmt | 0b11 << 2 | (addrpen as u32) << 16));
+        r.cmcfg1cs(cs).write_value(pac::ospi::regs::Cmcfg1cs(
+            read.cmd as u32 | (read.latency as u32 & 0x1F) << 16,
+        ));
+        r.cmcfg2cs(cs).write_value(pac::ospi::regs::Cmcfg2cs(
+            write.cmd as u32 | (write.latency as u32 & 0x1F) << 16,
+        ));
+        r.bmcfgch(0)
+            .write_value(pac::ospi::regs::Bmcfgch(BMCFG_PREEN | BMCFG_MWRCOMB | BMCFG_MWRSIZE_64));
+        // CH0CSnACC = 11: reads and writes.
+        r.bmctl0().write_value(pac::ospi::regs::Bmctl0(0b11 << (2 * cs)));
+    }
+
+    /// The memory-mapping stop flow (44.3.7.6): a last read to drain the channel if the map is
+    /// on, then no access, then nothing in flight or buffered.
+    pub(crate) fn map_stop(&mut self) {
+        let r = pac::OSPI0_B;
+        if r.bmctl0().read().0 & (0b01 << (2 * self.cs)) != 0 {
+            // Safety: the device's first word, mapped for reads.
+            let _ = unsafe { (self.map_base() as *const u32).read_volatile() };
+        }
+        r.bmctl0().write_value(pac::ospi::regs::Bmctl0(0));
+        poll(|| r.comstt().read().0 & (COMSTT_MEMACC | COMSTT_WRBUFNE) == 0)
+            .unwrap_or_else(|_| panic!("embassy-ra: OSPI memory map didn't stop"));
+    }
+
+    /// Write `data` (a multiple of 8 bytes, at most 64, inside one 64-byte window) at device
+    /// `offset` through the map as one combined frame (44.3.3.3): 64-bit stores (with the D-cache
+    /// on, through an uncached MPU window so they reach the controller), then a push, then wait
+    /// until the write buffer is empty.
+    pub(crate) fn map_write(&mut self, offset: u32, data: &[u8]) {
+        debug_assert!(data.len() % 8 == 0 && data.len() <= 64 && offset % 8 == 0);
+        let addr = (self.map_base() + offset) as usize;
+        let store = || {
+            for (i, w) in data.chunks_exact(8).enumerate() {
+                let v = u64::from_le_bytes(w.try_into().unwrap());
+                // Safety: inside the device's map window, mapped for writes.
+                unsafe { ((addr + 8 * i) as *mut u64).write_volatile(v) };
+            }
+            cortex_m::asm::dsb();
+        };
+        if crate::dma::dcache_on() {
+            crate::mpu::with_uncached(addr, data.len(), store);
+        } else {
+            store();
+        }
+        let r = pac::OSPI0_B;
+        r.bmctl1().write_value(pac::ospi::regs::Bmctl1(BMCTL1_MWRPUSH));
+        poll(|| r.comstt().read().0 & COMSTT_WRBUFNE == 0)
+            .unwrap_or_else(|_| panic!("embassy-ra: OSPI write buffer didn't drain"));
+    }
+
+    /// After `[offset, offset + len)` changed on the device: drop the prefetch buffer (44.3.3.5),
+    /// then any D-cache and I-cache lines over it, so reads and code fetched through the map see
+    /// the new contents.
+    pub(crate) fn map_changed(&mut self, offset: u32, len: u32) {
+        let r = pac::OSPI0_B;
+        let _ = poll(|| r.comstt().read().0 & COMSTT_MEMACC == 0);
+        r.bmctl1().write_value(pac::ospi::regs::Bmctl1(BMCTL1_PBUFCLR));
+        let addr = (self.map_base() + offset) as usize;
+        if crate::dma::dcache_on() {
+            crate::cache::clean_invalidate(addr, len as usize);
+        }
+        if crate::cpu::Core::current() == crate::cpu::Core::Cpu0 && crate::cache::icache_enabled() {
+            crate::cache::invalidate_icache(addr, len as usize);
+        }
+    }
+
+    /// Whether a reset pin was given.
+    pub(crate) fn has_reset(&self) -> bool {
+        self._reset.is_some()
+    }
+
     /// Issue `c` with no data.
     pub fn command(&mut self, c: &Command) -> Result<(), Error> {
         self.transfer(c, &mut [], false)
@@ -469,7 +572,7 @@ fn poll(mut done: impl FnMut() -> bool) -> Result<(), Error> {
 
 /// Busy-wait at least `us` microseconds at this core's clock.
 #[cfg(not(test))]
-fn delay_us(us: u32) {
+pub(crate) fn delay_us(us: u32) {
     let c = crate::rcc::clocks();
     let hz = match crate::cpu::Core::current() {
         crate::cpu::Core::Cpu0 => c.cpu0,
@@ -478,7 +581,7 @@ fn delay_us(us: u32) {
     cortex_m::asm::delay((hz.0 / 1_000_000).saturating_mul(us));
 }
 #[cfg(test)]
-fn delay_us(_us: u32) {}
+pub(crate) fn delay_us(_us: u32) {}
 
 /// OCTACLK = PLL1Q / `div`, then OSPI0 out of module stop once it's stable (ch17 note 3).
 #[cfg(not(test))]

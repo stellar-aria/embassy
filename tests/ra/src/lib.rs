@@ -76,3 +76,21 @@ pub fn check_1ghz() {
     defmt::assert!((940_000_000..=1_060_000_000).contains(&hz), "CPUCLK0 {=u32} Hz", hz);
     defmt::assert_eq!(embassy_ra::rcc::clocks().cpu0, embassy_ra::time::Hertz(1_000_000_000));
 }
+
+/// A flash offset inside the OSPI test region (Kate, 2026-12-01: the top 1 MB of the EK-RA8M2's
+/// 64 MB flash, offsets 0x03F0_0000–0x03FF_FFFF). Panics outside it, so no test touches the rest.
+pub fn ospi_region(offset: u32) -> u32 {
+    assert!(
+        (0x03F0_0000..0x0400_0000).contains(&offset),
+        "flash offset {:#x} is outside the OSPI test region",
+        offset
+    );
+    offset
+}
+
+/// [`ospi_region`] for a range `[from, to)`.
+pub fn ospi_range(from: u32, to: u32) -> (u32, u32) {
+    ospi_region(from);
+    ospi_region(to - 1);
+    (from, to)
+}

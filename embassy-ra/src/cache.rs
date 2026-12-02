@@ -21,7 +21,9 @@ const CCR_IC: u32 = 1 << 17;
 const CCSIDR: *const u32 = 0xE000_ED80 as *const u32;
 const CSSELR: *mut u32 = 0xE000_ED84 as *mut u32;
 const ICIALLU: *mut u32 = 0xE000_EF50 as *mut u32;
+const ICIMVAU: *mut u32 = 0xE000_EF58 as *mut u32;
 const DCIMVAC: *mut u32 = 0xE000_EF5C as *mut u32;
+const BPIALL: *mut u32 = 0xE000_EF78 as *mut u32;
 const DCISW: *mut u32 = 0xE000_EF60 as *mut u32;
 const DCCMVAC: *mut u32 = 0xE000_EF68 as *mut u32;
 const DCCIMVAC: *mut u32 = 0xE000_EF70 as *mut u32;
@@ -72,6 +74,16 @@ pub(crate) fn clean_invalidate(addr: usize, len: usize) {
 /// Dirty data in those lines, the edge lines' bytes outside the range included, is lost.
 pub(crate) unsafe fn invalidate(addr: usize, len: usize) {
     by_line(DCIMVAC, addr, len);
+}
+
+/// Drop the instruction cache lines covering `[addr, addr + len)` and the branch predictor, so
+/// code rewritten there is fetched afresh.
+pub(crate) fn invalidate_icache(addr: usize, len: usize) {
+    by_line(ICIMVAU, addr, len);
+    // Safety: BPIALL, a write-only maintenance register.
+    unsafe { BPIALL.write_volatile(0) };
+    dsb();
+    isb();
 }
 
 /// Every set and way of the L1 data cache, for an operation register (DCISW, DCCISW).

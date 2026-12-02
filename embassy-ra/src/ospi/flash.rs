@@ -1,0 +1,657 @@
+//! Octal NOR flash on OSPI0: device profiles and `embedded-storage`.
+//!
+//! An [`OspiFlash`] drives one device through a [`FlashDevice`] profile, which holds everything
+//! device-specific (commands per protocol, status bits, sizes, timeouts, the octal DDR switch).
+//! Reads go through the memory map (prefetch on); programs go through the map too, in combined
+//! frames of up to 64 bytes after a write enable (the manual's flash flow, Fig 44.31); erases are
+//! manual commands. After every program and erase the map's prefetch buffer and the CPU's caches
+//! over the changed range are dropped, so reads and code fetched through the map see it.
+//!
+//! The profiles write only volatile device registers: never an OTP or non-volatile setting.
+
+use embedded_storage::nor_flash::{ErrorType, NorFlash, NorFlashError, NorFlashErrorKind, ReadNorFlash};
+
+use super::{Command, Error, Ospi, Protocol, delay_us};
+
+/// A device operation a profile provides a command for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum Op {
+    ReadId,
+    ReadStatus,
+    WriteEnable,
+    /// The memory read the map uses.
+    Read,
+    /// Page program (the map's write command).
+    Program,
+    /// Erase one unit of [`FlashDevice::ERASE_SIZE`] (or the unit at its address, see
+    /// [`FlashDevice::erase_span`]).
+    Erase,
+    /// Erase a 4 KB sector.
+    EraseSmall,
+    /// Clear program/erase error flags.
+    ClearErrors,
+    ResetEnable,
+    Reset,
+    /// Read a register holding program/erase failure flags, if the status register doesn't.
+    ReadError,
+}
+
+/// A decoded status byte.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct Status {
+    pub busy: bool,
+    pub write_enabled: bool,
+    /// The status byte, if it flags a program or erase error.
+    pub error: Option<u8>,
+}
+
+/// A command with an optional one-byte payload, run in order by a profile's setup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Step {
+    pub cmd: Command,
+    pub data: Option<u8>,
+}
+
+/// What an octal NOR flash device needs from the driver.
+pub trait FlashDevice {
+    /// RDID's first three bytes (manufacturer, type, density).
+    const ID: [u8; 3];
+    /// Bytes.
+    const SIZE: u32;
+    /// The program buffer: a program never crosses one.
+    const PAGE: u32;
+    /// The erase unit `NorFlash` reports.
+    const ERASE_SIZE: u32;
+    /// The write unit: the device's ECC chunk, programmed once per erase.
+    const WRITE_SIZE: u32 = 16;
+    /// Maximum page program and erase times, µs (the waits allow 10 % more).
+    const T_PROGRAM_MAX_US: u32;
+    const T_ERASE_MAX_US: u32;
+    const T_ERASE_SMALL_MAX_US: u32;
+    /// Bits of the [`Op::ReadError`] register that flag a failure.
+    const ERROR_MASK: u8 = 0;
+
+    /// The command for `op` in `p` (an address field holds 0 for the driver to fill), or `None` if
+    /// the device has no such command.
+    fn cmd(op: Op, p: Protocol) -> Option<Command>;
+    /// Decode a status byte.
+    fn status(sr: u8) -> Status;
+    /// Commands run in 1S after a reset, before anything else.
+    fn setup_s1() -> &'static [Step];
+    /// Commands run in 1S that switch the device to 8D-8D-8D.
+    fn enter_d8() -> &'static [Step];
+    /// The erase op and unit size at `addr` (a unit boundary): `(Op::Erase, ERASE_SIZE)` unless
+    /// the device has smaller units somewhere.
+    fn erase_span(addr: u32) -> (Op, u32) {
+        let _ = addr;
+        (Op::Erase, Self::ERASE_SIZE)
+    }
+}
+
+const fn s1(op: u8, addr: bool, latency: u8) -> Command {
+    Command {
+        protocol: Protocol::S1,
+        cmd: (op as u16) << 8,
+        addr: if addr { Some((0, 4)) } else { None },
+        latency,
+    }
+}
+
+const fn d8(cmd: u16, addr: bool, latency: u8) -> Command {
+    Command {
+        protocol: Protocol::D8,
+        cmd,
+        addr: if addr { Some((0, 4)) } else { None },
+        latency,
+    }
+}
+
+/// Macronix MX25LW51245G (datasheet PM2549 Rev. 0.00): 64 MB, 4 KB sectors, 256 B pages; 8D
+/// commands are the opcode and its inverse (8-2), with 20 read dummy cycles (CR2 0x300 DC = 000,
+/// the default) and 4 for register reads.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Mx25lw51245g;
+
+impl FlashDevice for Mx25lw51245g {
+    const ID: [u8; 3] = [0xC2, 0x86, 0x3A];
+    const SIZE: u32 = 64 << 20;
+    const PAGE: u32 = 256;
+    const ERASE_SIZE: u32 = 4096;
+    const T_PROGRAM_MAX_US: u32 = 750;
+    const T_ERASE_MAX_US: u32 = 400_000;
+    const T_ERASE_SMALL_MAX_US: u32 = 400_000;
+    /// Security register (9-4): P_FAIL bit 5, E_FAIL bit 6.
+    const ERROR_MASK: u8 = 0x60;
+
+    fn cmd(op: Op, p: Protocol) -> Option<Command> {
+        Some(match (op, p) {
+            (Op::ReadId, Protocol::S1) => s1(0x9F, false, 0),
+            (Op::ReadStatus, Protocol::S1) => s1(0x05, false, 0),
+            (Op::WriteEnable, Protocol::S1) => s1(0x06, false, 0),
+            (Op::Read, Protocol::S1) => s1(0x0C, true, 8),
+            (Op::Program, Protocol::S1) => s1(0x12, true, 0),
+            (Op::Erase | Op::EraseSmall, Protocol::S1) => s1(0x21, true, 0),
+            (Op::ResetEnable, Protocol::S1) => s1(0x66, false, 0),
+            (Op::Reset, Protocol::S1) => s1(0x99, false, 0),
+            (Op::ReadError, Protocol::S1) => s1(0x2B, false, 0),
+            (Op::ReadId, Protocol::D8) => d8(0x9F60, true, 4),
+            (Op::ReadStatus, Protocol::D8) => d8(0x05FA, true, 4),
+            (Op::WriteEnable, Protocol::D8) => d8(0x06F9, false, 0),
+            (Op::Read, Protocol::D8) => d8(0xEE11, true, 20),
+            (Op::Program, Protocol::D8) => d8(0x12ED, true, 0),
+            (Op::Erase | Op::EraseSmall, Protocol::D8) => d8(0x21DE, true, 0),
+            (Op::ResetEnable, Protocol::D8) => d8(0x6699, false, 0),
+            (Op::Reset, Protocol::D8) => d8(0x9966, false, 0),
+            (Op::ReadError, Protocol::D8) => d8(0x2BD4, true, 4),
+            (Op::ClearErrors, _) => return None,
+        })
+    }
+
+    fn status(sr: u8) -> Status {
+        // Status register (9-1): WIP bit 0, WEL bit 1.
+        Status {
+            busy: sr & 1 != 0,
+            write_enabled: sr & 2 != 0,
+            error: None,
+        }
+    }
+
+    fn setup_s1() -> &'static [Step] {
+        &[]
+    }
+
+    fn enter_d8() -> &'static [Step] {
+        // WREN, then WRCR2 at 0x0000_0000 = 0x02: DTR OPI (volatile CR2, 9-3 Table 7).
+        const S: [Step; 2] = [
+            Step {
+                cmd: s1(0x06, false, 0),
+                data: None,
+            },
+            Step {
+                cmd: Command {
+                    protocol: Protocol::S1,
+                    cmd: 0x7200,
+                    addr: Some((0x0000_0000, 4)),
+                    latency: 0,
+                },
+                data: Some(0x02),
+            },
+        ];
+        &S
+    }
+}
+
+/// Infineon SEMPER S28HL512T (Rose's flash; written from its datasheet, not yet run on hardware):
+/// 64 MB, hybrid sectors by default (32 × 4 KB at the bottom, one 128 KB, then 256 KB, Table 9),
+/// 256 B program buffer; 8D commands are the opcode twice (Table 82), 20 read latency cycles
+/// (CFR2V MEMLAT default) and 5 for register reads once CFR3V VRGLAT = 10.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct S28hl512t;
+
+impl FlashDevice for S28hl512t {
+    const ID: [u8; 3] = [0x34, 0x5A, 0x1A];
+    const SIZE: u32 = 64 << 20;
+    const PAGE: u32 = 256;
+    const ERASE_SIZE: u32 = 256 << 10;
+    const T_PROGRAM_MAX_US: u32 = 2_175;
+    const T_ERASE_MAX_US: u32 = 2_677_000;
+    const T_ERASE_SMALL_MAX_US: u32 = 335_000;
+
+    fn cmd(op: Op, p: Protocol) -> Option<Command> {
+        Some(match (op, p) {
+            (Op::ReadId, Protocol::S1) => s1(0x9F, false, 0),
+            (Op::ReadStatus, Protocol::S1) => s1(0x05, false, 0),
+            (Op::WriteEnable, Protocol::S1) => s1(0x06, false, 0),
+            // Fast read with a 4-byte address (after EN4BA in setup), 8 latency cycles (MEMLAT).
+            (Op::Read, Protocol::S1) => s1(0x0B, true, 8),
+            (Op::Program, Protocol::S1) => s1(0x12, true, 0),
+            (Op::Erase, Protocol::S1) => s1(0xDC, true, 0),
+            (Op::EraseSmall, Protocol::S1) => s1(0x21, true, 0),
+            (Op::ClearErrors, Protocol::S1) => s1(0x82, false, 0),
+            (Op::ResetEnable, Protocol::S1) => s1(0x66, false, 0),
+            (Op::Reset, Protocol::S1) => s1(0x99, false, 0),
+            (Op::ReadId, Protocol::D8) => d8(0x9F9F, true, 5),
+            (Op::ReadStatus, Protocol::D8) => d8(0x0505, true, 5),
+            (Op::WriteEnable, Protocol::D8) => d8(0x0606, false, 0),
+            (Op::Read, Protocol::D8) => d8(0xEEEE, true, 20),
+            (Op::Program, Protocol::D8) => d8(0x1212, true, 0),
+            (Op::Erase, Protocol::D8) => d8(0xDCDC, true, 0),
+            (Op::EraseSmall, Protocol::D8) => d8(0x2121, true, 0),
+            (Op::ClearErrors, Protocol::D8) => d8(0x8282, false, 0),
+            (Op::ResetEnable, Protocol::D8) => d8(0x6666, false, 0),
+            (Op::Reset, Protocol::D8) => d8(0x9999, false, 0),
+            (Op::ReadError, _) => return None,
+        })
+    }
+
+    fn status(sr: u8) -> Status {
+        // STR1V (Table 47): RDYBSY 0, WRPGEN 1, ERSERR 5, PRGERR 6.
+        Status {
+            busy: sr & 1 != 0,
+            write_enabled: sr & 2 != 0,
+            error: (sr & 0x60 != 0).then_some(sr),
+        }
+    }
+
+    fn setup_s1() -> &'static [Step] {
+        // EN4BA (B7): 4-byte addresses (volatile CFR2V ADRBYT).
+        const S: [Step; 1] = [Step {
+            cmd: s1(0xB7, false, 0),
+            data: None,
+        }];
+        &S
+    }
+
+    fn enter_d8() -> &'static [Step] {
+        // WREN + WRARG CFR3V (0x0080_0004) = 0x80 (VRGLAT = 10: 5-cycle register reads to
+        // 166 MHz), then WREN + WRARG CFR5V (0x0080_0006) = 0x43 (octal DDR, Table 60/91).
+        const S: [Step; 4] = [
+            Step {
+                cmd: s1(0x06, false, 0),
+                data: None,
+            },
+            Step {
+                cmd: Command {
+                    protocol: Protocol::S1,
+                    cmd: 0x7100,
+                    addr: Some((0x0080_0004, 4)),
+                    latency: 0,
+                },
+                data: Some(0x80),
+            },
+            Step {
+                cmd: s1(0x06, false, 0),
+                data: None,
+            },
+            Step {
+                cmd: Command {
+                    protocol: Protocol::S1,
+                    cmd: 0x7100,
+                    addr: Some((0x0080_0006, 4)),
+                    latency: 0,
+                },
+                data: Some(0x43),
+            },
+        ];
+        &S
+    }
+
+    fn erase_span(addr: u32) -> (Op, u32) {
+        match addr {
+            0..0x20000 => (Op::EraseSmall, 4096),
+            0x20000 => (Op::Erase, 0x20000),
+            _ => (Op::Erase, Self::ERASE_SIZE),
+        }
+    }
+}
+
+/// The erases covering `[from, to)` (unit boundaries): (op, address, size).
+pub(crate) fn erase_ops<D: FlashDevice>(from: u32, to: u32) -> impl Iterator<Item = (Op, u32, u32)> {
+    let mut a = from;
+    core::iter::from_fn(move || {
+        (a < to).then(|| {
+            let (op, size) = D::erase_span(a);
+            let e = (op, a, size);
+            a += size;
+            e
+        })
+    })
+}
+
+/// A write of `len` bytes at `offset` split into combined frames: at most 64 bytes, never across a
+/// 64-byte window or a `page` boundary.
+pub(crate) fn pieces(offset: u32, len: u32, page: u32) -> impl Iterator<Item = (u32, u32)> {
+    let (mut off, end) = (offset, offset + len);
+    core::iter::from_fn(move || {
+        (off < end).then(|| {
+            let n = (64 - off % 64).min(page - off % page).min(end - off);
+            let p = (off, n);
+            off += n;
+            p
+        })
+    })
+}
+
+/// CMCFG0CSn.ADDRPEN for a device of `size` bytes: address bits 31:24 at and above its top bit
+/// replaced (by 0), so a map address carries the device offset.
+pub(crate) fn addrpen(size: u32) -> u8 {
+    (0xFFu32 << size.trailing_zeros().saturating_sub(24)) as u8
+}
+
+impl NorFlashError for Error {
+    fn kind(&self) -> NorFlashErrorKind {
+        match self {
+            Error::NotAligned => NorFlashErrorKind::NotAligned,
+            Error::OutOfBounds => NorFlashErrorKind::OutOfBounds,
+            _ => NorFlashErrorKind::Other,
+        }
+    }
+}
+
+/// A flash device on OSPI0, driven through its profile `D`.
+pub struct OspiFlash<'d, D: FlashDevice> {
+    ospi: Ospi<'d>,
+    protocol: Protocol,
+    _d: D,
+}
+
+impl<'d, D: FlashDevice> OspiFlash<'d, D> {
+    /// Take the device: reset it to 1S-1S-1S (OM_RESET if the OSPI has the pin, else the
+    /// profile's software reset), check its ID, run the profile's setup, and map it. A device
+    /// that isn't `D` gets no command past the reset and the ID read: `Err(WrongId)`.
+    pub fn new(mut ospi: Ospi<'d>, device: D) -> Result<Self, Error> {
+        if ospi.has_reset() {
+            ospi.reset_device();
+        } else {
+            for op in [Op::ResetEnable, Op::Reset] {
+                if let Some(c) = D::cmd(op, Protocol::S1) {
+                    ospi.command(&c)?;
+                }
+            }
+            delay_us(ospi.config.reset_recovery_us);
+        }
+        let mut id = [0u8; 3];
+        ospi.read(&D::cmd(Op::ReadId, Protocol::S1).expect("profile has ReadId"), &mut id)?;
+        if id != D::ID {
+            return Err(Error::WrongId(id));
+        }
+        let mut f = Self {
+            ospi,
+            protocol: Protocol::S1,
+            _d: device,
+        };
+        for s in D::setup_s1() {
+            f.step(s)?;
+        }
+        f.map();
+        Ok(f)
+    }
+
+    fn step(&mut self, s: &Step) -> Result<(), Error> {
+        match s.data {
+            Some(b) => self.ospi.write(&s.cmd, &[b]),
+            None => self.ospi.command(&s.cmd),
+        }
+    }
+
+    fn cmd(&self, op: Op) -> Command {
+        D::cmd(op, self.protocol).unwrap_or_else(|| panic!("embassy-ra: flash profile has no {:?} command", op))
+    }
+
+    fn map(&mut self) {
+        let (read, program) = (self.cmd(Op::Read), self.cmd(Op::Program));
+        self.ospi.map_setup(&read, &program, addrpen(D::SIZE));
+    }
+
+    /// The device's bytes through the memory map (borrowed: nothing programs meanwhile).
+    pub fn mapped(&self) -> &[u8] {
+        // Safety: the device's map window, mapped for reads, D::SIZE bytes; the borrow of self
+        // keeps programs and erases (which take &mut self) out while the slice lives.
+        unsafe { core::slice::from_raw_parts(self.ospi.map_base() as *const u8, D::SIZE as usize) }
+    }
+
+    /// Read the status byte.
+    pub fn status(&mut self) -> Result<Status, Error> {
+        let mut sr = [0u8; 1];
+        let c = self.cmd(Op::ReadStatus);
+        self.ospi.read(&c, &mut sr)?;
+        Ok(D::status(sr[0]))
+    }
+
+    fn write_enable(&mut self) -> Result<(), Error> {
+        let c = self.cmd(Op::WriteEnable);
+        self.ospi.command(&c)
+    }
+
+    /// Wait until the device isn't busy, at most `max_us` + 10 %; a status error is cleared (if
+    /// the device has a command for it) and returned, as is a failure flag in its error register.
+    fn wait_ready(&mut self, max_us: u32) -> Result<(), Error> {
+        let limit = max_us + max_us / 10;
+        let mut waited = 0;
+        loop {
+            let st = self.status()?;
+            if let Some(e) = st.error {
+                if let Some(c) = D::cmd(Op::ClearErrors, self.protocol) {
+                    self.ospi.command(&c)?;
+                }
+                return Err(Error::Device(e));
+            }
+            if !st.busy {
+                break;
+            }
+            if waited >= limit {
+                return Err(Error::Timeout);
+            }
+            delay_us(10);
+            waited += 10;
+        }
+        if let Some(c) = D::cmd(Op::ReadError, self.protocol) {
+            let mut v = [0u8; 1];
+            self.ospi.read(&c, &mut v)?;
+            if v[0] & D::ERROR_MASK != 0 {
+                return Err(Error::Device(v[0]));
+            }
+        }
+        Ok(())
+    }
+
+    fn check(offset: u32, len: usize, align: u32) -> Result<(), Error> {
+        if offset as u64 + len as u64 > D::SIZE as u64 {
+            return Err(Error::OutOfBounds);
+        }
+        if offset % align != 0 || len as u32 % align != 0 {
+            return Err(Error::NotAligned);
+        }
+        Ok(())
+    }
+}
+
+impl<D: FlashDevice> ErrorType for OspiFlash<'_, D> {
+    type Error = Error;
+}
+
+impl<D: FlashDevice> ReadNorFlash for OspiFlash<'_, D> {
+    const READ_SIZE: usize = 1;
+
+    fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), Error> {
+        Self::check(offset, bytes.len(), 1)?;
+        bytes.copy_from_slice(&self.mapped()[offset as usize..][..bytes.len()]);
+        Ok(())
+    }
+
+    fn capacity(&self) -> usize {
+        D::SIZE as usize
+    }
+}
+
+impl<D: FlashDevice> NorFlash for OspiFlash<'_, D> {
+    const WRITE_SIZE: usize = D::WRITE_SIZE as usize;
+    const ERASE_SIZE: usize = D::ERASE_SIZE as usize;
+
+    fn erase(&mut self, from: u32, to: u32) -> Result<(), Error> {
+        if to < from || to > D::SIZE {
+            return Err(Error::OutOfBounds);
+        }
+        if from % D::ERASE_SIZE != 0 || to % D::ERASE_SIZE != 0 {
+            return Err(Error::NotAligned);
+        }
+        let r = (|| {
+            for (op, addr, _) in erase_ops::<D>(from, to) {
+                self.write_enable()?;
+                let mut c = self.cmd(op);
+                c.addr = Some((addr, 4));
+                self.ospi.command(&c)?;
+                let max = if op == Op::EraseSmall {
+                    D::T_ERASE_SMALL_MAX_US
+                } else {
+                    D::T_ERASE_MAX_US
+                };
+                self.wait_ready(max)?;
+            }
+            Ok(())
+        })();
+        self.ospi.map_changed(from, to - from);
+        r
+    }
+
+    fn write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), Error> {
+        Self::check(offset, bytes.len(), D::WRITE_SIZE)?;
+        let r = (|| {
+            for (off, n) in pieces(offset, bytes.len() as u32, D::PAGE) {
+                self.write_enable()?;
+                let i = (off - offset) as usize;
+                self.ospi.map_write(off, &bytes[i..i + n as usize]);
+                self.wait_ready(D::T_PROGRAM_MAX_US)?;
+            }
+            Ok(())
+        })();
+        self.ospi.map_changed(offset, bytes.len() as u32);
+        r
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use std::vec::Vec;
+
+    use super::*;
+    use crate::ospi::Protocol;
+
+    const OPS: [Op; 11] = [
+        Op::ReadId,
+        Op::ReadStatus,
+        Op::WriteEnable,
+        Op::Read,
+        Op::Program,
+        Op::Erase,
+        Op::EraseSmall,
+        Op::ClearErrors,
+        Op::ResetEnable,
+        Op::Reset,
+        Op::ReadError,
+    ];
+
+    /// Every command a profile can send, with the steps of its 1S setup and 8D entry.
+    fn all_commands<D: FlashDevice>() -> Vec<crate::ospi::Command> {
+        let mut v: Vec<_> = OPS
+            .iter()
+            .flat_map(|&op| [Protocol::S1, Protocol::D8].map(|p| D::cmd(op, p)))
+            .flatten()
+            .collect();
+        v.extend(D::setup_s1().iter().chain(D::enter_d8()).map(|s| s.cmd));
+        v
+    }
+
+    #[test]
+    fn profiles_volatile_only() {
+        // No OTP or non-volatile writes (plan Global Constraints): no WPSEL (68), no WRSR/WRCR (01,
+        // which reaches MX's OTP TB bit); MX WRCR2 (72) only to the volatile CR2 at 0 and 0x300;
+        // S28 WRARG (71) only to volatile registers (addresses ≥ 0x0080_0000).
+        for c in all_commands::<Mx25lw51245g>() {
+            let op = (c.cmd >> 8) as u8;
+            assert!(op != 0x68 && op != 0x01, "MX {c:?}");
+            if op == 0x72 {
+                assert!(matches!(c.addr, Some((0x0000_0000 | 0x0000_0300, 4))), "MX {c:?}");
+            }
+        }
+        for c in all_commands::<S28hl512t>() {
+            let op = (c.cmd >> 8) as u8;
+            assert!(op != 0x68 && op != 0x01, "S28 {c:?}");
+            if op == 0x71 {
+                assert!(c.addr.is_some_and(|(a, _)| a >= 0x0080_0000), "S28 {c:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn mx_status_decode() {
+        assert_eq!(
+            Mx25lw51245g::status(0x03),
+            Status {
+                busy: true,
+                write_enabled: true,
+                error: None
+            }
+        );
+        assert_eq!(
+            Mx25lw51245g::status(0x00),
+            Status {
+                busy: false,
+                write_enabled: false,
+                error: None
+            }
+        );
+    }
+
+    #[test]
+    fn s28_status_decode() {
+        // STR1V: RDYBSY 0, WRPGEN 1, ERSERR 5, PRGERR 6 (Table 47).
+        assert_eq!(
+            S28hl512t::status(0x61),
+            Status {
+                busy: true,
+                write_enabled: false,
+                error: Some(0x61)
+            }
+        );
+        assert_eq!(
+            S28hl512t::status(0x02),
+            Status {
+                busy: false,
+                write_enabled: true,
+                error: None
+            }
+        );
+    }
+
+    #[test]
+    fn erase_spans() {
+        let mx: Vec<_> = erase_ops::<Mx25lw51245g>(0x03F0_0000, 0x03F0_2000).collect();
+        assert_eq!(mx, [(Op::Erase, 0x03F0_0000, 4096), (Op::Erase, 0x03F0_1000, 4096)]);
+        // S28 hybrid default (Table 9): 32 × 4 KB, then the 128 KB sector, then 256 KB sectors.
+        let s28: Vec<_> = erase_ops::<S28hl512t>(0, 0x80000).collect();
+        assert_eq!(s28.len(), 34);
+        assert!(
+            s28[..32]
+                .iter()
+                .enumerate()
+                .all(|(i, &e)| e == (Op::EraseSmall, i as u32 * 4096, 4096))
+        );
+        assert_eq!(s28[32], (Op::Erase, 0x20000, 0x20000));
+        assert_eq!(s28[33], (Op::Erase, 0x40000, 0x40000));
+    }
+
+    #[test]
+    fn program_pieces() {
+        // ≤ 64 bytes (one combined write frame), never across a 64-byte window or a page.
+        let p: Vec<_> = pieces(0x80, 512, 256).collect();
+        assert_eq!(
+            p,
+            [
+                (0x80, 64),
+                (0xC0, 64),
+                (0x100, 64),
+                (0x140, 64),
+                (0x180, 64),
+                (0x1C0, 64),
+                (0x200, 64),
+                (0x240, 64)
+            ]
+        );
+        let q: Vec<_> = pieces(0x30, 48, 256).collect();
+        assert_eq!(q, [(0x30, 16), (0x40, 32)]);
+        let r: Vec<_> = pieces(0xF0, 32, 256).collect();
+        assert_eq!(r, [(0xF0, 16), (0x100, 16)]);
+    }
+
+    #[test]
+    fn address_replacement_keeps_device_bits() {
+        // CMCFG0CSn.ADDRPEN: bits 31:26 replaced with 0 for a 64 MB device (A25:A0 kept).
+        assert_eq!(addrpen(64 << 20), 0xFC);
+        assert_eq!(addrpen(16 << 20), 0xFF);
+        assert_eq!(addrpen(128 << 20), 0xF8);
+    }
+}
