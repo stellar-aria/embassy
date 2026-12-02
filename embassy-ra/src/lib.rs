@@ -31,6 +31,8 @@ pub mod dma;
 pub mod dtc;
 pub mod elc;
 pub mod gpio;
+#[cfg_attr(test, allow(dead_code))]
+mod gpt;
 pub mod i2c;
 pub mod icu;
 pub mod ipc;

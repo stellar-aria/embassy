@@ -904,7 +904,27 @@ mod tests {
             let u32_ = u as u32;
             assert_eq!(calibration_start(u).0, 0b011 << (8 * u32_));
             assert_eq!(stop_unit(u).0, 1 << (8 * u32_));
+            // The per-unit status bits the driver reads (53.2.11.1 ADSR ADACTn 0/1, CALACTn 16/17;
+            // ADERSR ADERFn 0/1; ADCALENDSR CALENDFn 0/1) and ADSGCR0.SGADS0 = unit.
+            let i = u as usize;
+            let s = crate::pac::adc::regs::Adsr(1 << u32_ | 1 << (16 + u32_));
+            assert!(s.adact(i) && s.calact(i) && !s.adact(1 - i) && !s.calact(1 - i));
+            assert!(crate::pac::adc::regs::Adersr(1 << u32_).aderf(i));
+            assert!(crate::pac::adc::regs::Adcalendsr(1 << u32_).calendf(i));
+            let mut g = crate::pac::adc::regs::Adsgcr0(0);
+            g.set_sgads(0, u as u8);
+            assert_eq!(g.0, u32_);
         }
+        // Scan group 0's end clear, enable and interrupt (ADSCANENDSCR, ADSGER, ADINTCR: bit 0).
+        let mut c = crate::pac::adc::regs::Adscanendscr(0);
+        c.set_scendc(0, true);
+        assert_eq!(c.0, 1);
+        let mut e = crate::pac::adc::regs::Adsger(0);
+        e.set_sgre(0, true);
+        assert_eq!(e.0, 1);
+        let mut n = crate::pac::adc::regs::Adintcr(0);
+        n.set_adie(0, true);
+        assert_eq!(n.0, 1);
     }
 
     #[test]

@@ -1050,6 +1050,26 @@ mod tests {
             assert_eq!(ccctl2cs(cmd).0, (cmd as u32) << 16);
         }
         assert_eq!(bmcfgch().0, 1 << 16 | 1 << 7 | 0x0F << 8);
+        // The per-CS field arrays (44.2.1.1 WRAPCFG.DSSFTCSn 12:8 / 28:24; 44.2.2.1
+        // BMCTL0.CH0CSnACC 1:0 / 3:2; 44.2.4 INTS/INTC DSTOCSn 4/5, CAFAILCSn 28/29, CASUCCSn
+        // 30/31).
+        use crate::pac::ospi::regs::{Bmctl0, Intc, Ints, Wrapcfg};
+        for cs in [0usize, 1] {
+            let mut w = Wrapcfg(0);
+            w.set_dssftcs(cs, 0x1F);
+            assert_eq!(w.0, 0x1F << (8 + 16 * cs));
+            let mut b = Bmctl0(0);
+            b.set_ch0csacc(cs, 0b11);
+            assert_eq!(b.0, 0b11 << (2 * cs));
+            let mut c = Intc(0);
+            c.set_dstocsc(cs, true);
+            c.set_cafailcsc(cs, true);
+            c.set_casuccsc(cs, true);
+            assert_eq!(c.0, 1 << (4 + cs) | 1 << (28 + cs) | 1 << (30 + cs));
+            let s = Ints(c.0);
+            assert!(s.dstocs(cs) && s.cafailcs(cs) && s.casuccs(cs));
+            assert!(!s.dstocs(1 - cs) && !s.cafailcs(1 - cs) && !s.casuccs(1 - cs));
+        }
         for mask in [0x01u8, 0x81, 0xFF] {
             assert_eq!(cdctl2(mask).0, !(mask as u32));
         }

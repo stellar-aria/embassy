@@ -255,12 +255,12 @@ pub(crate) fn gpt_sync_clock() {
     gtclkcr.write(|w| w.set_bpen(true));
 }
 
-/// Switch a peripheral clock by the procedure under 9.2.44 / 9.2.45, under the cross-core
-/// register lock: the modules it feeds module-stopped first when leaving a 1/n setting (n ≠ 1),
-/// `settle` CPU cycles, then the request / ready handshake (`sreq` sets or clears CKSREQ, `srdy`
-/// reads CKSRDY, `sel` writes CKSEL, `div` writes the divider).
+/// Switch a peripheral clock by the procedure under 9.2.44 / 9.2.45, with the cross-core
+/// register lock held by the caller: the modules it feeds module-stopped first when leaving a 1/n
+/// setting (n ≠ 1, `stop_first`), `settle` CPU cycles, then the request / ready handshake (`sreq`
+/// sets or clears CKSREQ, `srdy` reads CKSRDY, `sel` writes CKSEL, `div` writes the divider).
 #[allow(clippy::too_many_arguments)]
-fn switch_clock(
+fn switch_clock_locked(
     what: &str,
     stop_first: bool,
     modules: &[Module],
@@ -270,75 +270,77 @@ fn switch_clock(
     sel: impl Fn(),
     div: impl Fn(),
 ) {
-    crate::shared::with_register_lock(|| {
-        if stop_first {
-            for &m in modules {
-                set_module_stop_locked(m, true);
-            }
-            cortex_m::asm::delay(settle);
+    if stop_first {
+        for &m in modules {
+            set_module_stop_locked(m, true);
         }
-        let sysc = pac::SYSC;
-        sysc.prcr_s().write_value(prcr(true));
-        sreq(true);
-        wait_for(what, &srdy);
-        div();
-        sel();
-        sreq(false);
-        wait_for(what, || !srdy());
-        sysc.prcr_s().write_value(prcr(false));
-    })
+        cortex_m::asm::delay(settle);
+    }
+    let sysc = pac::SYSC;
+    sysc.prcr_s().write_value(prcr(true));
+    sreq(true);
+    wait_for(what, &srdy);
+    div();
+    sel();
+    sreq(false);
+    wait_for(what, || !srdy());
+    sysc.prcr_s().write_value(prcr(false));
 }
 
 /// Switch OCTACLK to source `sel` (OCTACKSEL code) divided by `div` (OCTACKDIV code), by the
 /// procedure under 9.2.45: both OSPI units module-stopped first when leaving a 1/n setting
 /// (n ≠ 1), then the OCTACKSREQ / OCTACKSRDY handshake. Returns MSTPCRB as it was (the caller
-/// restores OSPI1's bit once the clock is stable, ch17 note 3).
+/// restores OSPI1's bit once the clock is stable, ch17 note 3). All under the register lock.
 pub(crate) fn set_octaclk(sel: u8, div: u8) -> Mstpcrb {
     let sysc = pac::SYSC;
-    let before = pac::MSTP.mstpcrb().read();
-    switch_clock(
-        "OCTACLK switch",
-        sysc.octackdivcr().read().octackdiv() != 0,
-        &[Module::Ospi0, Module::Ospi1],
-        0,
-        |on| sysc.octackcr().modify(|w| w.set_octacksreq(on)),
-        || sysc.octackcr().read().octacksrdy(),
-        || sysc.octackcr().modify(|w| w.set_octacksel(sel)),
-        || sysc.octackdivcr().write(|w| w.set_octackdiv(div)),
-    );
-    before
+    crate::shared::with_register_lock(|| {
+        let before = pac::MSTP.mstpcrb().read();
+        switch_clock_locked(
+            "OCTACLK switch",
+            sysc.octackdivcr().read().octackdiv() != 0,
+            &[Module::Ospi0, Module::Ospi1],
+            0,
+            |on| sysc.octackcr().modify(|w| w.set_octacksreq(on)),
+            || sysc.octackcr().read().octacksrdy(),
+            || sysc.octackcr().modify(|w| w.set_octacksel(sel)),
+            || sysc.octackdivcr().write(|w| w.set_octackdiv(div)),
+        );
+        before
+    })
 }
 
 /// Switch USBCLK to source `sel` (USBCKSEL code) divided by `div` (USBCKDIV code), by the
 /// procedure in 9.2.44: both USB modules stopped first when leaving a 1/n setting (n ≠ 1), then
 /// the USBCKSREQ / USBCKSRDY handshake, with two USBCLK cycles after the module stop (step 1).
-/// Returns MSTPCRB as it was.
+/// Returns MSTPCRB as it was. All under the register lock.
 ///
 /// Does nothing if USBCLK already is `sel` / `div`. A real switch away from 1/n would module-stop
 /// USBHS, so it panics while USBHS runs.
 pub(crate) fn set_usbclk(sel: u8, div: u8) -> Mstpcrb {
     let sysc = pac::SYSC;
-    let before = pac::MSTP.mstpcrb().read();
-    if sysc.usbckcr().read().usbcksel() == sel && sysc.usbckdivcr().read().usbckdiv() == div {
-        return before;
-    }
-    let stop_first = sysc.usbckdivcr().read().usbckdiv() != 0;
-    if stop_first {
-        assert!(
-            before.mstpb12(),
-            "embassy-ra: USBCLK can't change while USBHS runs (the switch stops both USB modules, 9.2.44)"
+    crate::shared::with_register_lock(|| {
+        let before = pac::MSTP.mstpcrb().read();
+        if sysc.usbckcr().read().usbcksel() == sel && sysc.usbckdivcr().read().usbckdiv() == div {
+            return before;
+        }
+        let stop_first = sysc.usbckdivcr().read().usbckdiv() != 0;
+        if stop_first {
+            assert!(
+                before.mstpb12(),
+                "embassy-ra: USBCLK can't change while USBHS runs (the switch stops both USB modules, 9.2.44)"
+            );
+        }
+        switch_clock_locked(
+            "USBCLK switch",
+            stop_first,
+            &[Module::Usbfs, Module::Usbhs],
+            // Two USBCLK cycles after the module stop (9.2.44 step 1).
+            1000,
+            |on| sysc.usbckcr().modify(|w| w.set_usbcksreq(on)),
+            || sysc.usbckcr().read().usbcksrdy(),
+            || sysc.usbckcr().modify(|w| w.set_usbcksel(sel)),
+            || sysc.usbckdivcr().write(|w| w.set_usbckdiv(div)),
         );
-    }
-    switch_clock(
-        "USBCLK switch",
-        stop_first,
-        &[Module::Usbfs, Module::Usbhs],
-        // Two USBCLK cycles after the module stop (9.2.44 step 1).
-        1000,
-        |on| sysc.usbckcr().modify(|w| w.set_usbcksreq(on)),
-        || sysc.usbckcr().read().usbcksrdy(),
-        || sysc.usbckcr().modify(|w| w.set_usbcksel(sel)),
-        || sysc.usbckdivcr().write(|w| w.set_usbckdiv(div)),
-    );
-    before
+        before
+    })
 }

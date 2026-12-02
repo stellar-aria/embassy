@@ -800,7 +800,7 @@ impl<'d, M: DriverMode> I2c<'d, M> {
     fn finish_flags(&self) {
         let r = self.regs;
         r.icmr3().write(|w| w.set_ackwp(true));
-        r.icmr3().write_value(pac::iic::regs::Icmr3(0));
+        r.icmr3().write(|_| {});
         self.clear(&[Flag::Nackf, Flag::Stop]);
     }
 
@@ -832,7 +832,7 @@ impl<'d, M: DriverMode> I2c<'d, M> {
     /// The address byte (write) after a (re)start: TEND after it, so a NACK is the address's.
     async fn send_address(&mut self, addr: u8) -> Result<(), Error> {
         self.wait(Flag::Tdre, true).await?;
-        self.regs.icdrt().write_value(pac::iic::regs::Icdrt(addr << 1));
+        self.regs.icdrt().write(|w| w.set_icdrt(addr << 1));
         self.wait(Flag::Tend, true).await
     }
 
@@ -840,7 +840,7 @@ impl<'d, M: DriverMode> I2c<'d, M> {
     async fn send_bytes(&mut self, bytes: &[u8]) -> Result<(), Error> {
         for &b in bytes {
             self.wait(Flag::Tdre, false).await?;
-            self.regs.icdrt().write_value(pac::iic::regs::Icdrt(b));
+            self.regs.icdrt().write(|w| w.set_icdrt(b));
         }
         Ok(())
     }
@@ -859,7 +859,7 @@ impl<'d, M: DriverMode> I2c<'d, M> {
     async fn receive(&mut self, addr: u8, ops: &mut [Operation<'_>], end_stop: bool) -> Result<(), Error> {
         let r = self.regs;
         self.wait(Flag::Tdre, true).await?;
-        r.icdrt().write_value(pac::iic::regs::Icdrt(addr << 1 | 1));
+        r.icdrt().write(|w| w.set_icdrt(addr << 1 | 1));
         self.wait(Flag::Rdrf, true).await?;
         let total: usize = ops
             .iter()
@@ -900,7 +900,7 @@ impl<'d, M: DriverMode> I2c<'d, M> {
                 panic!("embassy-ra: I2C restart stuck");
             }
             r.icmr3().write(|w| w.set_ackwp(true));
-            r.icmr3().write_value(pac::iic::regs::Icmr3(0));
+            r.icmr3().write(|_| {});
         }
         Ok(())
     }
@@ -1032,7 +1032,7 @@ impl<'d, M: DriverMode> I2c<'d, M> {
 impl<M: DriverMode> Drop for I2c<'_, M> {
     fn drop(&mut self) {
         let r = self.regs;
-        r.icier().write_value(pac::iic::regs::Icier(0));
+        r.icier().write(|_| {});
         if let Some(irqs) = self.irqs {
             for (slot, event) in irqs {
                 cortex_m::peripheral::NVIC::mask(slot);
@@ -1041,7 +1041,7 @@ impl<M: DriverMode> Drop for I2c<'_, M> {
                 cortex_m::peripheral::NVIC::unpend(slot);
             }
         }
-        r.iccr1().write_value(pac::iic::regs::Iccr1(0));
+        r.iccr1().write(|_| {});
         crate::shared::set_module_stop(self.module, true);
         // The pins go back to their reset state (PeripheralPin's drop), then the channel is free.
         for p in &mut self._pins {

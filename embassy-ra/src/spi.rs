@@ -322,9 +322,9 @@ impl<'d, M: DriverMode> Spi<'d, M> {
         // SPCR2 and SPDECR survive a module stop: whatever a previous driver (or program) left
         // there, loopback included, goes (43.2.2, 43.2.4).
         let r = T::regs();
-        r.spcr().write_value(pac::spi::regs::Spcr(0));
-        r.spcr2().write_value(pac::spi::regs::Spcr2(0));
-        r.spdecr().write_value(pac::spi::regs::Spdecr(0));
+        r.spcr().write(|_| {});
+        r.spcr2().write(|_| {});
+        r.spdecr().write(|_| {});
         let mut this = Self {
             regs: T::regs(),
             claim: T::CLAIM,
@@ -479,7 +479,7 @@ impl<'d, M: DriverMode> Spi<'d, M> {
                 } else {
                     0
                 };
-                r.spdr().write_value(pac::spi::regs::Spdr(w));
+                r.spdr().write(|v| v.set_spd(w));
                 sent += 1;
             }
             let avail = r.sprfsr().read().rfdn() as usize;
@@ -676,7 +676,7 @@ impl<'d> Spi<'d, Async> {
             } else {
                 0
             };
-            r.spdr().write_value(pac::spi::regs::Spdr(w));
+            r.spdr().write(|v| v.set_spd(w));
         };
         let rx_chain = async {
             for (start, end) in segments(n, [common, h, t]) {
@@ -853,7 +853,7 @@ spi_bus_async!(u32);
 
 impl<M: DriverMode> Drop for Spi<'_, M> {
     fn drop(&mut self) {
-        self.regs.spcr().write_value(pac::spi::regs::Spcr(0));
+        self.regs.spcr().write(|_| {});
         crate::shared::set_module_stop(self.module, true);
         // The pins go back to their reset state (PeripheralPin's drop), then the channel is free.
         for p in &mut self._pins {
@@ -1016,8 +1016,8 @@ mod tests {
         }
         for s in [0u32, 0xFFFF_FFFF, 0x8200_0000, 0x2100_0000, 0x1C80_0000, 0x0200_0000] {
             let s = pac::spi::regs::Spsr(s);
-            assert_eq!(spsrc_for(s, true).0, s.0 & (1 << 24 | 1 << 26 | 1 << 27 | 1 << 28));
-            assert_eq!(spsrc_for(s, false).0, s.0 & 0xFD80_0000);
+            assert_eq!(spsrc_for(s, true).0, s.0 & (1 << 24 | 1 << 26 | 1 << 27 | 1 << 28)); // raw-reg: a test value
+            assert_eq!(spsrc_for(s, false).0, s.0 & 0xFD80_0000); // raw-reg: a test value
         }
     }
 

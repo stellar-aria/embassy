@@ -160,11 +160,11 @@ impl sealed::Instance for USBHS {
         let fifo = pac::USBHS.cfifo();
         let mut chunks = buf.chunks_exact_mut(4);
         for c in &mut chunks {
-            c.copy_from_slice(&fifo.read().0.to_le_bytes()); // raw-reg: FIFO data word
+            c.copy_from_slice(&fifo.read().fifoport().to_le_bytes());
         }
         let rest = chunks.into_remainder();
         if !rest.is_empty() {
-            let w = fifo.read().0.to_le_bytes(); // raw-reg: FIFO data word
+            let w = fifo.read().fifoport().to_le_bytes();
             rest.copy_from_slice(&w[..rest.len()]);
         }
     }
@@ -176,13 +176,13 @@ impl sealed::Instance for USBHS {
         let mut chunks = data.chunks_exact(4);
         for c in &mut chunks {
             r.cfifo()
-                .write_value(pac::usbhs::regs::Cfifo(u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
+                .write(|w| w.set_fifoport(u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
         }
         let rest = chunks.remainder();
         if !rest.is_empty() {
             r.cfifosel().modify(|w| w.set_mbw(MBW_8));
             for &b in rest {
-                r.cfifohh().write_value(pac::usbhs::regs::Cfifohh(b));
+                r.cfifohh().write(|w| w.set_fifoport(b));
             }
         }
     }

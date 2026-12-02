@@ -97,7 +97,8 @@ Only the RA8M2 (`r7ka8m2jf` feature), on both cores, running Secure:
   tokens are STALLed (USBHS, bcdUSB 0x0210 without LPM). FIFO transfers are CPU copies (no DMA yet): bulk echo ~0.9 MB/s
   at full speed, ~34 MB/s at high speed (both directions, EK-RA8M2, I-cache on); isochronous 1024-byte packets every
   microframe without loss. Code runs from MRAM, so turn the I-cache on (`SCB::enable_icache`, the application's
-  choice): with it off, high-speed isochronous OUT keeps up only in some code layouts (seen losing 13 of 64 packets). On the EK-RA8M2 the device role needs P500 low (J11, USBFS) or PD07 low (J7, USBHS).
+  choice): with it off, high-speed isochronous OUT keeps up only in some code layouts (seen losing 13 of 64
+  packets). On the EK-RA8M2 the device role needs P500 low (J11, USBFS) or PD07 low (J7, USBHS).
   Host-side tests: `tests/ra-usb-host` (nusb, plus raw usbfs ioctls for isochronous) through `tests/ra/run-usb.sh
   usb_fs`, `usb_fs_ep0_8`, `usb_hs`, `usb_hs_fs`; install `99-embassy-ra-usb.rules` for access.
 - **ELC software events** (`elc::software_event(n)`): `icu::Event::ELC_SWEVT0`/`ELC_SWEVT1`, for starting a DTC or DMA
@@ -148,10 +149,15 @@ hand-written bit masks or computed addresses. The generator drops the SVD's enum
 (`'0'`, `'01'`, `'1xx'`), so fields are plain bools and integers, and the transforms in `data/transforms/` fix the
 SVD's shape where it gets in the way: register and field arrays (`ICU.DELSR[n]`, `IPC.CH[n]`, `PORT.PCNTR3.POSR[pin]`,
 the ADC's per-unit bits), fields the SVD leaves out (reserved bits that must be written 1, IPC's CLR bits), and the
-USBFS block given USBHS's shape. Whole-register values are built by small functions pinned by host tests.
-`scripts/raw-regs.sh` lists any hand-written register access left; the few on purpose carry a `raw-reg:` comment:
-Arm core registers (cache maintenance, MPU, MSCR: not in Renesas's SVD), flash-resident calibration and version data,
-the OSPI memory window and RAM buffers, and diagnostic dumps of a whole register.
+USBFS block given USBHS's shape. The configuration words (clock dividers, PLLs, SPI/I²C/SSIE/ADC/DMAC/OSPI set-up,
+PmnPFS) are built by small functions pinned by host tests against the values the earlier bit-mask code wrote; simple
+writes set their fields inline (`write(|w| w.set_trreq(true))`). `scripts/raw-regs.sh` lists any hand-written register
+access left; the sites that stay on purpose carry a `raw-reg:` comment (a whole file: `//! raw-reg-file:` in its module
+doc): Arm core registers (cache maintenance, MPU, MSCR: not in Renesas's SVD); VSCR's address handed to the no-TCM
+voltage-switch `asm!` block; flash-resident calibration and version data; the OSPI memory window and the flash chip's
+own status bits; RAM buffers, DMA scratch words and the shared-state markers; diagnostic dumps of a whole register;
+values that aren't register bits (ADC channel numbers, the USB driver's own event bits, a counter half-value); and
+test-only literals.
 
 ## Tests
 

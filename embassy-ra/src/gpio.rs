@@ -121,24 +121,28 @@ fn pfs_reset_keep_pdr(p: &mut Pfs, port: u8, pin: u8) {
     p.set_pdr(pdr);
 }
 
-/// The PORT blocks by port number (0–D). Ports 1–4 have the v2 layout (event registers after
-/// PCNTR3); PCNTR1–3 sit at the same offsets in both, which is all a pin uses.
-const PORTS: [*mut (); 14] = [
-    pac::PORT0.as_ptr(),
-    pac::PORT1.as_ptr(),
-    pac::PORT2.as_ptr(),
-    pac::PORT3.as_ptr(),
-    pac::PORT4.as_ptr(),
-    pac::PORT5.as_ptr(),
-    pac::PORT6.as_ptr(),
-    pac::PORT7.as_ptr(),
-    pac::PORT8.as_ptr(),
-    pac::PORT9.as_ptr(),
-    pac::PORTA.as_ptr(),
-    pac::PORTB.as_ptr(),
-    pac::PORTC.as_ptr(),
-    pac::PORTD.as_ptr(),
-];
+/// Port `n`'s PORT block (0–D). Ports 1–4 have the v2 layout (event registers after PCNTR3);
+/// PCNTR1–3 sit at the same offsets in both, which is all a pin uses. A `match`, not a table, so
+/// the compiler can make it arithmetic (the blocks are evenly spaced) instead of a load.
+#[inline(always)]
+fn port_block(n: u8) -> *mut () {
+    match n {
+        0 => pac::PORT0.as_ptr(),
+        1 => pac::PORT1.as_ptr(),
+        2 => pac::PORT2.as_ptr(),
+        3 => pac::PORT3.as_ptr(),
+        4 => pac::PORT4.as_ptr(),
+        5 => pac::PORT5.as_ptr(),
+        6 => pac::PORT6.as_ptr(),
+        7 => pac::PORT7.as_ptr(),
+        8 => pac::PORT8.as_ptr(),
+        9 => pac::PORT9.as_ptr(),
+        10 => pac::PORTA.as_ptr(),
+        11 => pac::PORTB.as_ptr(),
+        12 => pac::PORTC.as_ptr(),
+        _ => pac::PORTD.as_ptr(),
+    }
+}
 
 /// Read-modify-write a pin's PmnPFS: unlock PWPR (B0WI = 0, then PFSWE = 1), write, relock
 /// (PFSWE = 0, then B0WI = 1), all under the HAL's cross-core lock: PWPR is one register for
@@ -161,7 +165,7 @@ pub(crate) trait SealedPin {
     #[inline]
     fn block(&self) -> Port {
         // Safety: a PORT block; PCNTR1–3, all a pin uses, are laid out alike in v1 and v2.
-        unsafe { Port::from_ptr(PORTS[self.port_pin().0 as usize] as _) }
+        unsafe { Port::from_ptr(port_block(self.port_pin().0) as _) }
     }
 
     /// Route the pin to peripheral function `psel` (PmnPFS.PSEL, the manual's pin function
@@ -582,6 +586,24 @@ mod tests {
     /// Each PmnPFS change the driver makes equals what the bit-mask code before the PAC
     /// conversion produced (masks written out: PDR 2, PCR 4, NCODR 6, DSCR 11:10, EOFR 13:12,
     /// ISEL 14, ASEL 15, PMR 16, PSEL 28:24), from several starting values.
+    /// PCNTR1–3's per-pin field arrays (20.2.1–20.2.3): PODR n at 16 + n, PIDR n at n, POSR n at
+    /// n, PORR n at 16 + n.
+    #[test]
+    fn pcntr_arrays() {
+        use crate::pac::port_v1::regs::{Pcntr1, Pcntr2, Pcntr3};
+        for n in 0..16usize {
+            let mut s = Pcntr3(0);
+            s.set_posr(n, true);
+            assert_eq!(s.0, 1 << n);
+            let mut r = Pcntr3(0);
+            r.set_porr(n, true);
+            assert_eq!(r.0, 1 << (16 + n));
+            assert!(Pcntr1(1 << (16 + n)).podr(n));
+            assert!(!Pcntr1(1 << n).podr(n));
+            assert!(Pcntr2(1 << n).pidr(n));
+        }
+    }
+
     #[test]
     fn pfs_values() {
         use crate::pac::pfs::regs::Pfs;

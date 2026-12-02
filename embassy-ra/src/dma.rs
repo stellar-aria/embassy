@@ -174,22 +174,23 @@ fn dmcra_block(units: usize) -> Dmcra {
     v
 }
 
-/// The DMAC channels, by number.
-const CHANNELS: [pac::dmac::Dmac; 8] = [
-    pac::DMAC00,
-    pac::DMAC01,
-    pac::DMAC02,
-    pac::DMAC03,
-    pac::DMAC04,
-    pac::DMAC05,
-    pac::DMAC06,
-    pac::DMAC07,
-];
 /// Polls waiting for a stopped channel to go idle.
 const STOP_POLLS: u32 = 1_000_000;
 
+/// DMAC channel `n`'s registers. A `match`, not a table, so the compiler can make it arithmetic
+/// (the channels are evenly spaced) instead of a load.
+#[inline(always)]
 fn regs(n: u8) -> pac::dmac::Dmac {
-    CHANNELS[n as usize]
+    match n {
+        0 => pac::DMAC00,
+        1 => pac::DMAC01,
+        2 => pac::DMAC02,
+        3 => pac::DMAC03,
+        4 => pac::DMAC04,
+        5 => pac::DMAC05,
+        6 => pac::DMAC06,
+        _ => pac::DMAC07,
+    }
 }
 
 /// This core's ICU DELSRn (14.2.18): DMAC channel n's trigger event.
@@ -379,7 +380,7 @@ impl<'d> Dma<'d> {
         crate::claim::claim_or_panic(crate::claim::Resource::DmaChannel(n));
         // DMAC0 and DTC0, or DMAC1 and DTC1 (one module-stop bit per pair, 11.2).
         crate::shared::set_module_stop(crate::shared::Module::dmac(core), false);
-        pac::DMA0.dmast().write_value(pac::dma::regs::Dmast(1));
+        pac::DMA0.dmast().write(|w| w.set_dmst(true));
 
         SLOT_CHANNEL[I::IRQ as usize].store(n, Ordering::Relaxed);
         let event = Event(0x040 + 8 * core as u16 + n as u16);
@@ -743,14 +744,14 @@ impl Drop for Dma<'_> {
 /// Stop channel `n`: transfers off, wait until idle, trigger unlinked, flags cleared.
 fn stop(n: u8) {
     let r = regs(n);
-    r.dmreq().write_value(pac::dmac::regs::Dmreq(0));
+    r.dmreq().write(|_| {});
     r.dmcnt().write(|_| {});
     // The buffers' borrows end after this; a channel still active could keep writing them.
     if !(0..STOP_POLLS).any(|_| !r.dmsts().read().act()) {
         panic!("embassy-ra: DMA channel {} did not stop", n);
     }
     delsr(n).write(|_| {});
-    r.dmsts().write_value(pac::dmac::regs::Dmsts(0));
+    r.dmsts().write(|_| {});
 }
 
 use crate::cache::LINE;

@@ -973,8 +973,8 @@ mod tests {
             MST | CKS | 1 << 12 | swl(0b011) | dwl(0b110) | 1 << 4 | 0b11 << 22
         );
         assert_eq!(bits_per_frame(&c), 256);
-        assert_eq!(ssiofr(&c).0 & 0b11, 0b01);
-        assert_eq!(ssiofr(&Config::default()).0 & 0b11, 0b00);
+        assert_eq!(ssiofr(&c).omod(), 0b01);
+        assert_eq!(ssiofr(&Config::default()).omod(), 0b00);
     }
 
     #[test]

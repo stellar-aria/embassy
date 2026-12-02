@@ -56,10 +56,10 @@ impl sealed::Instance for USBFS {
         let fifo = pac::USBFS.cfifo();
         let mut chunks = buf.chunks_exact_mut(2);
         for c in &mut chunks {
-            c.copy_from_slice(&fifo.read().0.to_le_bytes()); // raw-reg: FIFO data word
+            c.copy_from_slice(&fifo.read().fifoport().to_le_bytes());
         }
         if let [last] = chunks.into_remainder() {
-            *last = fifo.read().0 as u8; // raw-reg: FIFO data word
+            *last = fifo.read().fifoport() as u8;
         }
     }
 
@@ -69,11 +69,10 @@ impl sealed::Instance for USBFS {
         let r = pac::USBFS;
         let mut chunks = data.chunks_exact(2);
         for c in &mut chunks {
-            r.cfifo()
-                .write_value(pac::usbfs::regs::Cfifo(u16::from_le_bytes([c[0], c[1]])));
+            r.cfifo().write(|w| w.set_fifoport(u16::from_le_bytes([c[0], c[1]])));
         }
         if let [last] = chunks.remainder() {
-            r.cfifol().write_value(pac::usbfs::regs::Cfifol(*last));
+            r.cfifol().write(|w| w.set_fifoport(*last));
         }
     }
 }

@@ -309,9 +309,25 @@ pub(crate) fn with_register_lock<R>(f: impl FnOnce() -> R) -> R {
     }
 }
 
+mod sealed_mstp {
+    pub trait Sealed {}
+}
+
+/// A module stop control register's value type (MSTPCRA–E).
+pub trait MstpRegister: sealed_mstp::Sealed + Copy {}
+
+macro_rules! mstp_register {
+    ($($t:ident),*) => {$(
+        impl sealed_mstp::Sealed for crate::pac::mstp::regs::$t {}
+        impl MstpRegister for crate::pac::mstp::regs::$t {}
+    )*};
+}
+mstp_register!(Mstpcra, Mstpcrb, Mstpcrc, Mstpcrd, Mstpcre);
+
 /// Read-modify-write a module stop register (`pac::MSTP.mstpcrb()`, ...) through its fields,
-/// under the cross-core lock: both cores write these, so every HAL write goes through here.
-pub fn modify_mstp<T: Copy>(reg: crate::pac::common::Reg<T, crate::pac::common::RW>, f: impl FnOnce(&mut T)) {
+/// under the cross-core lock: both cores write these, so every HAL write goes through here. Takes
+/// only the MSTPCRx registers.
+pub fn modify_mstp<T: MstpRegister>(reg: crate::pac::common::Reg<T, crate::pac::common::RW>, f: impl FnOnce(&mut T)) {
     with_register_lock(|| reg.modify(f));
 }
 

@@ -39,14 +39,7 @@ const PCLKD_HZ: u32 = 250_000_000;
 // The tick rate embassy-time is built for (tick-hz-62_500_000) is PCLKD / 4.
 const _: () = core::assert!(PCLKD_HZ / 4 == TICK_HZ && embassy_time_driver::TICK_HZ == TICK_HZ as u64);
 
-/// GTCR (22.2.13): MD = 0 saw-wave PWM, TPCS = 0b0010 GTCLK/4, CST running or not.
-fn gtcr(run: bool) -> pac::gpt32::regs::Gtcr {
-    let mut v = pac::gpt32::regs::Gtcr(0);
-    v.set_md(0);
-    v.set_tpcs(0b0010);
-    v.set_cst(run);
-    v
-}
+use crate::gpt::time_gtcr as gtcr;
 #[cfg(all(feature = "time-driver-gpt320", feature = "time-driver-gpt321"))]
 compile_error!("embassy-ra: enable one time driver, time-driver-gpt320 or time-driver-gpt321");
 
@@ -140,9 +133,9 @@ impl GptDriver {
         g.gtst().write(|_| {});
         // Only software (GTCR.CST) starts, stops and clears this counter: no hardware sources a
         // previous program may have set (GTSSR/GTPSR/GTCSR, 22.2.5-22.2.7).
-        g.gtssr().write_value(pac::gpt32::regs::Gtssr(0));
-        g.gtpsr().write_value(pac::gpt32::regs::Gtpsr(0));
-        g.gtcsr().write_value(pac::gpt32::regs::Gtcsr(0));
+        g.gtssr().write(|_| {});
+        g.gtpsr().write(|_| {});
+        g.gtcsr().write(|_| {});
 
         icu::bind(SLOT_OVF, CH.ovf);
         icu::bind(SLOT_HALF, CH.ccmpb);
