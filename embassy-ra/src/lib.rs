@@ -102,6 +102,7 @@ macro_rules! bind_interrupts {
     }
 }
 pub mod rcc;
+pub mod sdram;
 pub mod shared;
 pub mod spi;
 pub mod ssie;

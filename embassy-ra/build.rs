@@ -19,7 +19,13 @@ const HAL_OWNED: &[&str] = &[
     "port_v2",
     "dma_v1",
     "elc_v1",
+    "gpt_gtclk_v1",
+    // The bus controller: its SDRAM controller is handed out as the synthetic `SDRAM` singleton.
+    "bus_v1",
 ];
+
+/// Singletons with no metadata peripheral of their own, after the metadata's in the claim table.
+const SYNTHETIC: &[&str] = &["SDRAM"];
 
 /// Bump when `SharedState`'s layout changes in a way its sources below don't show.
 const SHARED_LAYOUT_VERSION: &str = "shared-v1";
@@ -60,6 +66,9 @@ fn main() {
             continue;
         }
         singletons.push(p.name.to_string());
+    }
+    for s in SYNTHETIC {
+        singletons.push(s.to_string());
     }
     // Pins: all of the chip's, or with a package feature (`pkg-bga169`, ...) only the ones that
     // package bonds out (from the datasheet's pin list, in the metadata).
@@ -275,14 +284,66 @@ fn main() {
     writeln!(
         g,
         "/// Peripheral instances in the claim table.\npub const PERIPHERAL_COUNT: usize = {};",
-        METADATA.peripherals.len()
+        METADATA.peripherals.len() + SYNTHETIC.len()
     )
     .unwrap();
     writeln!(g, "/// Each peripheral's index in the claim table (`claim::Resource::Peripheral`).\n#[allow(dead_code)]\npub mod peripheral_index {{").unwrap();
     for (i, p) in METADATA.peripherals.iter().enumerate() {
         writeln!(g, "    pub const {}: u16 = {};", p.name, i).unwrap();
     }
+    for (i, s) in SYNTHETIC.iter().enumerate() {
+        writeln!(g, "    pub const {}: u16 = {};", s, METADATA.peripherals.len() + i).unwrap();
+    }
     writeln!(g, "}}").unwrap();
+
+    // SDRAM pins (User's Manual 20.6, PSEL 11): each function on one pin. Pins32 / Pins16 hold the
+    // pins a 32- / 16-bit bus space uses (Table 15.37: A2–A16; 15.6.13.2: A1–A15), generated only
+    // when the package bonds them all out (cfg `sdram_pins32` / `sdram_pins16`).
+    println!("cargo::rustc-check-cfg=cfg(sdram_pins32)");
+    println!("cargo::rustc-check-cfg=cfg(sdram_pins16)");
+    let mut sp = String::new();
+    for (name, addr, dq, dqm, cfg) in [
+        ("Pins32", 2..=16u8, 32u8, 4u8, "sdram_pins32"),
+        ("Pins16", 1..=15u8, 16, 2, "sdram_pins16"),
+    ] {
+        let funcs: Vec<String> = addr
+            .map(|i| format!("A{i}"))
+            .chain((0..dq).map(|i| format!("DQ{i}")))
+            .chain((0..dqm).map(|i| format!("DQM{i}")))
+            .chain(["SDCLK", "CKE", "SDCS", "RAS", "CAS", "WE"].map(String::from))
+            .collect();
+        let found: Vec<Option<&str>> = funcs
+            .iter()
+            .map(|f| {
+                METADATA
+                    .pin_functions
+                    .iter()
+                    .find(|p| p.psel == 11 && p.signal == f && pins.iter().any(|q| q.name == p.pin))
+                    .map(|p| p.pin)
+            })
+            .collect();
+        let table = funcs
+            .iter()
+            .zip(&found)
+            .filter_map(|(f, p)| p.map(|p| format!("(\"{f}\", \"{p}\")")))
+            .collect::<Vec<_>>()
+            .join(", ");
+        writeln!(sp, "/// `{name}`'s functions and pins, for the tests.\n#[allow(dead_code)]\npub(crate) const {}: &[(&str, &str)] = &[{table}];", name.to_uppercase()).unwrap();
+        if found.iter().all(|p| p.is_some()) {
+            println!("cargo:rustc-cfg={cfg}");
+            writeln!(sp, "/// The pins of SDRAM on a {} bus space, one field per function (lower case).\npub struct {name}<'d> {{", if name == "Pins32" { "32-bit" } else { "16-bit" }).unwrap();
+            for (f, p) in funcs.iter().zip(&found) {
+                writeln!(sp, "    pub {}: embassy_hal_internal::Peri<'d, crate::peripherals::{}>,", f.to_lowercase(), p.unwrap()).unwrap();
+            }
+            writeln!(sp, "}}").unwrap();
+            writeln!(sp, "impl<'d> {name}<'d> {{\n    /// Claim and route every pin to its SDRAM function (PSEL 11, PMR = 1), high-speed drive.\n    #[allow(dead_code)]\n    pub(crate) fn route(self) -> [crate::gpio::PeripheralPin<'d>; {}] {{\n        [", funcs.len()).unwrap();
+            for f in &funcs {
+                writeln!(sp, "            crate::gpio::PeripheralPin::new(self.{}, 11, crate::gpio::Drive::HighSpeedHigh),", f.to_lowercase()).unwrap();
+            }
+            writeln!(sp, "        ]\n    }}\n}}").unwrap();
+        }
+    }
+    fs::write(out.join("sdram_pins.rs"), sp).unwrap();
 
     // A hash of everything the two cores' images must agree on for the shared state: chip, HAL
     // version, the ordered peripheral and pin lists (claim indices), and the shared layout's own
@@ -299,6 +360,9 @@ fn main() {
     }
     for p in METADATA.peripherals {
         h.str(p.name);
+    }
+    for s in SYNTHETIC {
+        h.str(s);
     }
     for pin in METADATA.pins {
         h.str(pin.name);
