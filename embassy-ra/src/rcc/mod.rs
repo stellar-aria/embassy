@@ -49,6 +49,11 @@ pub(crate) enum UsbClkSrc {
     Pll2Q = 0b1001,
 }
 
+#[cfg(feature = "_test")]
+pub(crate) fn __may_switch_bclka(sdram_enabled: bool) -> bool {
+    values::may_switch_bclka(sdram_enabled)
+}
+
 /// The SDRAM clock: BCLKA if configured (BCKCR.EBCKASEL = 1), else BCLK (Table 9.2).
 #[cfg(not(test))]
 pub fn sdclk() -> crate::time::Hertz {

@@ -158,12 +158,12 @@ impl core::fmt::Debug for Registers {
         write!(
             f,
             "Registers {{ sdccr: {:#x}, sdtr: {:#x}, sdrfcr: {:#x}, sdir: {:#x}, sdadr: {:#x}, sdmod: {:#x}, cl: {} }}",
-            self.sdccr.0, // raw-reg: a diagnostic dump of the register
-            self.sdtr.0,  // raw-reg: a diagnostic dump of the register
+            self.sdccr.0,  // raw-reg: a diagnostic dump of the register
+            self.sdtr.0,   // raw-reg: a diagnostic dump of the register
             self.sdrfcr.0, // raw-reg: a diagnostic dump of the register
-            self.sdir.0,  // raw-reg: a diagnostic dump of the register
-            self.sdadr.0, // raw-reg: a diagnostic dump of the register
-            self.sdmod.0, // raw-reg: a diagnostic dump of the register
+            self.sdir.0,   // raw-reg: a diagnostic dump of the register
+            self.sdadr.0,  // raw-reg: a diagnostic dump of the register
+            self.sdmod.0,  // raw-reg: a diagnostic dump of the register
             self.cl
         )
     }

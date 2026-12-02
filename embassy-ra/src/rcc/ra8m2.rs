@@ -209,7 +209,7 @@ pub(crate) fn apply(config: &Config, clocks: &Clocks) {
             && sysc.bckcr().read() == bckcr_async();
         if !same {
             assert!(
-                may_switch_bclka(pac::BUS.sdccr().read().exenb()),
+                may_switch_bclka(crate::sdram::sdram_enabled()),
                 "embassy-ra: BCLKA can't change while SDRAM access is on (the switch stops SDCLK, 9.2.62)"
             );
             let leaving_1n = sysc.bckadivcr().read().bckackdiv() != 0;
