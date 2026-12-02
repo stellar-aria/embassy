@@ -92,43 +92,107 @@ impl Default for Config {
     }
 }
 
-// ICCR1 (39.2.1).
-const ICCR1_IICRST: u8 = 1 << 6;
-const ICCR1_ICE: u8 = 1 << 7;
-// ICCR2 (39.2.2).
-const ICCR2_ST: u8 = 1 << 1;
-const ICCR2_RS: u8 = 1 << 2;
-const ICCR2_SP: u8 = 1 << 3;
-const ICCR2_TRS: u8 = 1 << 5;
-const ICCR2_MST: u8 = 1 << 6;
-const ICCR2_BBSY: u8 = 1 << 7;
-// ICMR1 (39.2.3): CKS 6:4; BCWP (bit 3) = 1 leaves BC alone.
-const ICMR1_BCWP: u8 = 1 << 3;
-// ICMR2 (39.2.4): count SCL low and high for the timeout, long mode.
-const ICMR2_TMOL: u8 = 1 << 1;
-const ICMR2_TMOH: u8 = 1 << 2;
-// ICMR3 (39.2.5).
-const ICMR3_ACKBT: u8 = 1 << 3;
-const ICMR3_ACKWP: u8 = 1 << 4;
-const ICMR3_WAIT: u8 = 1 << 6;
-// ICFER (39.2.6).
-const ICFER_TMOE: u8 = 1 << 0;
-const ICFER_MALE: u8 = 1 << 1;
-const ICFER_NACKE: u8 = 1 << 4;
-const ICFER_NFE: u8 = 1 << 5;
-const ICFER_SCLE: u8 = 1 << 6;
-const ICFER_FMPE: u8 = 1 << 7;
-// ICSR2 (39.2.10); TMOF to TEND clear by writing 0.
-pub(crate) const ICSR2_TMOF: u8 = 1 << 0;
-pub(crate) const ICSR2_AL: u8 = 1 << 1;
-const ICSR2_START: u8 = 1 << 2;
-const ICSR2_STOP: u8 = 1 << 3;
-pub(crate) const ICSR2_NACKF: u8 = 1 << 4;
-const ICSR2_RDRF: u8 = 1 << 5;
-const ICSR2_TEND: u8 = 1 << 6;
-const ICSR2_TDRE: u8 = 1 << 7;
-/// ICBRL/ICBRH bits 7:5 are written 1 (39.2.15, 39.2.16).
-const ICBR_ONES: u8 = 0b111 << 5;
+use pac::iic::regs::{Icbrh, Icbrl, Icfer, Icier, Icmr1, Icmr2, Icsr2};
+
+/// The ICSR2 flags (39.2.10) the driver waits for or clears.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub(crate) enum Flag {
+    Start,
+    Stop,
+    Nackf,
+    Rdrf,
+    Tend,
+    Tdre,
+}
+
+impl Flag {
+    fn is_set(self, s: Icsr2) -> bool {
+        match self {
+            Flag::Start => s.start(),
+            Flag::Stop => s.stop(),
+            Flag::Nackf => s.nackf(),
+            Flag::Rdrf => s.rdrf(),
+            Flag::Tend => s.tend(),
+            Flag::Tdre => s.tdre(),
+        }
+    }
+
+    fn set(self, w: &mut Icsr2, v: bool) {
+        match self {
+            Flag::Start => w.set_start(v),
+            Flag::Stop => w.set_stop(v),
+            Flag::Nackf => w.set_nackf(v),
+            Flag::Rdrf => w.set_rdrf(v),
+            Flag::Tend => w.set_tend(v),
+            Flag::Tdre => w.set_tdre(v),
+        }
+    }
+}
+
+/// The ICSR2 write that clears `flags`: TMOF to TEND clear by writing 0 and ignore a 1 (39.2.10),
+/// so 0 to `flags` and 1 to every other flag.
+fn icsr2_clearing(flags: &[Flag]) -> Icsr2 {
+    let mut v = Icsr2(0);
+    v.set_tmof(true);
+    v.set_al(true);
+    for f in [Flag::Start, Flag::Stop, Flag::Nackf, Flag::Rdrf, Flag::Tend, Flag::Tdre] {
+        f.set(&mut v, !flags.contains(&f));
+    }
+    v
+}
+
+/// The ICSR2 write before a start condition: every flag cleared (TMOF to TEND written 0), TDRE
+/// (read-only) written 1, as before the PAC conversion.
+fn icsr2_clearing_all() -> Icsr2 {
+    let mut v = Icsr2(0);
+    v.set_tdre(true);
+    v
+}
+
+/// ICMR1 (39.2.3): CKS from the bit rate; BCWP = 1 leaves BC alone.
+fn icmr1(b: BitRate) -> Icmr1 {
+    let mut v = Icmr1(0);
+    v.set_cks(b.cks);
+    v.set_bcwp(true);
+    v
+}
+
+/// ICBRH / ICBRL (39.2.15–16): the high and low widths; bits 7:5 are written 1.
+fn icbrh(b: BitRate) -> Icbrh {
+    let mut v = Icbrh(0);
+    v.set_brh(b.brh);
+    v.set_rsv(0b111);
+    v
+}
+fn icbrl(b: BitRate) -> Icbrl {
+    let mut v = Icbrl(0);
+    v.set_brl(b.brl);
+    v.set_rsv(0b111);
+    v
+}
+
+/// ICMR2 (39.2.4): the timeout counts SCL low and high (TMOL, TMOH), long mode.
+fn icmr2() -> Icmr2 {
+    let mut v = Icmr2(0);
+    v.set_tmol(true);
+    v.set_tmoh(true);
+    v
+}
+
+/// ICFER (39.2.6): timeout, master arbitration lost and NACK detection, noise filter, SCL
+/// synchronous circuit, and Fast-mode Plus if the rate needs it.
+fn icfer(b: BitRate) -> Icfer {
+    let mut v = Icfer(0);
+    v.set_tmoe(true);
+    v.set_male(true);
+    v.set_nacke(true);
+    v.set_nfe(true);
+    v.set_scle(true);
+    v.set_fmpe(b.fast_plus);
+    v
+}
+
 /// PSEL for the IIC functions (20.6).
 #[allow(dead_code)]
 const PSEL_IIC: u8 = 0b00111;
@@ -137,12 +201,12 @@ const POLLS: u32 = 50_000_000;
 
 /// The error, if any, an ICSR2 value shows: the timeout first, then a lost arbitration, then a
 /// NACK (of the address if `address_phase`).
-pub(crate) fn classify(icsr2: u8, address_phase: bool) -> Option<Error> {
-    if icsr2 & ICSR2_TMOF != 0 {
+pub(crate) fn classify(icsr2: Icsr2, address_phase: bool) -> Option<Error> {
+    if icsr2.tmof() {
         Some(Error::Timeout)
-    } else if icsr2 & ICSR2_AL != 0 {
+    } else if icsr2.al() {
         Some(Error::ArbitrationLost)
-    } else if icsr2 & ICSR2_NACKF != 0 {
+    } else if icsr2.nackf() {
         Some(Error::Nack(if address_phase {
             NackSource::Address
         } else {
@@ -328,49 +392,29 @@ pub struct I2c<'d, M: DriverMode> {
     _mode: PhantomData<(&'d (), M)>,
 }
 
-// ICIER (39.2.8).
-const ICIER_TMOIE: u8 = 1 << 0;
-const ICIER_ALIE: u8 = 1 << 1;
-const ICIER_STIE: u8 = 1 << 2;
-const ICIER_SPIE: u8 = 1 << 3;
-const ICIER_NAKIE: u8 = 1 << 4;
-const ICIER_RIE: u8 = 1 << 5;
-const ICIER_TEIE: u8 = 1 << 6;
-const ICIER_TIE: u8 = 1 << 7;
-/// The error sources every async wait enables (they all raise EEI).
-const ICIER_ERRORS: u8 = ICIER_TMOIE | ICIER_ALIE | ICIER_NAKIE;
-
-/// The ICIER sources that signal ICSR2 `flags`.
-fn icier_for(flags: u8) -> u8 {
-    let mut ie = ICIER_ERRORS;
-    if flags & ICSR2_TDRE != 0 {
-        ie |= ICIER_TIE;
+/// Turn on (or off) the ICIER (39.2.8) sources that signal `flag`, with the error sources every
+/// async wait enables (TMOIE, ALIE, NAKIE: they all raise EEI).
+fn icier_for(flag: Flag, w: &mut Icier, on: bool) {
+    w.set_tmoie(on);
+    w.set_alie(on);
+    w.set_nakie(on);
+    match flag {
+        Flag::Tdre => w.set_tie(on),
+        Flag::Tend => w.set_teie(on),
+        Flag::Rdrf => w.set_rie(on),
+        Flag::Stop => w.set_spie(on),
+        Flag::Start => w.set_stie(on),
+        Flag::Nackf => {}
     }
-    if flags & ICSR2_TEND != 0 {
-        ie |= ICIER_TEIE;
-    }
-    if flags & ICSR2_RDRF != 0 {
-        ie |= ICIER_RIE;
-    }
-    if flags & ICSR2_STOP != 0 {
-        ie |= ICIER_SPIE;
-    }
-    if flags & ICSR2_START != 0 {
-        ie |= ICIER_STIE;
-    }
-    ie
 }
 
 /// Read-modify-write ICIER, from a task or a handler.
-fn modify_icier(r: pac::iic::Iic, f: impl FnOnce(u8) -> u8) {
-    critical_section::with(|_| {
-        let v = r.icier().read().0;
-        r.icier().write_value(pac::iic::regs::Icier(f(v)));
-    });
+fn modify_icier(r: pac::iic::Iic, f: impl FnOnce(&mut Icier)) {
+    critical_section::with(|_| r.icier().modify(f));
 }
 
 macro_rules! handler {
-    ($name:ident, $mask:expr, $doc:literal) => {
+    ($name:ident, $off:expr, $doc:literal) => {
         #[doc = $doc]
         pub struct $name<T: Instance>(PhantomData<T>);
 
@@ -378,7 +422,7 @@ macro_rules! handler {
             unsafe fn on_interrupt() {
                 // Mask the source and read ICIER back before clearing IR, so a still-asserted
                 // event doesn't raise the slot again (39.14 note).
-                modify_icier(T::regs(), |v| v & !($mask));
+                modify_icier(T::regs(), $off);
                 let _ = T::regs().icier().read();
                 icu::clear(I::IRQ);
                 WAKERS[T::INDEX].wake();
@@ -388,22 +432,28 @@ macro_rules! handler {
 }
 handler!(
     RxiHandler,
-    ICIER_RIE,
+    |w: &mut Icier| w.set_rie(false),
     "Handler for `T`'s receive-data-full event (`IICn_RXI`)."
 );
 handler!(
     TxiHandler,
-    ICIER_TIE,
+    |w: &mut Icier| w.set_tie(false),
     "Handler for `T`'s transmit-data-empty event (`IICn_TXI`)."
 );
 handler!(
     TeiHandler,
-    ICIER_TEIE,
+    |w: &mut Icier| w.set_teie(false),
     "Handler for `T`'s transmit-end event (`IICn_TEI`)."
 );
 handler!(
     EeiHandler,
-    ICIER_ERRORS | ICIER_SPIE | ICIER_STIE,
+    |w: &mut Icier| {
+        w.set_tmoie(false);
+        w.set_alie(false);
+        w.set_nakie(false);
+        w.set_spie(false);
+        w.set_stie(false);
+    },
     "Handler for `T`'s error and condition event (`IICn_EEI`: timeout, arbitration lost, NACK, start, stop)."
 );
 
@@ -494,13 +544,13 @@ impl<'d> I2c<'d, Async> {
 /// the bus doesn't free (bounded by the hardware timeout).
 fn abort_guard(r: pac::iic::Iic, rate: BitRate) -> OnDrop<impl FnOnce()> {
     OnDrop::new(move || {
-        r.icier().write_value(pac::iic::regs::Icier(0));
-        let cr2 = r.iccr2().read().0;
+        r.icier().write(|_| {});
+        let cr2 = r.iccr2().read();
         let mut stopped = false;
         // A start or restart still pending (ST/RS) can't be stopped: only the reset below ends
         // it. As master: a stop, with the device NACKed off the bus first in receive mode.
-        if cr2 & (ICCR2_ST | ICCR2_RS) == 0 && cr2 & ICCR2_MST != 0 {
-            request_stop(r, cr2 & ICCR2_TRS == 0, false);
+        if !cr2.st() && !cr2.rs() && cr2.mst() {
+            request_stop(r, !cr2.trs(), false);
             stopped = poll_stop(r).is_ok();
         }
         // Anything not ended by our own stop condition: reset the module, so no request or held
@@ -508,11 +558,24 @@ fn abort_guard(r: pac::iic::Iic, rate: BitRate) -> OnDrop<impl FnOnce()> {
         if !stopped {
             init_regs(r, rate);
         }
-        r.icmr3().write_value(pac::iic::regs::Icmr3(ICMR3_ACKWP));
-        r.icmr3().write_value(pac::iic::regs::Icmr3(0));
-        r.icsr2()
-            .write_value(pac::iic::regs::Icsr2(!(ICSR2_NACKF | ICSR2_STOP)));
+        r.icmr3().write(|w| w.set_ackwp(true));
+        r.icmr3().write(|_| {});
+        r.icsr2().write_value(icsr2_clearing(&[Flag::Nackf, Flag::Stop]));
     })
+}
+
+/// ICMR3 (39.2.5) for NACKing the next byte: WAIT (hold SCL after it), then ACKBT = 1 with its
+/// write protect ACKWP lifted.
+fn nack_next(r: pac::iic::Iic) {
+    r.icmr3().write(|w| {
+        w.set_wait(true);
+        w.set_ackwp(true);
+    });
+    r.icmr3().write(|w| {
+        w.set_wait(true);
+        w.set_ackwp(true);
+        w.set_ackbt(true);
+    });
 }
 
 /// Request a stop condition as master. In receive mode (`receiving`) the device has been ACKed and
@@ -522,16 +585,17 @@ fn abort_guard(r: pac::iic::Iic, rate: BitRate) -> OnDrop<impl FnOnce()> {
 /// read only (Fig 39.10).
 fn request_stop(r: pac::iic::Iic, receiving: bool, nacked: bool) {
     if receiving && !nacked {
-        r.icmr3().write_value(pac::iic::regs::Icmr3(ICMR3_WAIT | ICMR3_ACKWP));
-        r.icmr3()
-            .write_value(pac::iic::regs::Icmr3(ICMR3_WAIT | ICMR3_ACKWP | ICMR3_ACKBT));
-        if r.icsr2().read().0 & ICSR2_RDRF != 0 {
+        nack_next(r);
+        if r.icsr2().read().rdrf() {
             let _ = r.icdrr().read();
         }
-        let _ = (0..POLLS).any(|_| r.icsr2().read().0 & (ICSR2_RDRF | ICSR2_TMOF) != 0);
+        let _ = (0..POLLS).any(|_| {
+            let s = r.icsr2().read();
+            s.rdrf() || s.tmof()
+        });
     }
-    r.icsr2().write_value(pac::iic::regs::Icsr2(!ICSR2_STOP));
-    r.iccr2().write_value(pac::iic::regs::Iccr2(ICCR2_SP));
+    r.icsr2().write_value(icsr2_clearing(&[Flag::Stop]));
+    r.iccr2().write(|w| w.set_sp(true));
     if receiving {
         let _ = r.icdrr().read();
     }
@@ -541,14 +605,14 @@ fn request_stop(r: pac::iic::Iic, receiving: bool, nacked: bool) {
 /// otherwise.
 fn poll_stop(r: pac::iic::Iic) -> Result<(), Error> {
     for _ in 0..POLLS {
-        let s = r.icsr2().read().0;
-        if s & ICSR2_STOP != 0 {
+        let s = r.icsr2().read();
+        if s.stop() {
             return Ok(());
         }
-        if s & ICSR2_TMOF != 0 {
+        if s.tmof() {
             return Err(Error::Timeout);
         }
-        if s & ICSR2_AL != 0 {
+        if s.al() {
             return Err(Error::ArbitrationLost);
         }
     }
@@ -557,25 +621,25 @@ fn poll_stop(r: pac::iic::Iic) -> Result<(), Error> {
 
 /// The initial settings (39.3.2): pins inactive, IIC reset, internal reset, the registers, release.
 fn init_regs(r: pac::iic::Iic, b: BitRate) {
-    r.iccr1().write_value(pac::iic::regs::Iccr1(0));
-    r.iccr1().write_value(pac::iic::regs::Iccr1(ICCR1_IICRST));
-    r.iccr1().write_value(pac::iic::regs::Iccr1(ICCR1_ICE | ICCR1_IICRST));
+    r.iccr1().write(|_| {});
+    r.iccr1().write(|w| w.set_iicrst(true));
+    r.iccr1().write(|w| {
+        w.set_ice(true);
+        w.set_iicrst(true);
+    });
     for y in 0..3 {
-        r.sarl(y).write_value(pac::iic::regs::Sarl(0));
-        r.saru(y).write_value(pac::iic::regs::Saru(0));
+        r.sarl(y).write(|_| {});
+        r.saru(y).write(|_| {});
     }
-    r.icser().write_value(pac::iic::regs::Icser(0));
-    r.icmr1().write_value(pac::iic::regs::Icmr1(b.cks << 4 | ICMR1_BCWP));
-    r.icbrh().write_value(pac::iic::regs::Icbrh(ICBR_ONES | b.brh));
-    r.icbrl().write_value(pac::iic::regs::Icbrl(ICBR_ONES | b.brl));
-    r.icmr2().write_value(pac::iic::regs::Icmr2(ICMR2_TMOL | ICMR2_TMOH));
-    r.icmr3().write_value(pac::iic::regs::Icmr3(0));
-    let fmpe = if b.fast_plus { ICFER_FMPE } else { 0 };
-    r.icfer().write_value(pac::iic::regs::Icfer(
-        ICFER_TMOE | ICFER_MALE | ICFER_NACKE | ICFER_NFE | ICFER_SCLE | fmpe,
-    ));
-    r.icier().write_value(pac::iic::regs::Icier(0));
-    r.iccr1().write_value(pac::iic::regs::Iccr1(ICCR1_ICE));
+    r.icser().write(|_| {});
+    r.icmr1().write_value(icmr1(b));
+    r.icbrh().write_value(icbrh(b));
+    r.icbrl().write_value(icbrl(b));
+    r.icmr2().write_value(icmr2());
+    r.icmr3().write(|_| {});
+    r.icfer().write_value(icfer(b));
+    r.icier().write(|_| {});
+    r.iccr1().write(|w| w.set_ice(true));
 }
 
 impl<'d, M: DriverMode> I2c<'d, M> {
@@ -620,31 +684,30 @@ impl<'d, M: DriverMode> I2c<'d, M> {
         self.rate.actual
     }
 
-    fn icsr2(&self) -> u8 {
-        self.regs.icsr2().read().0
+    fn icsr2(&self) -> Icsr2 {
+        self.regs.icsr2().read()
     }
 
     /// Clear ICSR2 flags (write 0 to them, 1 to the rest).
-    fn clear(&self, flags: u8) {
-        self.regs.icsr2().write_value(pac::iic::regs::Icsr2(!flags));
+    fn clear(&self, flags: &[Flag]) {
+        self.regs.icsr2().write_value(icsr2_clearing(flags));
     }
 
-    /// Wait for any of `flags` in ICSR2, or an error: by polling (bounded, though the hardware
-    /// timeout should end any stuck wait first), or on the interrupts (their sources enabled
-    /// before the flags are checked, so none is missed).
-    async fn wait(&self, flags: u8, address_phase: bool) -> Result<(), Error> {
+    /// Wait for `flag` in ICSR2, or an error: by polling (bounded, though the hardware timeout
+    /// should end any stuck wait first), or on the interrupts (their sources enabled before the
+    /// flag is checked, so none is missed).
+    async fn wait(&self, flag: Flag, address_phase: bool) -> Result<(), Error> {
         let r = self.regs;
         let mut polls = 0u32;
         poll_fn(|cx| {
             if !self.polling {
                 WAKERS[self.index].register(cx.waker());
-                let ie = icier_for(flags);
-                modify_icier(r, |v| v | ie);
+                modify_icier(r, |w| icier_for(flag, w, true));
             }
             let s = self.icsr2();
             let done = if let Some(e) = classify(s, address_phase) {
                 Some(Err(e))
-            } else if s & flags != 0 {
+            } else if flag.is_set(s) {
                 Some(Ok(()))
             } else {
                 None
@@ -652,14 +715,14 @@ impl<'d, M: DriverMode> I2c<'d, M> {
             match done {
                 Some(res) => {
                     if !self.polling {
-                        modify_icier(r, |v| v & !icier_for(flags));
+                        modify_icier(r, |w| icier_for(flag, w, false));
                     }
                     Poll::Ready(res)
                 }
                 None => {
                     polls += 1;
                     if self.polling && polls == POLLS {
-                        panic!("embassy-ra: I2C wait for {:#x} stuck (ICSR2 {:#x})", flags, s);
+                        panic!("embassy-ra: I2C wait for {:?} stuck (ICSR2 {:#x})", flag, s.0); // raw-reg: a diagnostic dump of the register
                     }
                     if self.polling {
                         cx.waker().wake_by_ref();
@@ -682,7 +745,7 @@ impl<'d, M: DriverMode> I2c<'d, M> {
         let step = (cpu_hz() / 1_000_000).max(1);
         let free = || {
             (0..us).any(|_| {
-                let free = r.iccr2().read().0 & ICCR2_BBSY == 0;
+                let free = !r.iccr2().read().bbsy();
                 if !free {
                     cortex_m::asm::delay(step);
                 }
@@ -690,15 +753,16 @@ impl<'d, M: DriverMode> I2c<'d, M> {
             })
         };
         if !free() {
-            if r.iccr1().read().0 & 0b11 != 0b11 || {
+            let lines = r.iccr1().read();
+            if !(lines.sdai() && lines.scli()) || {
                 init_regs(r, self.rate);
                 !free()
             } {
                 return Err(Error::BusBusy);
             }
         }
-        self.clear(0x7F);
-        r.iccr2().write_value(pac::iic::regs::Iccr2(ICCR2_ST));
+        r.icsr2().write_value(icsr2_clearing_all());
+        r.iccr2().write(|w| w.set_st(true));
         Ok(())
     }
 
@@ -707,10 +771,10 @@ impl<'d, M: DriverMode> I2c<'d, M> {
     /// reset of the module. Returns `e`.
     async fn fail(&mut self, e: Error) -> Error {
         let r = self.regs;
-        let cr2 = r.iccr2().read().0;
+        let cr2 = r.iccr2().read();
         let mut stopped = false;
-        if cr2 & (ICCR2_ST | ICCR2_RS) == 0 && cr2 & ICCR2_MST != 0 {
-            request_stop(r, cr2 & ICCR2_TRS == 0, matches!(e, Error::Nack(NackSource::Address)));
+        if !cr2.st() && !cr2.rs() && cr2.mst() {
+            request_stop(r, !cr2.trs(), matches!(e, Error::Nack(NackSource::Address)));
             stopped = self.wait_stop().await.is_ok();
         }
         if !stopped {
@@ -722,11 +786,11 @@ impl<'d, M: DriverMode> I2c<'d, M> {
 
     /// Wait (bounded by the hardware timeout) for the stop condition; what ended it otherwise.
     async fn wait_stop(&self) -> Result<(), Error> {
-        match self.wait(ICSR2_STOP, false).await {
+        match self.wait(Flag::Stop, false).await {
             // A NACK flag left from the transfer doesn't stop the stop condition.
             Err(Error::Nack(_)) => {
-                self.clear(ICSR2_NACKF);
-                self.wait(ICSR2_STOP, false).await
+                self.clear(&[Flag::Nackf]);
+                self.wait(Flag::Stop, false).await
             }
             r => r,
         }
@@ -735,19 +799,19 @@ impl<'d, M: DriverMode> I2c<'d, M> {
     /// After a stop: NACKF and STOP cleared, ACKBT and WAIT back to 0 (39.3.3 step 7).
     fn finish_flags(&self) {
         let r = self.regs;
-        r.icmr3().write_value(pac::iic::regs::Icmr3(ICMR3_ACKWP));
+        r.icmr3().write(|w| w.set_ackwp(true));
         r.icmr3().write_value(pac::iic::regs::Icmr3(0));
-        self.clear(ICSR2_NACKF | ICSR2_STOP);
+        self.clear(&[Flag::Nackf, Flag::Stop]);
     }
 
     /// A restart condition after a completed send (39.11.2, Fig 39.46): START cleared, RS, then
     /// wait for START (and RS back to 0) before the next address byte goes to ICDRT.
     async fn restart(&mut self) -> Result<(), Error> {
-        self.clear(ICSR2_START);
-        self.regs.iccr2().write_value(pac::iic::regs::Iccr2(ICCR2_RS));
-        self.wait(ICSR2_START, true).await?;
+        self.clear(&[Flag::Start]);
+        self.regs.iccr2().write(|w| w.set_rs(true));
+        self.wait(Flag::Start, true).await?;
         for _ in 0..POLLS {
-            if self.regs.iccr2().read().0 & ICCR2_RS == 0 {
+            if !self.regs.iccr2().read().rs() {
                 return Ok(());
             }
         }
@@ -756,8 +820,8 @@ impl<'d, M: DriverMode> I2c<'d, M> {
 
     /// Request a stop condition and wait for it.
     async fn stop(&mut self) -> Result<(), Error> {
-        self.clear(ICSR2_STOP);
-        self.regs.iccr2().write_value(pac::iic::regs::Iccr2(ICCR2_SP));
+        self.clear(&[Flag::Stop]);
+        self.regs.iccr2().write(|w| w.set_sp(true));
         if let Err(e) = self.wait_stop().await {
             return Err(self.fail(e).await);
         }
@@ -767,15 +831,15 @@ impl<'d, M: DriverMode> I2c<'d, M> {
 
     /// The address byte (write) after a (re)start: TEND after it, so a NACK is the address's.
     async fn send_address(&mut self, addr: u8) -> Result<(), Error> {
-        self.wait(ICSR2_TDRE, true).await?;
+        self.wait(Flag::Tdre, true).await?;
         self.regs.icdrt().write_value(pac::iic::regs::Icdrt(addr << 1));
-        self.wait(ICSR2_TEND, true).await
+        self.wait(Flag::Tend, true).await
     }
 
     /// Data bytes after the address: TDRE before each (a NACK then is the previous byte's).
     async fn send_bytes(&mut self, bytes: &[u8]) -> Result<(), Error> {
         for &b in bytes {
-            self.wait(ICSR2_TDRE, false).await?;
+            self.wait(Flag::Tdre, false).await?;
             self.regs.icdrt().write_value(pac::iic::regs::Icdrt(b));
         }
         Ok(())
@@ -784,9 +848,7 @@ impl<'d, M: DriverMode> I2c<'d, M> {
     /// Set ACKBT (NACK the next byte), keeping WAIT.
     fn nack_next(&self) {
         let r = self.regs;
-        r.icmr3().write_value(pac::iic::regs::Icmr3(ICMR3_WAIT | ICMR3_ACKWP));
-        r.icmr3()
-            .write_value(pac::iic::regs::Icmr3(ICMR3_WAIT | ICMR3_ACKWP | ICMR3_ACKBT));
+        nack_next(r);
     }
 
     /// The address byte (read) after a (re)start, then the bytes of every `Read` in `ops` as one
@@ -796,14 +858,14 @@ impl<'d, M: DriverMode> I2c<'d, M> {
     /// 39.11); otherwise RS is requested there, and the restart awaited (39.11.2).
     async fn receive(&mut self, addr: u8, ops: &mut [Operation<'_>], end_stop: bool) -> Result<(), Error> {
         let r = self.regs;
-        self.wait(ICSR2_TDRE, true).await?;
+        self.wait(Flag::Tdre, true).await?;
         r.icdrt().write_value(pac::iic::regs::Icdrt(addr << 1 | 1));
-        self.wait(ICSR2_RDRF, true).await?;
+        self.wait(Flag::Rdrf, true).await?;
         let total: usize = ops
             .iter()
             .map(|o| if let Operation::Read(b) = o { b.len() } else { 0 })
             .sum();
-        r.icmr3().write_value(pac::iic::regs::Icmr3(ICMR3_WAIT));
+        r.icmr3().write(|w| w.set_wait(true));
         if total == 1 {
             self.nack_next();
         }
@@ -812,20 +874,20 @@ impl<'d, M: DriverMode> I2c<'d, M> {
         for op in ops.iter_mut() {
             let Operation::Read(buf) = op else { continue };
             for byte in buf.iter_mut() {
-                self.wait(ICSR2_RDRF, false).await?;
+                self.wait(Flag::Rdrf, false).await?;
                 if k + 2 == total {
                     self.nack_next();
                 }
                 if k + 1 == total {
                     if end_stop {
-                        self.clear(ICSR2_STOP);
-                        r.iccr2().write_value(pac::iic::regs::Iccr2(ICCR2_SP));
+                        self.clear(&[Flag::Stop]);
+                        r.iccr2().write(|w| w.set_sp(true));
                     } else {
-                        self.clear(ICSR2_START);
-                        r.iccr2().write_value(pac::iic::regs::Iccr2(ICCR2_RS));
+                        self.clear(&[Flag::Start]);
+                        r.iccr2().write(|w| w.set_rs(true));
                     }
                 }
-                *byte = r.icdrr().read().0;
+                *byte = r.icdrr().read().icdrr();
                 k += 1;
             }
         }
@@ -833,11 +895,11 @@ impl<'d, M: DriverMode> I2c<'d, M> {
             self.wait_stop().await?;
             self.finish_flags();
         } else {
-            self.wait(ICSR2_START, true).await?;
-            if !(0..POLLS).any(|_| r.iccr2().read().0 & ICCR2_RS == 0) {
+            self.wait(Flag::Start, true).await?;
+            if !(0..POLLS).any(|_| !r.iccr2().read().rs()) {
                 panic!("embassy-ra: I2C restart stuck");
             }
-            r.icmr3().write_value(pac::iic::regs::Icmr3(ICMR3_ACKWP));
+            r.icmr3().write(|w| w.set_ackwp(true));
             r.icmr3().write_value(pac::iic::regs::Icmr3(0));
         }
         Ok(())
@@ -848,7 +910,7 @@ impl<'d, M: DriverMode> I2c<'d, M> {
         let r = async {
             self.send_address(addr).await?;
             self.send_bytes(bytes).await?;
-            self.wait(ICSR2_TEND, false).await
+            self.wait(Flag::Tend, false).await
         }
         .await;
         match r {
@@ -876,7 +938,7 @@ impl<'d, M: DriverMode> I2c<'d, M> {
         let r = async {
             self.send_address(addr).await?;
             self.send_bytes(bytes).await?;
-            self.wait(ICSR2_TEND, false).await?;
+            self.wait(Flag::Tend, false).await?;
             self.restart().await?;
             self.receive(addr, &mut [Operation::Read(buf)], true).await
         }
@@ -920,7 +982,7 @@ impl<'d, M: DriverMode> I2c<'d, M> {
                     self.send_bytes(bytes).await?;
                     i += 1;
                 }
-                self.wait(ICSR2_TEND, false).await?;
+                self.wait(Flag::Tend, false).await?;
                 if i == n {
                     return self.stop().await;
                 }
@@ -1129,14 +1191,52 @@ mod tests {
 
     #[test]
     fn classify() {
-        const TMOF: u8 = 1 << 0;
-        const AL: u8 = 1 << 1;
-        const NACKF: u8 = 1 << 4;
-        assert_eq!(super::classify(TMOF, false), Some(Error::Timeout));
-        assert_eq!(super::classify(AL, true), Some(Error::ArbitrationLost));
-        assert_eq!(super::classify(NACKF, true), Some(Error::Nack(NackSource::Address)));
-        assert_eq!(super::classify(NACKF, false), Some(Error::Nack(NackSource::Data)));
-        assert_eq!(super::classify(0, true), None);
-        assert_eq!(super::classify(TMOF | NACKF, true), Some(Error::Timeout));
+        use crate::pac::iic::regs::Icsr2;
+        const TMOF: u8 = 1 << 0; // raw-reg: a test value
+        const AL: u8 = 1 << 1; // raw-reg: a test value
+        const NACKF: u8 = 1 << 4; // raw-reg: a test value
+        let c = |v: u8, a| super::classify(Icsr2(v), a);
+        assert_eq!(c(TMOF, false), Some(Error::Timeout));
+        assert_eq!(c(AL, true), Some(Error::ArbitrationLost));
+        assert_eq!(c(NACKF, true), Some(Error::Nack(NackSource::Address)));
+        assert_eq!(c(NACKF, false), Some(Error::Nack(NackSource::Data)));
+        assert_eq!(c(0, true), None);
+        assert_eq!(c(TMOF | NACKF, true), Some(Error::Timeout));
+    }
+
+    /// The I²C register values equal what the bit-constant code before the PAC conversion wrote
+    /// (ICMR1: CKS 6:4, BCWP 3; ICBRx: 0b111 in 7:5; ICMR2: TMOL 1, TMOH 2; ICFER: TMOE 0, MALE 1,
+    /// NACKE 4, NFE 5, SCLE 6, FMPE 7; ICSR2: TMOF 0, AL 1, START 2, STOP 3, NACKF 4, RDRF 5,
+    /// TEND 6, TDRE 7, write 0 to clear; ICIER: TMOIE 0, ALIE 1, STIE 2, SPIE 3, NAKIE 4, RIE 5,
+    /// TEIE 6, TIE 7).
+    #[test]
+    fn i2c_values() {
+        let pclkb = Hertz::mhz(125);
+        for want in [Hertz::khz(100), Hertz::khz(400), Hertz::mhz(1)] {
+            let b = super::bit_rate(pclkb, want);
+            assert_eq!(icmr1(b).0, b.cks << 4 | 1 << 3);
+            assert_eq!(icbrh(b).0, 0b111 << 5 | b.brh);
+            assert_eq!(icbrl(b).0, 0b111 << 5 | b.brl);
+            let fmpe = if b.fast_plus { 1 << 7 } else { 0 };
+            assert_eq!(icfer(b).0, 1 | 1 << 1 | 1 << 4 | 1 << 5 | 1 << 6 | fmpe);
+        }
+        assert_eq!(icmr2().0, 1 << 1 | 1 << 2);
+        let all = [Flag::Start, Flag::Stop, Flag::Nackf, Flag::Rdrf, Flag::Tend, Flag::Tdre];
+        let bits = [1u8 << 2, 1 << 3, 1 << 4, 1 << 5, 1 << 6, 1 << 7];
+        for (f, b) in all.iter().zip(bits) {
+            assert_eq!(icsr2_clearing(&[*f]).0, !b);
+            assert!(f.is_set(crate::pac::iic::regs::Icsr2(b)));
+            assert!(!f.is_set(crate::pac::iic::regs::Icsr2(!b)));
+        }
+        assert_eq!(icsr2_clearing(&[Flag::Nackf, Flag::Stop]).0, !(1u8 << 4 | 1 << 3));
+        assert_eq!(icsr2_clearing_all().0, !0x7Fu8);
+        let errors = 1u8 | 1 << 1 | 1 << 4;
+        for (f, ie) in all.iter().zip([1u8 << 2, 1 << 3, 0, 1 << 5, 1 << 6, 1 << 7]) {
+            let mut v = crate::pac::iic::regs::Icier(0);
+            icier_for(*f, &mut v, true);
+            assert_eq!(v.0, errors | ie);
+            icier_for(*f, &mut v, false);
+            assert_eq!(v.0, 0);
+        }
     }
 }
