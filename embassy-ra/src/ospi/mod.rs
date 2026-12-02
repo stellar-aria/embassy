@@ -162,7 +162,7 @@ pub enum Error {
 }
 
 /// CDTBUFn (44.2.2.7) for `c` with `data_len` bytes, a read if `read`.
-pub(crate) fn cdtbuf(c: &Command, data_len: u8, read: bool) -> u32 {
+pub(crate) fn cdtbuf(c: &Command, data_len: u8, read: bool) -> Cdtbuf {
     assert!(
         c.addr.is_none_or(|(_, n)| (1..=4).contains(&n)),
         "embassy-ra: an OSPI address is 1 to 4 bytes"
@@ -172,13 +172,14 @@ pub(crate) fn cdtbuf(c: &Command, data_len: u8, read: bool) -> u32 {
         Protocol::S1 => 1,
         Protocol::D8 => 2,
     };
-    let addsize = c.addr.map_or(0, |(_, n)| n as u32 & 0b111);
-    cmdsize
-        | addsize << 2
-        | (data_len as u32 & 0xF) << 5
-        | (c.latency as u32 & 0x1F) << 9
-        | (!read as u32) << 15
-        | (c.cmd as u32) << 16
+    let mut v = Cdtbuf(0);
+    v.set_cmdsize(cmdsize);
+    v.set_addsize(c.addr.map_or(0, |(_, n)| n));
+    v.set_datasize(data_len);
+    v.set_late(c.latency);
+    v.set_trtype(!read);
+    v.set_cmd(c.cmd);
+    v
 }
 
 /// A manual command moves at most 8 data bytes (CDD0BUF + CDD1BUF), and a read at least 1.
@@ -191,24 +192,77 @@ pub(crate) fn check_data_len(n: usize, read: bool) {
     );
 }
 
-// CDCTL0 (44.2.2.4): TRREQ 0, CSSEL 3. INTS/INTC (44.2.4): CMDCMP 0, PATCMP 1, DSTOCS0/1 4/5,
-// BUSERRCH0 20. LIOCTL (44.2.2.13): bits 0 and 17 written 1, RSTCS0 16.
-const CDCTL0_TRREQ: u32 = 1 << 0;
-const INT_CMDCMP: u32 = 1 << 0;
-const INT_PATCMP: u32 = 1 << 1;
-const INT_DSTOCS0: u32 = 1 << 4;
-// LIOCTL: bits 0 and 17 written 1; WPCS1 (bit 1, reset 1) keeps OM_0_WP1 high (not protecting).
-const LIOCTL_FIXED: u32 = (1 << 0) | (1 << 1) | (1 << 17);
-const LIOCTL_RSTCS0: u32 = 1 << 16;
-// BMCFGCH0 (44.2.1.3): MWRCOMB 7, MWRSIZE 15:8 (0x0F = 64 B), PREEN 16. BMCTL1 (44.2.2.2):
-// MWRPUSHCH0 8, PBUFCLRCH0 10. COMSTT (44.2.3.1): MEMACCCH0 0, WRBUFNECH0 6.
-const BMCFG_MWRCOMB: u32 = 1 << 7;
-const BMCFG_MWRSIZE_64: u32 = 0x0F << 8;
-const BMCFG_PREEN: u32 = 1 << 16;
-const BMCTL1_MWRPUSH: u32 = 1 << 8;
-const BMCTL1_PBUFCLR: u32 = 1 << 10;
-const COMSTT_MEMACC: u32 = 1 << 0;
-const COMSTT_WRBUFNE: u32 = 1 << 6;
+use pac::ospi::regs::{
+    Bmcfgch, Ccctl0cs, Ccctl1cs, Ccctl2cs, Cdctl0, Cdctl2, Cdtbuf, Cmcfg0cs, Cmcfg1cs, Cmcfg2cs, Liocfgcs, Lioctl,
+    Lpctl1,
+};
+
+/// LIOCTL (44.2.2.13): bits 0 and 17 written 1; WPCS1 (reset 1) keeps OM_0_WP1 high (not
+/// protecting); OM_RESET (RSTCS0) released or held low.
+fn lioctl(reset_released: bool) -> Lioctl {
+    let mut v = Lioctl(0);
+    v.set_rsv0(true);
+    v.set_rsv17(true);
+    v.set_wpcs1(true);
+    v.set_rstcs0(reset_released);
+    v
+}
+
+/// CDCTL0 (44.2.2.4): a transfer request (TRREQ) on chip select `cs`; `periodic`: the periodic
+/// status poll (PERMD), one read every 2^(PERITV + 1) clocks, 2^PERREP reads a round.
+fn cdctl0(cs: u8, periodic: bool) -> Cdctl0 {
+    let mut v = Cdctl0(0);
+    v.set_trreq(true);
+    v.set_cssel(cs != 0);
+    if periodic {
+        v.set_permd(true);
+        v.set_peritv(PERITV as u8);
+        v.set_perrep(PERREP as u8);
+    }
+    v
+}
+
+/// CDCTL2.PERMSK (44.2.2.6): 1 = ignore; compare only `mask` in the first byte.
+fn cdctl2(mask: u8) -> Cdctl2 {
+    let mut v = Cdctl2(0);
+    v.set_permsk(!(mask as u32));
+    v
+}
+
+/// BMCFGCH0 (44.2.1.3): prefetch on, write combining (MWRCOMB) of up to 64 bytes (MWRSIZE = 0x0F).
+fn bmcfgch() -> Bmcfgch {
+    let mut v = Bmcfgch(0);
+    v.set_preen(true);
+    v.set_mwrcomb(true);
+    v.set_mwrsize(0x0F);
+    v
+}
+
+/// CMCFG1CSn / CMCFG2CSn (44.2.1.5–6): the memory-map read / write command and latency.
+fn cmcfg1cs(cmd: u16, latency: u8) -> Cmcfg1cs {
+    let mut v = Cmcfg1cs(0);
+    v.set_rdcmd(cmd);
+    v.set_rdlate(latency);
+    v
+}
+fn cmcfg2cs(cmd: u16, latency: u8) -> Cmcfg2cs {
+    let mut v = Cmcfg2cs(0);
+    v.set_wrcmd(cmd);
+    v.set_wrlate(latency);
+    v
+}
+
+/// LPCTL1 (44.2.2.12) for the JEDEC reset pattern on `cs`: PATREQ = 01, 4 toggles (RSTREP = 0),
+/// each 2^7 cycles (RSTWID = 6), 4 cycles set-up (RSTSU = 3).
+fn lpctl1_reset(cs: u8) -> Lpctl1 {
+    let mut v = Lpctl1(0);
+    v.set_patreq(0b01);
+    v.set_cssel(cs != 0);
+    v.set_rstrep(0);
+    v.set_rstwid(6);
+    v.set_rstsu(3);
+    v
+}
 // (44.2.3.1 calls MEMACCCH0 and WRBUFNECH0 valid inside the stop flows 44.3.7.2/44.3.7.6; the
 // driver also polls them after a write push and before a prefetch clear, where they read as
 // expected on the RA8M2.)
@@ -244,22 +298,67 @@ pub(crate) fn ddrsmpex(sclk: Hertz, t_ckdqs_ns: u32, vcc_3v: bool) -> u8 {
         .unwrap_or(7)
 }
 
-// LIOCFGCSn (44.2.1.7): CSASTEX 20, DDRSMPEX 31:28. COMCFG (44.2.1.2): OEASTEX 16. CCCTL0CSn
-// (44.2.2.14): CAEN 0, CANOWR 1, CASFTEND 28:24. INTS: CAFAILCS0/1 28/29, CASUCCS0/1 30/31.
-const LIOCFG_CSASTEX: u32 = 1 << 20;
-const COMCFG_OEASTEX: u32 = 1 << 16;
-const CCCTL0_CAEN: u32 = 1 << 0;
-const CCCTL0_CANOWR: u32 = 1 << 1;
-const INT_CAFAILCS0: u32 = 1 << 28;
-const INT_CASUCCS0: u32 = 1 << 30;
+/// LIOCFGCSn (44.2.1.7) for `protocol`: PRTMD (1S-1S-1S or 8D-8D-8D), the CS idle time (CSMIN =
+/// cycles − 1, 1–16), CS-assert extension (CSASTEX) in both protocols (the AC timings assume it,
+/// Table 62.64 notes 2 and 3), and for 8D the DDR sampling extension.
+fn liocfgcs(protocol: Protocol, cs_idle_cycles: u8, ddrsmpex: u8) -> Liocfgcs {
+    let mut v = Liocfgcs(0);
+    v.set_prtmd(match protocol {
+        Protocol::S1 => 0x000,
+        Protocol::D8 => 0x3FF,
+    });
+    v.set_csmin(cs_idle_cycles.clamp(1, 16) - 1);
+    v.set_csastex(true);
+    if protocol == Protocol::D8 {
+        v.set_ddrsmpex(ddrsmpex);
+    }
+    v
+}
+
+/// CMCFG0CSn (44.2.1.4): FFMT for `protocol`, 4-byte memory-mapped addresses (ADDSIZE = 11).
+fn cmcfg0cs(protocol: Protocol) -> Cmcfg0cs {
+    let mut v = Cmcfg0cs(0);
+    v.set_ffmt(match protocol {
+        Protocol::S1 => 0b00,
+        Protocol::D8 => 0b01,
+    });
+    v.set_addsize(0b11);
+    v
+}
+
+/// CCCTL0CSn (44.2.2.14) starting a calibration: CAEN, CANOWR, the full shift range (CASFTEND 31).
+fn ccctl0cs_start() -> Ccctl0cs {
+    let mut v = Ccctl0cs(0);
+    v.set_caen(true);
+    v.set_canowr(true);
+    v.set_casftend(31);
+    v
+}
+
+/// CCCTL1CSn (44.2.2.15): the calibration read's command size for `protocol`, a 4-byte address,
+/// 16 data bytes (CADATASIZE = 15), read latency.
+fn ccctl1cs(protocol: Protocol, latency: u8) -> Ccctl1cs {
+    let mut v = Ccctl1cs(0);
+    v.set_cacmdsize(match protocol {
+        Protocol::S1 => 1,
+        Protocol::D8 => 2,
+    });
+    v.set_caaddsize(4);
+    v.set_cadatasize(15);
+    v.set_cardlate(latency);
+    v
+}
+
+/// CCCTL2CSn: the calibration read command (CARDCMD).
+fn ccctl2cs(cmd: u16) -> Ccctl2cs {
+    let mut v = Ccctl2cs(0);
+    v.set_cardcmd(cmd);
+    v
+}
 
 /// OSPI0_ERR and OSPI0_CMP (Table 14.5).
 const EVENT_ERR: Event = Event(0x0BB);
 const EVENT_CMP: Event = Event(0x0BC);
-// INTS/INTE: PERTO 3 (an OSPI0_ERR source).
-const INT_PERTO: u32 = 1 << 3;
-// CDCTL0: PERMD 1, PERITV 20:16, PERREP 27:24.
-const CDCTL0_PERMD: u32 = 1 << 1;
 /// Periodic status poll: one read every 2^(9+1) = 1024 OSPI clocks, 2^10 reads a round.
 const PERITV: u32 = 9;
 const PERREP: u32 = 10;
@@ -275,7 +374,7 @@ impl<T: Interrupt> Handler<T> for InterruptHandler {
     unsafe fn on_interrupt() {
         // The source stays asserted while its INTS flag is set: mask it here (the task reads the
         // flags) so the interrupt doesn't fire again until the next poll enables it.
-        pac::OSPI0_B.inte().write_value(pac::ospi::regs::Inte(0));
+        pac::OSPI0_B.inte().write(|_| {});
         icu::clear(T::IRQ);
         WAKER.wake();
     }
@@ -293,9 +392,12 @@ pub(crate) enum PollEnd {
 /// Cancel a periodic poll and mask its interrupts (TRREQ = 0 cancels, 44.2.2.4).
 fn stop_poll() {
     let r = pac::OSPI0_B;
-    r.cdctl0().write_value(pac::ospi::regs::Cdctl0(0));
-    r.inte().write_value(pac::ospi::regs::Inte(0));
-    r.intc().write_value(pac::ospi::regs::Intc(INT_CMDCMP | INT_PERTO));
+    r.cdctl0().write(|_| {});
+    r.inte().write(|_| {});
+    r.intc().write(|w| {
+        w.set_cmdcmpc(true);
+        w.set_pertoc(true);
+    });
 }
 
 /// A SIO pin's (PSEL, index) and the pin.
@@ -441,7 +543,7 @@ impl<'d> Ospi<'d> {
         set_clock(div);
         // The map off, with no drain read: the device's protocol is unknown until it's reset, and
         // BMCTL0's reset value enables accesses (44.2.2.1).
-        pac::OSPI0_B.bmctl0().write_value(pac::ospi::regs::Bmctl0(0));
+        pac::OSPI0_B.bmctl0().write(|_| {});
         configure(cs_n, Protocol::S1, &config, 0);
         Self {
             cs: cs_n,
@@ -477,46 +579,41 @@ impl<'d> Ospi<'d> {
         self.map_stop();
         let r = pac::OSPI0_B;
         let cs = self.cs as usize;
-        let ffmt = match read.protocol {
-            Protocol::S1 => 0b00,
-            Protocol::D8 => 0b01,
-        };
-        r.cmcfg0cs(cs)
-            .write_value(pac::ospi::regs::Cmcfg0cs(ffmt | 0b11 << 2 | (addrpen as u32) << 16));
-        r.cmcfg1cs(cs).write_value(pac::ospi::regs::Cmcfg1cs(
-            read.cmd as u32 | (read.latency as u32 & 0x1F) << 16,
-        ));
-        r.cmcfg2cs(cs).write_value(pac::ospi::regs::Cmcfg2cs(
-            write.cmd as u32 | (write.latency as u32 & 0x1F) << 16,
-        ));
-        r.bmcfgch(0)
-            .write_value(pac::ospi::regs::Bmcfgch(BMCFG_PREEN | BMCFG_MWRCOMB | BMCFG_MWRSIZE_64));
+        let mut c0 = cmcfg0cs(read.protocol);
+        c0.set_addrpen(addrpen);
+        r.cmcfg0cs(cs).write_value(c0);
+        r.cmcfg1cs(cs).write_value(cmcfg1cs(read.cmd, read.latency));
+        r.cmcfg2cs(cs).write_value(cmcfg2cs(write.cmd, write.latency));
+        r.bmcfgch(0).write_value(bmcfgch());
         // CH0CSnACC = 11: reads and writes.
-        r.bmctl0().write_value(pac::ospi::regs::Bmctl0(0b11 << (2 * cs)));
+        r.bmctl0().write(|w| w.set_ch0csacc(cs, 0b11));
     }
 
     /// Turn the map's prefetch on or off (BMCFGCH0.PREEN), with the map stopped around the change
     /// (configuration registers change only after a communication stop, 44.3.7.2).
     pub(crate) fn set_prefetch(&mut self, on: bool) {
         let r = pac::OSPI0_B;
-        let acc = r.bmctl0().read().0;
+        let acc = r.bmctl0().read();
         self.map_stop();
-        r.bmcfgch(0)
-            .modify(|v| v.0 = if on { v.0 | BMCFG_PREEN } else { v.0 & !BMCFG_PREEN });
-        r.bmctl0().write_value(pac::ospi::regs::Bmctl0(acc));
+        r.bmcfgch(0).modify(|w| w.set_preen(on));
+        r.bmctl0().write_value(acc);
     }
 
     /// The memory-mapping stop flow (44.3.7.6): a last read to drain the channel if the map is
     /// on, then no access, then nothing in flight or buffered.
     pub(crate) fn map_stop(&mut self) {
         let r = pac::OSPI0_B;
-        if r.bmctl0().read().0 & (0b01 << (2 * self.cs)) != 0 {
+        // CH0CSnACC bit 0: reads allowed.
+        if r.bmctl0().read().ch0csacc(self.cs as usize) & 0b01 != 0 {
             // Safety: the device's first word, mapped for reads.
-            let _ = unsafe { (self.map_base() as *const u32).read_volatile() };
+            let _ = unsafe { (self.map_base() as *const u32).read_volatile() }; // raw-reg: the memory map
         }
-        r.bmctl0().write_value(pac::ospi::regs::Bmctl0(0));
-        poll(|| r.comstt().read().0 & (COMSTT_MEMACC | COMSTT_WRBUFNE) == 0)
-            .unwrap_or_else(|_| panic!("embassy-ra: OSPI memory map didn't stop"));
+        r.bmctl0().write(|_| {});
+        poll(|| {
+            let s = r.comstt().read();
+            !s.memaccch0() && !s.wrbufnech0()
+        })
+        .unwrap_or_else(|_| panic!("embassy-ra: OSPI memory map didn't stop"));
     }
 
     /// Write `data` (a multiple of 8 bytes, at most 64, inside one 64-byte window) at device
@@ -544,8 +641,8 @@ impl<'d> Ospi<'d> {
             store();
         }
         let r = pac::OSPI0_B;
-        r.bmctl1().write_value(pac::ospi::regs::Bmctl1(BMCTL1_MWRPUSH));
-        poll(|| r.comstt().read().0 & COMSTT_WRBUFNE == 0)
+        r.bmctl1().write(|w| w.set_mwrpushch0(true));
+        poll(|| !r.comstt().read().wrbufnech0())
             .unwrap_or_else(|_| panic!("embassy-ra: OSPI write buffer didn't drain"));
     }
 
@@ -555,9 +652,9 @@ impl<'d> Ospi<'d> {
     pub(crate) fn map_changed(&mut self, offset: u32, len: u32) {
         let r = pac::OSPI0_B;
         // PBUFCLRCH0 only with no memory access in progress (44.2.2.2).
-        poll(|| r.comstt().read().0 & COMSTT_MEMACC == 0)
+        poll(|| !r.comstt().read().memaccch0())
             .unwrap_or_else(|_| panic!("embassy-ra: OSPI memory access didn't finish"));
-        r.bmctl1().write_value(pac::ospi::regs::Bmctl1(BMCTL1_PBUFCLR));
+        r.bmctl1().write(|w| w.set_pbufclrch0(true));
         let addr = (self.map_base() + offset) as usize;
         if crate::dma::dcache_on() {
             crate::cache::clean_invalidate(addr, len as usize);
@@ -575,14 +672,12 @@ impl<'d> Ospi<'d> {
         let r = pac::OSPI0_B;
         self.map_stop();
         let cs = self.cs as usize;
-        if r.ccctl0cs(cs).read().0 & CCCTL0_CAEN != 0 {
-            r.ccctl0cs(cs).write_value(pac::ospi::regs::Ccctl0cs(0));
+        if r.ccctl0cs(cs).read().caen() {
+            r.ccctl0cs(cs).write(|_| {});
         }
-        poll(|| r.ccctl0cs(cs).read().0 & CCCTL0_CAEN == 0)
-            .unwrap_or_else(|_| panic!("embassy-ra: OSPI calibration didn't stop"));
+        poll(|| !r.ccctl0cs(cs).read().caen()).unwrap_or_else(|_| panic!("embassy-ra: OSPI calibration didn't stop"));
         stop_poll();
-        poll(|| r.cdctl0().read().0 & CDCTL0_TRREQ == 0)
-            .unwrap_or_else(|_| panic!("embassy-ra: OSPI command didn't stop"));
+        poll(|| !r.cdctl0().read().trreq()).unwrap_or_else(|_| panic!("embassy-ra: OSPI command didn't stop"));
     }
 
     /// Switch the controller to `protocol` (the device must already be in it): communication stop,
@@ -614,44 +709,42 @@ impl<'d> Ospi<'d> {
         self.stop();
         let r = pac::OSPI0_B;
         let cs = self.cs as usize;
-        r.ccctl0cs(cs).write_value(pac::ospi::regs::Ccctl0cs(0));
-        let cmdsize = match read.protocol {
-            Protocol::S1 => 1,
-            Protocol::D8 => 2,
-        };
-        // CACMDSIZE 1:0, CAADDSIZE 4:2 (4 bytes), CADATASIZE 8:5 (16 − 1), CARDLATE 28:24.
-        r.ccctl1cs(cs).write_value(pac::ospi::regs::Ccctl1cs(
-            cmdsize | 4 << 2 | 15 << 5 | (read.latency as u32 & 0x1F) << 24,
-        ));
-        r.ccctl2cs(cs)
-            .write_value(pac::ospi::regs::Ccctl2cs((read.cmd as u32) << 16));
-        r.ccctl3cs(cs).write_value(pac::ospi::regs::Ccctl3cs(offset));
+        r.ccctl0cs(cs).write(|_| {});
+        r.ccctl1cs(cs).write_value(ccctl1cs(read.protocol, read.latency));
+        r.ccctl2cs(cs).write_value(ccctl2cs(read.cmd));
+        r.ccctl3cs(cs).write(|w| w.set_caadd(offset));
         let w = |i: usize| u32::from_le_bytes(pattern[4 * i..4 * i + 4].try_into().unwrap());
-        r.ccctl4cs(cs).write_value(pac::ospi::regs::Ccctl4cs(w(0)));
-        r.ccctl5cs(cs).write_value(pac::ospi::regs::Ccctl5cs(w(1)));
-        r.ccctl6cs(cs).write_value(pac::ospi::regs::Ccctl6cs(w(2)));
-        r.ccctl7cs(cs).write_value(pac::ospi::regs::Ccctl7cs(w(3)));
-        let (ok, fail) = (INT_CASUCCS0 << cs, INT_CAFAILCS0 << cs);
-        r.intc()
-            .write_value(pac::ospi::regs::Intc(ok | fail | self.ds_timeout_bit()));
-        r.ccctl0cs(cs)
-            .write_value(pac::ospi::regs::Ccctl0cs(CCCTL0_CAEN | CCCTL0_CANOWR | 31 << 24));
-        let done = poll(|| r.ints().read().0 & (ok | fail) != 0);
+        r.ccctl4cs(cs).write(|v| v.set_cadata(w(0)));
+        r.ccctl5cs(cs).write(|v| v.set_cadata(w(1)));
+        r.ccctl6cs(cs).write(|v| v.set_cadata(w(2)));
+        r.ccctl7cs(cs).write(|v| v.set_cadata(w(3)));
+        // The calibration outcome flags and this CS's DS timeout, cleared (INTC, write 1).
+        let clear = || {
+            r.intc().write(|v| {
+                v.set_casuccsc(cs, true);
+                v.set_cafailcsc(cs, true);
+                v.set_dstocsc(cs, true);
+            })
+        };
+        clear();
+        r.ccctl0cs(cs).write_value(ccctl0cs_start());
+        let done = poll(|| {
+            let s = r.ints().read();
+            s.casuccs(cs) || s.cafailcs(cs)
+        });
         // Clearing CAEN lets the running sequence finish; CAEN reads 0 once it has (44.2.2.14).
-        r.ccctl0cs(cs).write_value(pac::ospi::regs::Ccctl0cs(0));
-        poll(|| r.ccctl0cs(cs).read().0 & CCCTL0_CAEN == 0)?;
-        let ints = r.ints().read().0;
+        r.ccctl0cs(cs).write(|_| {});
+        poll(|| !r.ccctl0cs(cs).read().caen())?;
+        let ok = r.ints().read().casuccs(cs);
         // A DS timeout during calibration only needs clearing (Table 44.8).
-        r.intc()
-            .write_value(pac::ospi::regs::Intc(ok | fail | self.ds_timeout_bit()));
+        clear();
         done?;
-        if ints & ok == 0 {
+        if !ok {
             return Err(Error::Calibration);
         }
-        let pass = r.casttcs(cs).read().0;
-        let shift = pick_ds_shift(pass).ok_or(Error::Calibration)? as u32;
-        let sh = if cs == 0 { 8 } else { 24 };
-        r.wrapcfg().modify(|v| v.0 = v.0 & !(0x1F << sh) | shift << sh);
+        let pass = r.casttcs(cs).read().casuc();
+        let shift = pick_ds_shift(pass).ok_or(Error::Calibration)?;
+        r.wrapcfg().modify(|w| w.set_dssftcs(cs, shift));
         Ok(pass)
     }
 
@@ -682,30 +775,33 @@ impl<'d> Ospi<'d> {
     pub(crate) async fn poll_status(&mut self, c: &Command, mask: u8) -> PollEnd {
         let r = pac::OSPI0_B;
         stop_poll();
-        r.cdtbuf(0).write_value(pac::ospi::regs::Cdtbuf(cdtbuf(c, 1, true)));
-        r.cdabuf(0)
-            .write_value(pac::ospi::regs::Cdabuf(c.addr.map_or(0, |(a, _)| a)));
-        r.cdctl1().write_value(pac::ospi::regs::Cdctl1(0));
-        // PERMSK: 1 = ignore; compare only `mask` in the first byte (the 8D pad byte ignored).
-        r.cdctl2().write_value(pac::ospi::regs::Cdctl2(!(mask as u32)));
-        r.inte().write_value(pac::ospi::regs::Inte(INT_CMDCMP | INT_PERTO));
+        let enable = || {
+            r.inte().write(|w| {
+                w.set_cmdcmpe(true);
+                w.set_pertoe(true);
+            })
+        };
+        r.cdtbuf(0).write_value(cdtbuf(c, 1, true));
+        r.cdabuf(0).write(|w| w.set_add(c.addr.map_or(0, |(a, _)| a)));
+        r.cdctl1().write(|_| {});
+        // The 8D pad byte ignored.
+        r.cdctl2().write_value(cdctl2(mask));
+        enable();
         let guard = embassy_hal_internal::drop::OnDrop::new(stop_poll);
-        r.cdctl0().write_value(pac::ospi::regs::Cdctl0(
-            CDCTL0_TRREQ | CDCTL0_PERMD | (self.cs as u32) << 3 | PERITV << 16 | PERREP << 24,
-        ));
+        r.cdctl0().write_value(cdctl0(self.cs, true));
         let end = core::future::poll_fn(|cx| {
             WAKER.register(cx.waker());
-            let ints = r.ints().read().0;
+            let ints = r.ints().read();
             // A round without a match ends with PERTO and CMDCMP both set (seen on the RA8M2):
             // PERTO decides.
-            if ints & INT_PERTO != 0 {
+            if ints.perto() {
                 core::task::Poll::Ready(PollEnd::Round)
-            } else if ints & INT_CMDCMP != 0 {
+            } else if ints.cmdcmp() {
                 core::task::Poll::Ready(PollEnd::Matched)
             } else {
                 // The handler masks the source; enable it again (it's level: a flag set meanwhile
                 // fires at once).
-                r.inte().write_value(pac::ospi::regs::Inte(INT_CMDCMP | INT_PERTO));
+                enable();
                 core::task::Poll::Pending
             }
         })
@@ -743,44 +839,39 @@ impl<'d> Ospi<'d> {
     /// CMDCMP; data in CDD0BUF0/CDD1BUF0, byte 0 lowest.
     fn transfer(&mut self, c: &Command, data: &mut [u8], read: bool) -> Result<(), Error> {
         let r = pac::OSPI0_B;
-        poll(|| r.cdctl0().read().0 & CDCTL0_TRREQ == 0)?;
-        r.intc()
-            .write_value(pac::ospi::regs::Intc(INT_CMDCMP | self.ds_timeout_bit()));
-        r.cdtbuf(0)
-            .write_value(pac::ospi::regs::Cdtbuf(cdtbuf(c, data.len() as u8, read)));
-        r.cdabuf(0)
-            .write_value(pac::ospi::regs::Cdabuf(c.addr.map_or(0, |(a, _)| a)));
+        let cs = self.cs as usize;
+        poll(|| !r.cdctl0().read().trreq())?;
+        r.intc().write(|w| {
+            w.set_cmdcmpc(true);
+            w.set_dstocsc(cs, true);
+        });
+        r.cdtbuf(0).write_value(cdtbuf(c, data.len() as u8, read));
+        r.cdabuf(0).write(|w| w.set_add(c.addr.map_or(0, |(a, _)| a)));
         if !read {
             let mut b = [0u8; 8];
             b[..data.len()].copy_from_slice(data);
             r.cdd0buf(0)
-                .write_value(pac::ospi::regs::Cdd0buf(u32::from_le_bytes([b[0], b[1], b[2], b[3]])));
+                .write(|w| w.set_data(u32::from_le_bytes([b[0], b[1], b[2], b[3]])));
             r.cdd1buf(0)
-                .write_value(pac::ospi::regs::Cdd1buf(u32::from_le_bytes([b[4], b[5], b[6], b[7]])));
+                .write(|w| w.set_data(u32::from_le_bytes([b[4], b[5], b[6], b[7]])));
         }
-        r.cdctl0()
-            .write_value(pac::ospi::regs::Cdctl0(CDCTL0_TRREQ | (self.cs as u32) << 3));
-        if let Err(e) = poll(|| r.ints().read().0 & INT_CMDCMP != 0) {
-            r.cdctl0().write_value(pac::ospi::regs::Cdctl0(0));
+        r.cdctl0().write_value(cdctl0(self.cs, false));
+        if let Err(e) = poll(|| r.ints().read().cmdcmp()) {
+            r.cdctl0().write(|_| {});
             return Err(e);
         }
-        r.intc().write_value(pac::ospi::regs::Intc(INT_CMDCMP));
-        let ints = r.ints().read().0;
-        if ints & self.ds_timeout_bit() != 0 {
-            r.intc().write_value(pac::ospi::regs::Intc(self.ds_timeout_bit()));
+        r.intc().write(|w| w.set_cmdcmpc(true));
+        if r.ints().read().dstocs(cs) {
+            r.intc().write(|w| w.set_dstocsc(cs, true));
             return Err(Error::DsTimeout);
         }
         if read {
             let mut b = [0u8; 8];
-            b[..4].copy_from_slice(&r.cdd0buf(0).read().0.to_le_bytes());
-            b[4..].copy_from_slice(&r.cdd1buf(0).read().0.to_le_bytes());
+            b[..4].copy_from_slice(&r.cdd0buf(0).read().data().to_le_bytes());
+            b[4..].copy_from_slice(&r.cdd1buf(0).read().data().to_le_bytes());
             data.copy_from_slice(&b[..data.len()]);
         }
         Ok(())
-    }
-
-    fn ds_timeout_bit(&self) -> u32 {
-        INT_DSTOCS0 << self.cs
     }
 
     /// Reset the device on OM_RESET (LIOCTL.RSTCS0): low for `config.reset_low_us`, then high and
@@ -794,10 +885,9 @@ impl<'d> Ospi<'d> {
         // a read in another protocol would turn into a bus error.
         self.stop();
         let r = pac::OSPI0_B;
-        r.lioctl().write_value(pac::ospi::regs::Lioctl(LIOCTL_FIXED));
+        r.lioctl().write_value(lioctl(false));
         delay_us(self.config.reset_low_us);
-        r.lioctl()
-            .write_value(pac::ospi::regs::Lioctl(LIOCTL_FIXED | LIOCTL_RSTCS0));
+        r.lioctl().write_value(lioctl(true));
         delay_us(self.config.reset_recovery_us);
     }
 
@@ -808,13 +898,10 @@ impl<'d> Ospi<'d> {
         // Patterns need the communication stopped first (Fig 44.29).
         self.stop();
         let r = pac::OSPI0_B;
-        // PATREQ 1:0 = 01, CSSEL 3, RSTREP 5:4 = 0 (4 toggles), RSTWID 10:8 = 6 (2^7 cycles),
-        // RSTSU 14:12 = 3 (4 cycles).
-        r.intc().write_value(pac::ospi::regs::Intc(INT_PATCMP));
-        r.lpctl1()
-            .write_value(pac::ospi::regs::Lpctl1(0b01 | (self.cs as u32) << 3 | 6 << 8 | 3 << 12));
-        poll(|| r.ints().read().0 & INT_PATCMP != 0)?;
-        r.intc().write_value(pac::ospi::regs::Intc(INT_PATCMP));
+        r.intc().write(|w| w.set_patcmpc(true));
+        r.lpctl1().write_value(lpctl1_reset(self.cs));
+        poll(|| r.ints().read().patcmp())?;
+        r.intc().write(|w| w.set_patcmpc(true));
         delay_us(self.config.reset_recovery_us);
         Ok(())
     }
@@ -824,26 +911,13 @@ impl<'d> Ospi<'d> {
 /// and for 8D the DDR sampling extension `ddrsmpex` with the CS-assert and output-enable extensions.
 fn configure(cs: u8, protocol: Protocol, config: &Config, ddrsmpex: u8) {
     let r = pac::OSPI0_B;
-    let (prtmd, ffmt) = match protocol {
-        Protocol::S1 => (0x000, 0b00),
-        Protocol::D8 => (0x3FF, 0b01),
-    };
-    let csmin = (config.cs_idle_cycles.clamp(1, 16) - 1) as u32;
-    // CSASTEX (and OEASTEX, which needs it) in both protocols: the AC timings assume them (Table
-    // 62.64 notes 2 and 3), SDR included.
-    let ddr = match protocol {
-        Protocol::S1 => LIOCFG_CSASTEX,
-        Protocol::D8 => LIOCFG_CSASTEX | (ddrsmpex as u32 & 0xF) << 28,
-    };
     r.liocfgcs(cs as usize)
-        .write_value(pac::ospi::regs::Liocfgcs(prtmd | csmin << 16 | ddr));
-    r.comcfg().write_value(pac::ospi::regs::Comcfg(COMCFG_OEASTEX));
-    // FFMT, a 4-byte address for memory-mapped frames (ADDSIZE 3:2 = 11).
-    r.cmcfg0cs(cs as usize)
-        .write_value(pac::ospi::regs::Cmcfg0cs(ffmt | 0b11 << 2));
+        .write_value(liocfgcs(protocol, config.cs_idle_cycles, ddrsmpex));
+    // OEASTEX (COMCFG, 44.2.1.2), which needs CSASTEX, in both protocols too.
+    r.comcfg().write(|w| w.set_oeastex(true));
+    r.cmcfg0cs(cs as usize).write_value(cmcfg0cs(protocol));
     // OM_RESET released (RSTCS0 = 1).
-    r.lioctl()
-        .write_value(pac::ospi::regs::Lioctl(LIOCTL_FIXED | LIOCTL_RSTCS0));
+    r.lioctl().write_value(lioctl(true));
 }
 
 /// Poll `done` up to POLLS times.
@@ -893,7 +967,7 @@ unsafe fn store64(addr: usize, lo: u32, hi: u32) {
 #[cfg(not(target_arch = "arm"))]
 unsafe fn store64(addr: usize, lo: u32, hi: u32) {
     // Safety: the caller's.
-    unsafe { (addr as *mut u64).write_volatile(lo as u64 | (hi as u64) << 32) };
+    unsafe { (addr as *mut u64).write_volatile(lo as u64 | (hi as u64) << 32) }; // raw-reg: the memory map
 }
 #[cfg(test)]
 fn set_clock(_div: u8) {}
@@ -928,6 +1002,59 @@ mod tests {
     use super::*;
     use crate::time::Hertz;
 
+    /// The OSPI words equal what the bit-constant code before the PAC conversion wrote (LIOCFGCSn:
+    /// PRTMD 9:0, CSMIN 19:16, CSASTEX 20, DDRSMPEX 31:28; CMCFG0CSn: FFMT 1:0, ADDSIZE 3:2;
+    /// LIOCTL: bits 0, 1 (WPCS1), 17 set, RSTCS0 16; CDCTL0: TRREQ 0, PERMD 1, CSSEL 3, PERITV
+    /// 20:16, PERREP 27:24; CCCTL0CSn: CAEN 0, CANOWR 1, CASFTEND 28:24; CCCTL1CSn: CACMDSIZE 1:0,
+    /// CAADDSIZE 4:2, CADATASIZE 8:5, CARDLATE 28:24; CMCFG1/2CSn: command 15:0, latency 20:16;
+    /// BMCFGCH0: MWRCOMB 7, MWRSIZE 15:8, PREEN 16; LPCTL1: PATREQ, CSSEL, RSTWID, RSTSU).
+    #[test]
+    fn ospi_values() {
+        for (protocol, prtmd, ffmt, cmdsize) in
+            [(Protocol::S1, 0x000u32, 0b00u32, 1u32), (Protocol::D8, 0x3FF, 0b01, 2)]
+        {
+            for idle in [1u8, 2, 8, 16, 20] {
+                for ddrsmpex in [0u8, 3, 7] {
+                    let csmin = (idle.clamp(1, 16) - 1) as u32;
+                    let ddr = match protocol {
+                        Protocol::S1 => 1 << 20,
+                        Protocol::D8 => 1 << 20 | (ddrsmpex as u32) << 28,
+                    };
+                    assert_eq!(liocfgcs(protocol, idle, ddrsmpex).0, prtmd | csmin << 16 | ddr);
+                }
+            }
+            assert_eq!(cmcfg0cs(protocol).0, ffmt | 0b11 << 2);
+            for addrpen in [0u8, 0xFC, 0xFF] {
+                let mut c0 = cmcfg0cs(protocol);
+                c0.set_addrpen(addrpen);
+                assert_eq!(c0.0, ffmt | 0b11 << 2 | (addrpen as u32) << 16);
+            }
+            for lat in [0u8, 4, 8, 20] {
+                assert_eq!(
+                    ccctl1cs(protocol, lat).0,
+                    cmdsize | 4 << 2 | 15 << 5 | (lat as u32) << 24
+                );
+            }
+        }
+        assert_eq!(lioctl(false).0, 1 | 1 << 1 | 1 << 17);
+        assert_eq!(lioctl(true).0, 1 | 1 << 1 | 1 << 17 | 1 << 16);
+        for cs in [0u8, 1] {
+            assert_eq!(cdctl0(cs, false).0, 1 | (cs as u32) << 3);
+            assert_eq!(cdctl0(cs, true).0, 1 | 1 << 1 | (cs as u32) << 3 | 9 << 16 | 10 << 24);
+            assert_eq!(lpctl1_reset(cs).0, 0b01 | (cs as u32) << 3 | 6 << 8 | 3 << 12);
+        }
+        assert_eq!(ccctl0cs_start().0, 1 | 1 << 1 | 31 << 24);
+        for (cmd, lat) in [(0xEC13u16, 20u8), (0x0C00, 8), (0x12ED, 0), (0x3E00, 0)] {
+            assert_eq!(cmcfg1cs(cmd, lat).0, cmd as u32 | (lat as u32) << 16);
+            assert_eq!(cmcfg2cs(cmd, lat).0, cmd as u32 | (lat as u32) << 16);
+            assert_eq!(ccctl2cs(cmd).0, (cmd as u32) << 16);
+        }
+        assert_eq!(bmcfgch().0, 1 << 16 | 1 << 7 | 0x0F << 8);
+        for mask in [0x01u8, 0x81, 0xFF] {
+            assert_eq!(cdctl2(mask).0, !(mask as u32));
+        }
+    }
+
     #[test]
     fn cdtbuf_encodings() {
         // CDTBUFn (44.2.2.7): CMDSIZE 1:0, ADDSIZE 4:2, DATASIZE 8:5, LATE 13:9, TRTYPE 15 (1 = not
@@ -938,28 +1065,28 @@ mod tests {
             addr: None,
             latency: 0,
         };
-        assert_eq!(cdtbuf(&rdid, 3, true), 0x9F00_0061);
+        assert_eq!(cdtbuf(&rdid, 3, true).0, 0x9F00_0061);
         let sfdp = Command {
             protocol: Protocol::S1,
             cmd: 0x5A00,
             addr: Some((0, 3)),
             latency: 8,
         };
-        assert_eq!(cdtbuf(&sfdp, 8, true), 0x5A00_110D);
+        assert_eq!(cdtbuf(&sfdp, 8, true).0, 0x5A00_110D);
         let se4b = Command {
             protocol: Protocol::D8,
             cmd: 0x21DE,
             addr: Some((0x03F0_0000, 4)),
             latency: 0,
         };
-        assert_eq!(cdtbuf(&se4b, 0, false), 0x21DE_8012);
+        assert_eq!(cdtbuf(&se4b, 0, false).0, 0x21DE_8012);
         let rdsr = Command {
             protocol: Protocol::D8,
             cmd: 0x05FA,
             addr: Some((0, 4)),
             latency: 4,
         };
-        assert_eq!(cdtbuf(&rdsr, 2, true), 0x05FA_0852);
+        assert_eq!(cdtbuf(&rdsr, 2, true).0, 0x05FA_0852);
     }
 
     #[test]
