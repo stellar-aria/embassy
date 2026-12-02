@@ -34,3 +34,11 @@ mailbox in `../ra-mailbox` (0x2218_1000), including its panic location.
 
 Memory map: M85 image 0x2200_0000 (1024K), M33 image 0x2210_0000 (512K), `SHARED` 0x2218_0000 (4K, the HAL's shared
 state), `MAILBOX` 0x2218_1000 (4K).
+
+## Board-specific tests
+
+- **USB:** `./run-usb.sh <firmware> <check set>` (`usb_fs`, `usb_fs_ep0_8`, `usb_hs`, `usb_hs_fs`), with the host tool
+  in `../ra-usb-host` and the J11 / J7 cables plugged into the test PC.
+- **SDRAM, Rose only:** `sdram_rose` checks the memory on Rose (two IS42S16320F-7, 128 MiB, Rose's pins). The EK-RA8M2
+  has no SDRAM, so it's built but not run here (and a full-suite run skips it); `sdram_controller` covers the
+  controller on the EK. On Rose: `cargo run --release --bin sdram_rose` with Rose's probe selector.
