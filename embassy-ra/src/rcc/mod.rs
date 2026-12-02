@@ -49,9 +49,16 @@ pub(crate) enum UsbClkSrc {
     Pll2Q = 0b1001,
 }
 
-#[cfg(feature = "_test")]
-pub(crate) fn __may_switch_bclka(sdram_enabled: bool) -> bool {
-    values::may_switch_bclka(sdram_enabled)
+#[cfg(not(test))]
+pub(crate) use values::may_switch_bclka;
+
+/// Plan `config` and apply it again, for the hardware tests of a re-run bring-up (what a program
+/// started by another meets). `clocks()` keeps the first record.
+#[cfg(all(feature = "_test", not(test)))]
+#[doc(hidden)]
+pub fn __test_reapply(config: Config) {
+    let clocks = plan(&config).expect("embassy-ra: impossible clock config");
+    ra8m2::apply(&config, &clocks);
 }
 
 /// The SDRAM clock: BCLKA if configured (BCKCR.EBCKASEL = 1), else BCLK (Table 9.2).

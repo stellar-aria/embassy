@@ -5,9 +5,28 @@
 
 include!(concat!(env!("OUT_DIR"), "/sdram_pins.rs"));
 
+/// A pin's drive strength by its SDRAM function: high-speed high for SDCLK, high for the rest,
+/// the condition the SDRAM AC timings are characterized under (ch68, SDRAM interface,
+/// condition 2).
+#[cfg_attr(not(any(sdram_pins16, sdram_pins32, test)), allow(dead_code))]
+pub(crate) fn drive(func: &str) -> crate::gpio::Drive {
+    if func == "SDCLK" { crate::gpio::Drive::HighSpeedHigh } else { crate::gpio::Drive::High }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The SDRAM AC timings are characterized with SDCLK on high-speed high drive and the other
+    /// pins on high drive (ch68, SDRAM interface, condition 2).
+    #[test]
+    fn drive_strengths() {
+        use crate::gpio::Drive;
+        assert_eq!(drive("SDCLK"), Drive::HighSpeedHigh);
+        for f in ["A2", "A16", "A1", "DQ0", "DQ31", "DQM3", "CKE", "SDCS", "RAS", "CAS", "WE"] {
+            assert_eq!(drive(f), Drive::High, "{f}");
+        }
+    }
 
     /// Rose's wiring (ra8m2_som pinmap/allocation.py), which follows Table 15.37.
     #[test]

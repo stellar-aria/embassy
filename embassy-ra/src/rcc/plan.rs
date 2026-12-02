@@ -405,27 +405,15 @@ pub struct Bclka {
     pub div: BclkaDiv,
 }
 
-/// BCLKA's limit (Table 9.2) and its source's (the "800 MHz" input column).
-const BCLKA_MAX: u64 = 133_333_334;
+/// BCLKA's limit and its source's (Table 9.2's "800 MHz" input column). BCLKA is SDCLK, whose
+/// cycle time has a 7.52 ns floor (Table 62.49, tSDcyc), so 1 / 7.52 ns rather than Table 9.2's
+/// rounded "133 MHz".
+const BCLKA_MAX: u64 = 132_978_723;
 const BCLKA_SRC_MAX: u64 = 800 * MHZ;
 
 impl Pll {
     /// PLL2 for USB from a 24 MHz crystal: /1 × 80 = 1920 MHz VCO; P /8 = 240 MHz, Q /4 and R /4
     /// = 480 MHz (USBCLK = PLL2Q / 10 = 48 MHz, USB60CLK = PLL2Q / 8 = 60 MHz).
-    /// PLL2 for SDRAM and USB from a 24 MHz crystal: /1 × 100 = 2400 MHz VCO (the top of Table
-    /// 9.1's range); P /8 = 300 MHz, Q /5 = 480 MHz (the USB clocks as [`Self::usb_24mhz`]), R /9 =
-    /// 266.67 MHz (BCLKA / 2 = 133.33 MHz).
-    pub const fn sdram_usb_24mhz() -> Self {
-        Self {
-            div: PllDiv::Div1,
-            mul: 100,
-            frac: PllFrac::None,
-            p: PllOutDiv::Div8,
-            q: PllQrDiv::Div5,
-            r: PllQrDiv::Div9,
-        }
-    }
-
     pub const fn usb_24mhz() -> Self {
         Self {
             div: PllDiv::Div1,
@@ -446,14 +434,14 @@ impl Config {
         c
     }
 
-    /// [`Self::pll_1ghz`] with PLL2 for SDRAM and USB ([`Pll::sdram_usb_24mhz`]) and SDCLK at
-    /// 133.33 MHz: BCLKA = PLL2R (266.67 MHz) / 2. Needs a 24 MHz crystal.
+    /// [`Self::pll_1ghz_usb`] with SDCLK at 120 MHz: BCLKA = PLL2Q (480 MHz) / 4. Needs a 24 MHz
+    /// crystal. (133 MHz would break the SDRAM interface's 7.52 ns minimum cycle, Table 62.49,
+    /// and leave no read-timing margin.)
     pub const fn pll_1ghz_sdram(mosc: Hertz) -> Self {
-        let mut c = Self::pll_1ghz(mosc);
-        c.pll2 = Some(Pll::sdram_usb_24mhz());
+        let mut c = Self::pll_1ghz_usb(mosc);
         c.bclka = Some(Bclka {
-            src: BclkaSrc::Pll2R,
-            div: BclkaDiv::Div2,
+            src: BclkaSrc::Pll2Q,
+            div: BclkaDiv::Div4,
         });
         c
     }
@@ -775,6 +763,10 @@ pub fn plan(config: &Config) -> Result<Clocks, ConfigError> {
             return Err(ConfigError::ClockTooFast { clock, hz: hz.0 });
         }
     }
+    // 9.10.9: SDCLK no faster than ICLK.
+    if clocks.bclka > clocks.iclk {
+        return Err(ConfigError::BadRatio { a: "iclk", b: "bclka" });
+    }
     check_ratios(&config.div)?;
 
     Ok(clocks)
@@ -782,15 +774,19 @@ pub fn plan(config: &Config) -> Result<Clocks, ConfigError> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::time::Hertz;
+
+    const MHZ: u32 = 1_000_000;
 
     #[test]
-    fn pll_1ghz_sdram_plans_133mhz() {
-        // PLL2 VCO 24 MHz × 100 = 2400 MHz: R /9 = 266.67 MHz, BCLKA = PLL2R /2 = 133.33 MHz
-        // (BCKADIVCR has no /3 or /5, 9.2.58); Q /5 = 480 MHz keeps the USB clocks.
+    fn pll_1ghz_sdram_plans_120mhz() {
+        // PLL2 as for USB (VCO 1920 MHz): BCLKA = PLL2Q (480 MHz) / 4 = 120 MHz, under the SDRAM
+        // interface's tSDcyc ≥ 7.52 ns (Table 62.49); the USB clocks unchanged.
         let c = plan(&Config::pll_1ghz_sdram(Hertz::mhz(24))).unwrap();
-        assert_eq!(c.pll2r, Hertz(266_666_666));
         assert_eq!(c.pll2q, Hertz(480_000_000));
-        assert_eq!(c.bclka, Hertz(133_333_333));
+        assert_eq!(c.bclka, Hertz(120_000_000));
+        assert_eq!(Config::pll_1ghz_sdram(Hertz::mhz(24)).pll2, Some(Pll::usb_24mhz()));
         // PLL1 and the system clocks as pll_1ghz.
         let base = plan(&Config::pll_1ghz(Hertz::mhz(24))).unwrap();
         assert_eq!(
@@ -802,17 +798,24 @@ mod tests {
 
     #[test]
     fn bclka_limits() {
-        // Over 133 MHz (Table 9.2).
         let mut c = Config::pll_1ghz_sdram(Hertz::mhz(24));
+        // 133.33 MHz (PLL2 VCO 2400 MHz, R /9, BCLKA /2) is 7.50 ns: under tSDcyc's 7.52 ns floor
+        // (Table 62.49), though Table 9.2 rounds the limit to "133 MHz".
+        c.pll2 = Some(Pll {
+            mul: 100,
+            q: PllQrDiv::Div5,
+            r: PllQrDiv::Div9,
+            ..Pll::usb_24mhz()
+        });
         c.bclka = Some(Bclka {
             src: BclkaSrc::Pll2R,
-            div: BclkaDiv::Div1,
+            div: BclkaDiv::Div2,
         });
         assert_eq!(
             plan(&c),
             Err(ConfigError::ClockTooFast {
                 clock: "bclka",
-                hz: 266_666_666
+                hz: 133_333_333
             })
         );
         // A source that isn't running (PLL2 off).
@@ -842,10 +845,14 @@ mod tests {
         assert_eq!(plan(&c).unwrap().bclka, Hertz::mhz(8));
     }
 
-    use super::*;
-    use crate::time::Hertz;
+    #[test]
+    fn bclka_not_above_iclk() {
+        // 9.10.9: SDCLK no faster than ICLK. ICLK = 1 GHz / 16 = 62.5 MHz < BCLKA 120 MHz.
+        let mut c = Config::pll_1ghz_sdram(Hertz::mhz(24));
+        c.div.iclk = ClkDiv::Div16;
+        assert_eq!(plan(&c), Err(ConfigError::BadRatio { a: "iclk", b: "bclka" }));
+    }
 
-    const MHZ: u32 = 1_000_000;
 
     #[test]
     fn pll_1ghz_from_24mhz() {

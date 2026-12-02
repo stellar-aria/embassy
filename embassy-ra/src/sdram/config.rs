@@ -36,9 +36,17 @@ pub struct Geometry {
 }
 
 impl Geometry {
-    /// Bytes addressed.
+    /// Bytes addressed; `usize::MAX` for a geometry too large to count (which the controller
+    /// rejects anyway).
     pub const fn size(&self) -> usize {
-        (1usize << (self.row_bits + self.col_bits)) * self.banks as usize * self.bus.bytes()
+        let bits = self.row_bits as u32 + self.col_bits as u32;
+        let Some(cells) = 1usize.checked_shl(bits) else {
+            return usize::MAX;
+        };
+        match cells.checked_mul(self.banks as usize * self.bus.bytes()) {
+            Some(n) => n,
+            None => usize::MAX,
+        }
     }
 }
 
@@ -135,6 +143,8 @@ pub enum ConfigError {
     /// At this SDCLK a timing needs more cycles than its field holds (the field named), or the
     /// clock is above the part's fastest at CL3 ("sdclk").
     TooFast(&'static str),
+    /// SDCLK is too slow to refresh in time: fewer than two cycles per refresh interval.
+    TooSlow,
     /// Rows, columns, banks or size outside what the controller addresses (128 MiB at 0x6800_0000).
     Geometry,
 }
@@ -150,6 +160,9 @@ pub(crate) struct Registers {
     pub sdmod: Sdmod,
     /// CAS latency chosen.
     pub cl: u8,
+    /// Microseconds the initialization sequence takes at most (PRC + 3 + ARFC × (ARFI + 3)
+    /// cycles, rounded up, plus one).
+    pub init_us: u32,
 }
 
 impl core::fmt::Debug for Registers {
@@ -157,14 +170,15 @@ impl core::fmt::Debug for Registers {
         // The register words, for test failures.
         write!(
             f,
-            "Registers {{ sdccr: {:#x}, sdtr: {:#x}, sdrfcr: {:#x}, sdir: {:#x}, sdadr: {:#x}, sdmod: {:#x}, cl: {} }}",
+            "Registers {{ sdccr: {:#x}, sdtr: {:#x}, sdrfcr: {:#x}, sdir: {:#x}, sdadr: {:#x}, sdmod: {:#x}, cl: {}, init_us: {} }}",
             self.sdccr.0,  // raw-reg: a diagnostic dump of the register
             self.sdtr.0,   // raw-reg: a diagnostic dump of the register
             self.sdrfcr.0, // raw-reg: a diagnostic dump of the register
             self.sdir.0,   // raw-reg: a diagnostic dump of the register
             self.sdadr.0,  // raw-reg: a diagnostic dump of the register
             self.sdmod.0,  // raw-reg: a diagnostic dump of the register
-            self.cl
+            self.cl,
+            self.init_us
         )
     }
 }
@@ -220,14 +234,17 @@ pub(crate) fn registers(c: &Config, f: Hertz) -> Result<Registers, ConfigError> 
     sdtr.set_cl(cl);
     sdtr.set_wr(field(wr, 1, 1, "WR")? == 1);
     sdtr.set_rp(field(rp, 1, 7, "RP")?);
-    sdtr.set_rcd(field(rcd, 1, 3, "RCD")?);
+    // RAI before RCD: a raised RCD that doesn't fit is RAI's doing.
     sdtr.set_rai(field(rai, 1, 7, "RAI")?);
-    // SDRFCR (15.3.15): RFC = interval / tCK − 1, rounded down; REFW + 1 cycles cover tRC and tXSR.
+    sdtr.set_rcd(field(rcd, 1, 3, "RCD")?);
+    // SDRFCR (15.3.15): RFC = interval / tCK − 1, rounded down, at most 0xFFF (refreshing more
+    // often than needed is safe); REFW + 1 cycles cover tRC and tXSR.
     let interval_ps = t.refresh_ms as u64 * 1_000_000_000 / t.refresh_rows.max(1) as u64;
     let rfc = (interval_ps * f.0 as u64 / 1_000_000_000_000).saturating_sub(1);
-    if !(1..=0xFFF).contains(&rfc) {
-        return Err(ConfigError::TooFast("RFC"));
+    if rfc < 1 {
+        return Err(ConfigError::TooSlow);
     }
+    let rfc = rfc.min(0xFFF);
     let mut sdrfcr = Sdrfcr(0);
     sdrfcr.set_rfc(rfc as u16);
     sdrfcr.set_refw(field(cycles(t.t_rc_ps, f).max(cycles(t.t_xsr_ps, f)), 1, 15, "REFW")?);
@@ -237,6 +254,8 @@ pub(crate) fn registers(c: &Config, f: Hertz) -> Result<Registers, ConfigError> 
     sdir.set_arfi(field(cycles(t.t_rc_ps, f), 3, 15, "ARFI")?);
     sdir.set_arfc(INIT_REFRESHES);
     sdir.set_prc(field(rp, 3, 7, "PRC")?);
+    let init_cycles = sdir.prc() as u64 + 3 + sdir.arfc() as u64 * (sdir.arfi() as u64 + 3);
+    let init_us = (init_cycles * 1_000_000).div_ceil(f.0 as u64) as u32 + 1;
     // SDADR.MXC (Table 15.36): the row shifts by the column bits.
     let mut sdadr = Sdadr(0);
     sdadr.set_mxc(g.col_bits - 8);
@@ -257,6 +276,7 @@ pub(crate) fn registers(c: &Config, f: Hertz) -> Result<Registers, ConfigError> 
         sdadr,
         sdmod,
         cl,
+        init_us,
     })
 }
 
@@ -307,6 +327,38 @@ mod tests {
         assert_eq!(r.sdtr.0, 2 | 1 << 8 | 1 << 9 | 3 << 12 | 5 << 16);
         assert_eq!(r.sdrfcr.0, 1040 | 8 << 12);
         assert_eq!(r.sdmod.0, 2 << 4);
+        assert_eq!(r.sdir.0, 5 | 8 << 4);
+        assert_eq!(r.sdadr.0, 0b10);
+        assert_eq!(r.sdccr.0, 0b01 << 4);
+    }
+
+    // -7 at 120 MHz (Rose's SDCLK, tCK 8.33 ns): CL2. RP ⌈15 / 8.33⌉ = 2 (field 1); RAI max(⌈37 /
+    // 8.33⌉ = 5, ⌈60 / 8.33⌉ − 2 = 6) = 6 (field 5); RCD max(2, 6 − 2) = 4 (field 3); WR ⌈14 / 8.33⌉
+    // = 2. RFC ⌊7812.5 / 8.33⌋ − 1 = 936; REFW + 1 = max(8, ⌈67 / 8.33⌉ = 9) = 9 (field 8). ARFI 8 − 3
+    // = 5, PRC 0.
+    #[test]
+    fn is42s16320f_g7_at_120mhz() {
+        let r = registers(&Config::is42s16320f(Grade::G7, BusWidth::B32), Hertz(120_000_000)).unwrap();
+        assert_eq!(r.sdtr.0, 2 | 1 << 8 | 1 << 9 | 3 << 12 | 5 << 16);
+        assert_eq!(r.sdrfcr.0, 936 | 8 << 12);
+        assert_eq!(r.sdir.0, 5 | 8 << 4);
+        assert_eq!(r.sdadr.0, 0b10);
+        assert_eq!(r.sdmod.0, 2 << 4);
+        assert_eq!(r.sdccr.0, 0b01 << 4);
+        // The initialization takes PRC + 3 + ARFC × (ARFI + 3) = 3 + 8 × 8 = 67 cycles = 0.56 µs:
+        // waited ⌈0.56⌉ + 1 = 2 µs before INIST is read (it may not have risen yet right after
+        // the INIRQ write, 15.3.17).
+        assert_eq!(r.init_us, 2);
+    }
+
+    // -7 at 125 MHz (tCK 8 ns): CL2; RP 2, RAI max(5, 8 − 2) = 6, RCD 4, WR 2. RFC 975; REFW + 1 =
+    // max(8, ⌈67 / 8⌉ = 9) = 9.
+    #[test]
+    fn is42s16320f_g7_at_125mhz() {
+        let r = registers(&Config::is42s16320f(Grade::G7, BusWidth::B32), F125).unwrap();
+        assert_eq!(r.sdtr.0, 2 | 1 << 8 | 1 << 9 | 3 << 12 | 5 << 16);
+        assert_eq!(r.sdrfcr.0, 975 | 8 << 12);
+        assert_eq!(r.cl, 2);
     }
 
     #[test]
@@ -320,6 +372,18 @@ mod tests {
         let mut c = Config::is42s16320f(Grade::G6, BusWidth::B32);
         c.timing.t_rcd_ps = 40_000;
         assert_eq!(registers(&c, F133), Err(ConfigError::TooFast("RCD")));
+        // tRAS of 10 cycles: RAI's field holds 8; named RAI, not the RCD it would raise.
+        let mut c = Config::is42s16320f(Grade::G6, BusWidth::B32);
+        c.timing.t_ras_ps = 70_000;
+        assert_eq!(registers(&c, F133), Err(ConfigError::TooFast("RAI")));
+        // tWR of 3 cycles: WR holds 1 or 2.
+        let mut c = Config::is42s16320f(Grade::G6, BusWidth::B32);
+        c.timing.t_wr_ps = 20_000;
+        assert_eq!(registers(&c, F133), Err(ConfigError::TooFast("WR")));
+        // tXSR of 27 cycles: REFW holds 16.
+        let mut c = Config::is42s16320f(Grade::G6, BusWidth::B32);
+        c.timing.t_xsr_ps = 200_000;
+        assert_eq!(registers(&c, F133), Err(ConfigError::TooFast("REFW")));
         // Geometry the controller can't address.
         let mut c = Config::is42s16320f(Grade::G6, BusWidth::B32);
         c.geometry.col_bits = 12;
@@ -327,6 +391,27 @@ mod tests {
         let mut c = Config::is42s16320f(Grade::G6, BusWidth::B32);
         c.geometry.row_bits = 14;
         assert_eq!(registers(&c, F133), Err(ConfigError::Geometry));
+    }
+
+    #[test]
+    fn rcd_raised_for_rai() {
+        // RAI ≤ RCD + CL (15.3.20): tRAS 50 ns at 133 MHz is RAI 7 cycles, so RCD 3 → 4 (field 3).
+        let mut c = Config::is42s16320f(Grade::G6, BusWidth::B32);
+        c.timing.t_ras_ps = 50_000;
+        let r = registers(&c, F133).unwrap();
+        assert_eq!((r.sdtr.rai(), r.sdtr.rcd(), r.sdtr.cl()), (6, 3, 3));
+    }
+
+    #[test]
+    fn refresh_interval_limits() {
+        // A refresh interval longer than RFC's 4096 cycles: refreshing more often is safe, so the
+        // field saturates.
+        let mut c = Config::is42s16320f(Grade::G6, BusWidth::B32);
+        c.timing.refresh_ms = 640;
+        assert_eq!(registers(&c, F133).unwrap().sdrfcr.rfc(), 0xFFF);
+        // A clock too slow for even two cycles between refreshes.
+        let c = Config::is42s16320f(Grade::G6, BusWidth::B32);
+        assert_eq!(registers(&c, Hertz(200_000)), Err(ConfigError::TooSlow));
     }
 
     #[test]
@@ -347,5 +432,12 @@ mod tests {
         // 2^13 rows × 2^10 columns × 4 banks × 4 bytes = 128 MiB on 32 bits; 64 MiB on 16.
         assert_eq!(Config::is42s16320f(Grade::G6, BusWidth::B32).geometry.size(), 128 << 20);
         assert_eq!(Config::is42s16320f(Grade::G6, BusWidth::B16).geometry.size(), 64 << 20);
+        // Nonsense geometry saturates instead of overflowing (and registers() rejects it).
+        let mut g = Config::is42s16320f(Grade::G6, BusWidth::B32).geometry;
+        g.row_bits = 200;
+        assert_eq!(g.size(), usize::MAX);
+        g.row_bits = 30;
+        g.col_bits = 30;
+        assert_eq!(g.size(), usize::MAX);
     }
 }

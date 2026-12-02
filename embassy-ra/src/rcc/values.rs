@@ -111,36 +111,63 @@ pub(crate) fn mrefreq(mhz: u32) -> mram_regs::Mrefreq {
     v
 }
 
-/// BCKACR (9.2.62): BCLKA's source, no switch request.
-pub(crate) fn bckacr(b: Bclka) -> sysc_regs::Bckacr {
-    let mut v = sysc_regs::Bckacr(0);
-    v.set_bckacksel(b.src.code());
-    v
+/// Whether BCLKA (or anything feeding SDCLK) may change: not while the SDRAM is live, that is
+/// with access on (SDCCR.EXENB) or auto-refresh running outside self-refresh (SDRFEN.RFEN without
+/// SDSELF.SFEN): the switch stops SDCLK (9.2.62) and with it refresh.
+pub(crate) const fn may_switch_bclka(exenb: bool, rfen: bool, sfen: bool) -> bool {
+    !exenb && !(rfen && !sfen)
 }
 
-/// BCKADIVCR (9.2.58): BCLKA's division.
-pub(crate) fn bckadivcr(b: Bclka) -> sysc_regs::Bckadivcr {
-    let mut v = sysc_regs::Bckadivcr(0);
-    v.set_bckackdiv(b.div.code());
-    v
+/// BCLKA's state: BCKACR.BCKACKSEL, BCKADIVCR.BCKACKDIV and BCKCR.EBCKASEL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BclkaState {
+    pub sel: u8,
+    pub div: u8,
+    pub ebckasel: bool,
 }
 
-/// BCKCR (9.2.12) with BCLKA selected (EBCKASEL = 1) for the external bus, EBCLK and SDCLK;
-/// BCLKDIV = 0.
-pub(crate) fn bckcr_async() -> sysc_regs::Bckcr {
-    let mut v = sysc_regs::Bckcr(0);
-    v.set_ebckasel(true);
-    v
+/// The reset state: MOCO / 1, SDCLK and the external bus on BCLK.
+pub(crate) const BCLKA_RESET: BclkaState = BclkaState {
+    sel: 0b0001,
+    div: 0,
+    ebckasel: false,
+};
+
+impl BclkaState {
+    pub(crate) fn of(b: Bclka) -> Self {
+        Self {
+            sel: b.src.code(),
+            div: b.div.code(),
+            ebckasel: true,
+        }
+    }
 }
 
-/// Whether BCLKA may be switched: not while SDRAM access is on (SDCCR.EXENB): the switch stops
-/// SDCLK (9.2.62 step 1) and with it refresh.
-pub(crate) const fn may_switch_bclka(sdram_enabled: bool) -> bool {
-    !sdram_enabled
+/// Where BCLKA goes before apply() stops or reprograms the oscillators: off a PLL (which may stop)
+/// onto MOCO, as at reset; `None` if it's on MOCO already (9.2.62: BCLKA's source mustn't stop
+/// unless it's MOCO, and apply() never stops MOCO).
+pub(crate) fn bclka_park(live: BclkaState) -> Option<BclkaState> {
+    (live.sel != BCLKA_RESET.sel).then_some(BCLKA_RESET)
+}
+
+/// The state apply() leaves BCLKA in: the configured one, or with none configured SDCLK and the
+/// external bus back on BCLK (source and division as they are).
+pub(crate) fn bclka_target(config: Option<Bclka>, live: BclkaState) -> BclkaState {
+    match config {
+        Some(b) => BclkaState::of(b),
+        None => BclkaState {
+            ebckasel: false,
+            ..live
+        },
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+    use super::*;
+    use crate::rcc::Config;
+    use crate::time::Hertz;
 
     #[test]
     fn bclka_values() {
@@ -151,9 +178,7 @@ mod tests {
             src: BclkaSrc::Pll2R,
             div: BclkaDiv::Div2,
         };
-        assert_eq!(bckacr(b).0, 0b1010);
-        assert_eq!(bckadivcr(b).0, 0b0001);
-        assert_eq!(bckcr_async().0, 1 << 7);
+        assert_eq!(BclkaState::of(b), BclkaState { sel: 0b1010, div: 0b0001, ebckasel: true });
         let codes = [
             (BclkaDiv::Div1, 0b0000),
             (BclkaDiv::Div2, 0b0001),
@@ -166,11 +191,11 @@ mod tests {
         ];
         for (d, code) in codes {
             assert_eq!(
-                bckadivcr(Bclka {
+                BclkaState::of(Bclka {
                     src: BclkaSrc::Moco,
                     div: d
                 })
-                .0,
+                .div,
                 code,
                 "{d:?}"
             );
@@ -186,11 +211,11 @@ mod tests {
         ];
         for (s, code) in srcs {
             assert_eq!(
-                bckacr(Bclka {
+                BclkaState::of(Bclka {
                     src: s,
                     div: BclkaDiv::Div1
                 })
-                .0,
+                .sel,
                 code,
                 "{s:?}"
             );
@@ -198,15 +223,50 @@ mod tests {
     }
 
     #[test]
-    fn no_bclka_switch_while_sdram_on() {
-        assert!(may_switch_bclka(false));
-        assert!(!may_switch_bclka(true));
+    fn no_bclka_switch_while_sdram_live() {
+        // (EXENB, RFEN, SFEN): live while access is on, or auto-refresh runs outside self-refresh
+        // (it needs SDCLK even with access off).
+        assert!(may_switch_bclka(false, false, false));
+        assert!(!may_switch_bclka(true, false, false));
+        assert!(!may_switch_bclka(true, true, false));
+        assert!(!may_switch_bclka(false, true, false));
+        assert!(may_switch_bclka(false, true, true));
     }
 
-    extern crate std;
-    use super::*;
-    use crate::rcc::Config;
-    use crate::time::Hertz;
+    const PLL2Q_4: BclkaState = BclkaState {
+        sel: 0b1001,
+        div: 0b0010,
+        ebckasel: true,
+    };
+
+    #[test]
+    fn bclka_parks_on_moco_before_the_oscillators() {
+        // 9.2.62: BCLKA's source may only stop when it's MOCO. apply() may stop or reprogram any
+        // PLL, so BCLKA on one moves to MOCO first (the reset state: MOCO /1, SDCLK from BCLK).
+        assert_eq!(BCLKA_RESET, BclkaState { sel: 0b0001, div: 0, ebckasel: false });
+        assert_eq!(bclka_park(PLL2Q_4), Some(BCLKA_RESET));
+        for sel in [0b0101, 0b0110, 0b0111, 0b1000, 0b1001, 0b1010] {
+            assert_eq!(bclka_park(BclkaState { sel, div: 0, ebckasel: false }), Some(BCLKA_RESET), "{sel:#b}");
+        }
+        assert_eq!(bclka_park(BCLKA_RESET), None);
+        let moco_div2 = BclkaState { sel: 0b0001, div: 0b0001, ebckasel: true };
+        assert_eq!(bclka_park(moco_div2), None);
+    }
+
+    #[test]
+    fn bclka_target_state() {
+        use crate::rcc::{Bclka, BclkaDiv, BclkaSrc};
+        let b = Bclka {
+            src: BclkaSrc::Pll2Q,
+            div: BclkaDiv::Div4,
+        };
+        assert_eq!(bclka_target(Some(b), BCLKA_RESET), PLL2Q_4);
+        // No BCLKA wanted: SDCLK back on BCLK (else sdclk() would report BCLK for a clock that
+        // isn't), the source and division left as they are.
+        assert_eq!(bclka_target(None, BCLKA_RESET), BCLKA_RESET);
+        let left = BclkaState { sel: 0b0001, div: 0b0001, ebckasel: true };
+        assert_eq!(bclka_target(None, left), BclkaState { ebckasel: false, ..left });
+    }
 
     // The values today's raw constant expressions produced (run once, written in as literals): the
     // field-built ones must equal them.

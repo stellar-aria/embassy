@@ -105,15 +105,21 @@ Only the RA8M2 (`r7ka8m2jf` feature), on both cores, running Secure:
   and datasheet timings in ps) becomes the controller's settings at the actual SDCLK: every timing rounded up, the
   refresh interval down, and a part too slow for the clock is an error, not a silent miss. `Config::is42s16320f(Grade,
   BusWidth)` is built in (Rose: two IS42S16320F-7 on 32 bits, 128 MiB). SDCLK comes from BCLKA:
-  `rcc::Config::pll_1ghz_sdram` runs PLL2 at 2400 MHz (R /9 = 266.67 MHz, Q /5 = 480 MHz for USB) and BCLKA = PLL2R / 2 =
-  133.33 MHz (BCKADIVCR has no /3 or /5, whatever Table 9.2 lists); without BCLKA, SDCLK is BCLK. `Sdram::new_32bit(
-  p.SDRAM, Pins32 { a2, …, a16, dq0, …, dq31, dqm0, …, dqm3, sdclk, cke, sdcs, ras, cas, we }, config)` (every SDRAM
-  function has one pin; `Pins16` for 16 bits) runs the setting procedure (Fig 15.48, after 100 µs of clock);
-  `memory()` lends the region as words, and `enter_self_refresh()` returns a guard (Fig 15.49) that the borrow keeps
-  apart from `memory()`. BCLKA can't be changed while access is on. The region is Normal write-back cacheable (the
-  default map): DMA to or from it uses the `dma` module's cache maintenance. Status: the controller (clocking, setting
-  procedure, refresh, self-refresh) is tested on the EK-RA8M2, which has no SDRAM; the memory itself waits for Rose
-  (`tests/ra/src/bin/sdram_rose.rs`).
+  `rcc::Config::pll_1ghz_sdram` is `pll_1ghz_usb` (PLL2 at 1920 MHz, Q = 480 MHz) with BCLKA = PLL2Q / 4 = 120 MHz.
+  Not 133 MHz: the SDRAM interface's minimum cycle is 7.52 ns (Table 62.49, so at most 132.98 MHz, which `plan` enforces
+  along with SDCLK ≤ ICLK), and 7.5 ns leaves no read margin. BCKADIVCR has no /3 or /5, whatever Table 9.2 lists;
+  without BCLKA, SDCLK is BCLK. `Sdram::new_32bit(p.SDRAM, Pins32 { a2, …, a16, dq0, …, dq31, dqm0, …, dqm3, sdclk, cke,
+  sdcs, ras, cas, we }, config)` (every SDRAM function has one pin; `Pins16` for 16 bits; SDCLK on high-speed high
+  drive, the rest high, as the AC timings are characterized) runs the setting procedure (Fig 15.48, after 100 µs of
+  clock). Once per reset: the controller's initialization registers are write-once, so after a drop (or after a
+  program that started this one used it) `new` returns `Error::AlreadyInitialized`. `memory()` lends the region as
+  words, and `enter_self_refresh()` returns a guard (Fig 15.49) that the borrow keeps apart from `memory()`; a failed
+  entry leaves access on, and `memory()` panics if a guard was forgotten. The region is Normal write-back cacheable
+  (the default map): self-refresh and drop write the D-cache back first (a write-back to a disabled area is lost) and
+  drop what it fetched meanwhile; DMA to or from it uses the `dma` module's cache maintenance. BCLKA can't change
+  while the SDRAM is live, and the clock bring-up stops an SDRAM a previous program left live before touching SDCLK.
+  Status: the controller (clocking, setting procedure, refresh, self-refresh, the leftover-SDRAM bring-up) is tested
+  on the EK-RA8M2, which has no SDRAM; the memory itself waits for Rose (`tests/ra/src/bin/sdram_rose.rs`).
 - **ELC software events** (`elc::software_event(n)`): `icu::Event::ELC_SWEVT0`/`ELC_SWEVT1`, for starting a DTC or DMA
   transfer from software.
 

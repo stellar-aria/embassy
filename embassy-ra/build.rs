@@ -342,12 +342,13 @@ fn main() {
                 .unwrap();
             }
             writeln!(sp, "}}").unwrap();
-            writeln!(sp, "impl<'d> {name}<'d> {{\n    /// Claim and route every pin to its SDRAM function (PSEL 11, PMR = 1), high-speed drive.\n    #[allow(dead_code)]\n    pub(crate) fn route(self) -> [crate::gpio::PeripheralPin<'d>; {}] {{\n        [", funcs.len()).unwrap();
+            writeln!(sp, "impl<'d> {name}<'d> {{\n    /// Claim and route every pin to its SDRAM function (PSEL 11, PMR = 1), drive by `drive`.\n    #[allow(dead_code)]\n    pub(crate) fn route(self) -> [crate::gpio::PeripheralPin<'d>; {}] {{\n        [", funcs.len()).unwrap();
             for f in &funcs {
                 writeln!(
                     sp,
-                    "            crate::gpio::PeripheralPin::new(self.{}, 11, crate::gpio::Drive::HighSpeedHigh),",
-                    f.to_lowercase()
+                    "            crate::gpio::PeripheralPin::new(self.{}, 11, drive(\"{}\")),",
+                    f.to_lowercase(),
+                    f
                 )
                 .unwrap();
             }

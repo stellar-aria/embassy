@@ -109,6 +109,17 @@ fn all_sets_ways(reg: *mut u32) {
     dsb();
 }
 
+/// Write back and drop every line of the data cache (set/way: cheaper than by address over a
+/// large region, such as SDRAM's 128 MiB). Nothing to do with the cache off (turning it off
+/// cleaned it).
+pub(crate) fn clean_invalidate_all() {
+    if dcache_enabled() {
+        dsb();
+        all_sets_ways(DCCISW);
+        isb();
+    }
+}
+
 /// Clean and invalidate the whole data cache, then turn it off.
 pub(crate) fn disable_dcache() {
     if !dcache_enabled() {

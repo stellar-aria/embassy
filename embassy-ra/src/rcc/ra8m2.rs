@@ -3,8 +3,8 @@
 //! Register values come from `values.rs` (pure, host-tested) and the PAC's fields.
 
 use super::values::{
-    bckacr, bckadivcr, bckcr_async, may_switch_bclka, momcr, mrcfreq, mrefreq, pll2ccr, pll2ccr2, pllccr, pllccr2,
-    prcr, sckdivcr, sckdivcr2, sramprcr,
+    BclkaState, bclka_park, bclka_target, momcr, mrcfreq, mrefreq, pll2ccr, pll2ccr2, pllccr, pllccr2, prcr, sckdivcr,
+    sckdivcr2, sramprcr,
 };
 use super::{Clocks, Config, VoltageScale};
 use crate::pac;
@@ -74,11 +74,67 @@ unsafe fn set_vscr_without_tcm(vscr: *mut u8, value: u8) {
     }
 }
 
+/// BCLKA's state now.
+fn bclka_live() -> BclkaState {
+    let sysc = pac::SYSC;
+    BclkaState {
+        sel: sysc.bckacr().read().bckacksel(),
+        div: sysc.bckadivcr().read().bckackdiv(),
+        ebckasel: sysc.bckcr().read().ebckasel(),
+    }
+}
+
+/// Move BCLKA from `live` to `target` by the clock selection switching procedure (9.2.62). The
+/// SDRAM mustn't be live (the switch stops SDCLK); PRCR must be open.
+fn switch_bclka(live: BclkaState, target: BclkaState) {
+    let sysc = pac::SYSC;
+    assert!(
+        crate::sdram::may_change_sdclk(),
+        "embassy-ra: BCLKA can't change while the SDRAM is live (the switch stops SDCLK, 9.2.62)"
+    );
+    let leaving_1n = live.div != 0;
+    // 1. Clock outputs off when leaving a 1/n setting.
+    if leaving_1n {
+        sysc.sdckocr().write(|_| {});
+        sysc.ebckocr().write(|_| {});
+    }
+    // 2, 3. Request, wait until ready (no BCLKA output meanwhile).
+    sysc.bckacr().modify(|w| w.set_bckacksreq(true));
+    wait_for("the BCLKA switch", || sysc.bckacr().read().bckacksrdy());
+    // 4. Back to BCLK when leaving a 1/n setting.
+    if leaving_1n {
+        sysc.bckcr().modify(|w| w.set_ebckasel(false));
+    }
+    // 5. The new setting (BCKACKSREQ still 1); BCKCR.BCLKDIV 0.
+    sysc.bckcr().write(|w| w.set_ebckasel(target.ebckasel));
+    sysc.bckadivcr().write(|w| w.set_bckackdiv(target.div));
+    sysc.bckacr().write(|w| {
+        w.set_bckacksel(target.sel);
+        w.set_bckacksreq(true);
+    });
+    // 6, 7. Request off; BCLKA runs once SRDY reads 0.
+    sysc.bckacr().write(|w| w.set_bckacksel(target.sel));
+    wait_for("the BCLKA switch", || !sysc.bckacr().read().bckacksrdy());
+}
+
 pub(crate) fn apply(config: &Config, clocks: &Clocks) {
     let sysc = pac::SYSC;
 
+    // 0. An SDRAM a previous program left live (a bootloader, a warm restart) would lose SDCLK
+    //    below, mid-refresh. It can't be adopted (its controller registers are write-once per
+    //    reset, 15.3.17–15.3.21), so stop it cleanly first: access, refresh and SDCLK off.
+    if !crate::sdram::may_change_sdclk() {
+        crate::sdram::stop_left_running();
+    }
+
     // 1. Unlock the clock and power registers.
     sysc.prcr_s().write_value(prcr(true));
+
+    // 1b. BCLKA off any PLL before the PLLs and MOSC may stop (9.2.62: its source mustn't stop
+    //     unless it's MOCO).
+    if let Some(park) = bclka_park(bclka_live()) {
+        switch_bclka(bclka_live(), park);
+    }
 
     // 2. Fall back to MOCO, so PLL1 and MOSC can be stopped and reprogrammed whatever the last
     //    program left running.
@@ -202,39 +258,11 @@ pub(crate) fn apply(config: &Config, clocks: &Clocks) {
         wait_for("PLL2 to lock", || sysc.oscsf().read().pll2sf());
     }
 
-    // 6c. BCLKA (9.2.62), kept if already as configured (SDRAM may be running from it).
-    if let Some(b) = config.bclka {
-        let same = sysc.bckacr().read().bckacksel() == bckacr(b).bckacksel()
-            && sysc.bckadivcr().read() == bckadivcr(b)
-            && sysc.bckcr().read() == bckcr_async();
-        if !same {
-            assert!(
-                may_switch_bclka(crate::sdram::sdram_enabled()),
-                "embassy-ra: BCLKA can't change while SDRAM access is on (the switch stops SDCLK, 9.2.62)"
-            );
-            let leaving_1n = sysc.bckadivcr().read().bckackdiv() != 0;
-            // 1. Clock outputs off when leaving a 1/n setting.
-            if leaving_1n {
-                sysc.sdckocr().write(|_| {});
-                sysc.ebckocr().write(|_| {});
-            }
-            // 2, 3. Request, wait until ready (no BCLKA output meanwhile).
-            sysc.bckacr().modify(|w| w.set_bckacksreq(true));
-            wait_for("the BCLKA switch", || sysc.bckacr().read().bckacksrdy());
-            // 4. Back to BCLK when leaving a 1/n setting.
-            if leaving_1n {
-                sysc.bckcr().modify(|w| w.set_ebckasel(false));
-            }
-            // 5. The new setting (BCKACKSREQ still 1).
-            sysc.bckcr().write_value(bckcr_async());
-            sysc.bckadivcr().write_value(bckadivcr(b));
-            let mut cr = bckacr(b);
-            cr.set_bckacksreq(true);
-            sysc.bckacr().write_value(cr);
-            // 6, 7. Request off; BCLKA runs once SRDY reads 0.
-            sysc.bckacr().write_value(bckacr(b));
-            wait_for("the BCLKA switch", || !sysc.bckacr().read().bckacksrdy());
-        }
+    // 6c. BCLKA (9.2.62): the configured setting, or SDCLK back on BCLK when there's none.
+    let live = bclka_live();
+    let target = bclka_target(config.bclka, live);
+    if live != target {
+        switch_bclka(live, target);
     }
 
     // 7. Dividers. SCKDIVCR2 bits 11:8 must equal MRICK (15:12).
