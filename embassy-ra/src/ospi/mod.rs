@@ -10,8 +10,11 @@ pub mod flash;
 use core::marker::PhantomData;
 
 use embassy_hal_internal::Peri;
+use embassy_sync::waitqueue::AtomicWaker;
 
 use crate::gpio::{Drive, PeripheralPin};
+use crate::icu::{self, Event};
+use crate::interrupt::typelevel::{Binding, Handler, Interrupt};
 use crate::pac;
 use crate::time::Hertz;
 
@@ -226,6 +229,51 @@ const CCCTL0_CANOWR: u32 = 1 << 1;
 const INT_CAFAILCS0: u32 = 1 << 28;
 const INT_CASUCCS0: u32 = 1 << 30;
 
+/// OSPI0_ERR and OSPI0_CMP (Table 14.5).
+const EVENT_ERR: Event = Event(0x0BB);
+const EVENT_CMP: Event = Event(0x0BC);
+// INTS/INTE: PERTO 3 (an OSPI0_ERR source).
+const INT_PERTO: u32 = 1 << 3;
+// CDCTL0: PERMD 1, PERITV 20:16, PERREP 27:24.
+const CDCTL0_PERMD: u32 = 1 << 1;
+/// Periodic status poll: one read every 2^(9+1) = 1024 OSPI clocks, 2^10 reads a round.
+const PERITV: u32 = 9;
+const PERREP: u32 = 10;
+/// The OSPI clocks in one periodic round (before PERTO).
+pub(crate) const POLL_ROUND_CYCLES: u64 = (1 << (PERITV + 1)) * (1 << PERREP);
+
+static WAKER: AtomicWaker = AtomicWaker::new();
+
+/// Handler for OSPI0_CMP and OSPI0_ERR, both bound with [`Ospi::with_interrupts`].
+pub struct InterruptHandler;
+
+impl<T: Interrupt> Handler<T> for InterruptHandler {
+    unsafe fn on_interrupt() {
+        // The source stays asserted while its INTS flag is set: mask it here (the task reads the
+        // flags) so the interrupt doesn't fire again until the next poll enables it.
+        pac::OSPI0_B.inte().write_value(pac::ospi::regs::Inte(0));
+        icu::clear(T::IRQ);
+        WAKER.wake();
+    }
+}
+
+/// How a periodic status poll ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PollEnd {
+    /// The masked status matched (the device is idle).
+    Matched,
+    /// A round of reads went by without a match (INTS.PERTO).
+    Round,
+}
+
+/// Cancel a periodic poll and mask its interrupts (TRREQ = 0 cancels, 44.2.2.4).
+fn stop_poll() {
+    let r = pac::OSPI0_B;
+    r.cdctl0().write_value(pac::ospi::regs::Cdctl0(0));
+    r.inte().write_value(pac::ospi::regs::Inte(0));
+    r.intc().write_value(pac::ospi::regs::Intc(INT_CMDCMP | INT_PERTO));
+}
+
 /// A SIO pin's (PSEL, index) and the pin.
 fn sio<'d>(p: Peri<'d, impl SioPin>) -> (u8, u8, Peri<'d, crate::gpio::AnyPin>) {
     (p.psel(), p.number(), p.into())
@@ -241,6 +289,7 @@ pub struct Ospi<'d> {
     pub(crate) config: Config,
     _pins: [PeripheralPin<'d>; 11],
     _reset: Option<PeripheralPin<'d>>,
+    irqs: Option<[(crate::pac::Interrupt, Event); 2]>,
     _p: PhantomData<&'d ()>,
 }
 
@@ -379,6 +428,7 @@ impl<'d> Ospi<'d> {
             config,
             _pins: pins,
             _reset: reset,
+            irqs: None,
             _p: PhantomData,
         }
     }
@@ -547,6 +597,63 @@ impl<'d> Ospi<'d> {
         let sh = if cs == 0 { 8 } else { 24 };
         r.wrapcfg().modify(|v| v.0 = v.0 & !(0x1F << sh) | shift << sh);
         Ok(pass)
+    }
+
+    /// Bind OSPI0_CMP to slot `C` and OSPI0_ERR to slot `E`, so flash programs and erases can wait
+    /// on interrupts (the async `embedded-storage` traits).
+    pub fn with_interrupts<C: Interrupt, E: Interrupt>(
+        mut self,
+        _irqs: impl Binding<C, InterruptHandler> + Binding<E, InterruptHandler> + 'd,
+    ) -> Self {
+        let irqs = [(C::IRQ, EVENT_CMP), (E::IRQ, EVENT_ERR)];
+        for (slot, event) in irqs {
+            icu::bind(slot, event);
+            icu::clear(slot);
+            cortex_m::peripheral::NVIC::unpend(slot);
+            // Safety: InterruptHandler is bound to this slot.
+            unsafe { cortex_m::peripheral::NVIC::unmask(slot) };
+        }
+        self.irqs = Some(irqs);
+        self
+    }
+
+    pub(crate) fn has_interrupts(&self) -> bool {
+        self.irqs.is_some()
+    }
+
+    /// Poll the status with `c` in hardware (periodic mode, 44.3.2.2) until the bits in `mask`
+    /// read 0, waiting on OSPI0_CMP / OSPI0_ERR. Dropping the future cancels the poll.
+    pub(crate) async fn poll_status(&mut self, c: &Command, mask: u8) -> PollEnd {
+        let r = pac::OSPI0_B;
+        stop_poll();
+        r.cdtbuf(0).write_value(pac::ospi::regs::Cdtbuf(cdtbuf(c, 1, true)));
+        r.cdabuf(0)
+            .write_value(pac::ospi::regs::Cdabuf(c.addr.map_or(0, |(a, _)| a)));
+        r.cdctl1().write_value(pac::ospi::regs::Cdctl1(0));
+        // PERMSK: 1 = ignore; compare only `mask` in the first byte (the 8D pad byte ignored).
+        r.cdctl2().write_value(pac::ospi::regs::Cdctl2(!(mask as u32)));
+        r.inte().write_value(pac::ospi::regs::Inte(INT_CMDCMP | INT_PERTO));
+        let guard = embassy_hal_internal::drop::OnDrop::new(stop_poll);
+        r.cdctl0().write_value(pac::ospi::regs::Cdctl0(
+            CDCTL0_TRREQ | CDCTL0_PERMD | (self.cs as u32) << 3 | PERITV << 16 | PERREP << 24,
+        ));
+        let end = core::future::poll_fn(|cx| {
+            WAKER.register(cx.waker());
+            let ints = r.ints().read().0;
+            // A round without a match ends with PERTO and CMDCMP both set (seen on the RA8M2):
+            // PERTO decides.
+            if ints & INT_PERTO != 0 {
+                core::task::Poll::Ready(PollEnd::Round)
+            } else if ints & INT_CMDCMP != 0 {
+                core::task::Poll::Ready(PollEnd::Matched)
+            } else {
+                core::task::Poll::Pending
+            }
+        })
+        .await;
+        guard.defuse();
+        stop_poll();
+        end
     }
 
     /// Whether a reset pin was given.
@@ -729,6 +836,14 @@ fn pll1q() -> Hertz {
 impl Drop for Ospi<'_> {
     /// Module-stop OSPI0 and give it back; the pins return to what they were as they drop.
     fn drop(&mut self) {
+        stop_poll();
+        if let Some(irqs) = self.irqs {
+            for (slot, event) in irqs {
+                cortex_m::peripheral::NVIC::mask(slot);
+                icu::unbind(slot, event);
+                icu::clear(slot);
+            }
+        }
         crate::shared::modify_mstp(crate::shared::MstpReg::B, |v| v | MSTPB_OSPI0);
         crate::claim::release_own(crate::claim::Resource::Peripheral(crate::peripheral_index::OSPI0_B));
     }

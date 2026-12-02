@@ -65,6 +65,20 @@ Only the RA8M2 (`r7ka8m2jf` feature), on both cores, running Secure:
   audio oscillator the sample rate is the closest PCLKD allows (48 kHz → 47 637 Hz under `pll_1ghz`), reported by
   `sample_rate()`; rates start at 8 kHz. On the EK-RA8M2 the group B pins (P112–P115) are on the unpopulated J1
   header; a jumper across J1-17/J1-18 (P115 TXD, P114 RXD) would loop TX into RX.
+- **OSPI** (`ospi`): OSPI0 driving an octal NOR flash in 1S-1S-1S and 8D-8D-8D. `Ospi::new` / `new_with_reset(p.OSPI0_B,
+  sclk, cs, sio0..sio7, dqs, [reset,] config)`, optionally `.with_interrupts::<C, E>(Irqs)` for async; then
+  `ospi::flash::OspiFlash::new(ospi, profile)` implements `embedded-storage` `NorFlash` (blocking, and async with
+  interrupts). Profiles: `Mx25lw51245g` (the EK-RA8M2's flash, tested) and `S28hl512t` (Rose's, from its datasheet,
+  not yet run on hardware). `enter_d8(Calibration { pattern_offset })` switches to octal DDR with automatic DS
+  calibration (the driver keeps a 16-byte pattern at that offset); `exit_d8()` goes back. Reads, and code (XIP:
+  call `map_addr(offset) | 1`), go through the memory map at 0x8000_0000 (CS0) or 0x9000_0000 (CS1); programs and
+  erases drop the prefetch buffer and the D-/I-cache lines they change. With the D-cache on, programs briefly
+  borrow the MPU's highest region (an uncached window, restored after). Writes are 16-byte units, programmed once
+  per erase (the parts' ECC chunk). `OspiFlash::new` brings back a part left in 8D (reset pin, or in-band resets).
+  On the EK-RA8M2 the flash is on **CS1** (P104), so at 0x9000_0000; SCLK is 55.6 MHz in 1S and 83.3 MHz in 8D
+  (OCTACLK from PLL1Q). The MX25LW51245G stores data pair-swapped between modes (D1 D0 D3 D2, seen on hardware):
+  read in the mode you wrote in. The profiles never write OTP or non-volatile device settings (MX NV-CR2, WPSEL,
+  TB; S28 `…N` registers). Hardware tests touch only the top 1 MB (offsets 0x03F0_0000–0x03FF_FFFF).
 - **ELC software events** (`elc::software_event(n)`): `icu::Event::ELC_SWEVT0`/`ELC_SWEVT1`, for starting a DTC or DMA
   transfer from software.
 
@@ -127,7 +141,8 @@ for t in hello clocks clocks_from_running_pll clocks_from_running_pll2 clocks_wi
          dma_chunk_events dma_event_claim dtc_swevt dtc_two peripherals_take ipc_recreate \
          spi_loopback spi_modes spi_rate spi_pins spi_dma spi_dma_cancel spi_dma_neighbour \
          adc_diag adc_vref adc_temp adc_pin adc_async i2c_nack i2c_stuck i2c_pins i2c_async i2c_device \\
-         ssie_clocks ssie_pins ssie_stream ssie_errors; do
+         ssie_clocks ssie_pins ssie_stream ssie_errors \\
+         ospi_pins ospi_id ospi_flash ospi_d8 ospi_recover ospi_xip ospi_async; do
     cargo run --release --bin $t || break
 done
 for t in dual_hello dual_start dual_claim dual_claim_dcache dual_rmw_race dual_time dual_ipc dual_ipc_overflow \

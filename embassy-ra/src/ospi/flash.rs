@@ -11,7 +11,7 @@
 
 use embedded_storage::nor_flash::{ErrorType, NorFlash, NorFlashError, NorFlashErrorKind, ReadNorFlash};
 
-use super::{Command, Error, Ospi, Protocol, delay_us};
+use super::{Command, Error, Ospi, POLL_ROUND_CYCLES, PollEnd, Protocol, delay_us};
 
 /// A device operation a profile provides a command for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,6 +74,8 @@ pub trait FlashDevice {
     const ERROR_MASK: u8 = 0;
     /// The device's clock-to-DQS delay in DDR reads, ns (sets the controller's sampling window).
     const T_CKDQS_NS: u32;
+    /// The status bits that read 1 while the device is busy (or stuck on an error).
+    const BUSY_MASK: u8 = 0x01;
 
     /// The command for `op` in `p` (an address field holds 0 for the driver to fill), or `None` if
     /// the device has no such command.
@@ -353,6 +355,12 @@ const PATTERN: [u8; 16] = [
 pub struct OspiFlash<'d, D: FlashDevice> {
     ospi: Ospi<'d>,
     protocol: Protocol,
+    /// An async program or erase was dropped mid-wait: the device may still be busy, so the next
+    /// operation waits for it first.
+    busy_unknown: bool,
+    /// The range an async program or erase was changing when dropped: dropped from the prefetch
+    /// buffer and caches once the device is idle.
+    dirty: Option<(u32, u32)>,
     _d: D,
 }
 
@@ -387,6 +395,8 @@ impl<'d, D: FlashDevice> OspiFlash<'d, D> {
         let mut f = Self {
             ospi,
             protocol: Protocol::S1,
+            busy_unknown: false,
+            dirty: None,
             _d: device,
         };
         for s in D::setup_s1() {
@@ -554,6 +564,50 @@ impl<'d, D: FlashDevice> OspiFlash<'d, D> {
         Ok(())
     }
 
+    /// After a dropped async operation, wait (blocking) until the device is idle.
+    fn settle(&mut self) -> Result<(), Error> {
+        if self.busy_unknown {
+            self.wait_ready(D::T_ERASE_MAX_US)?;
+            self.busy_unknown = false;
+        }
+        if let Some((offset, len)) = self.dirty.take() {
+            self.ospi.map_changed(offset, len);
+        }
+        Ok(())
+    }
+
+    /// [`Self::wait_ready`] on interrupts: the hardware polls the status (periodic mode) and the
+    /// task sleeps. Each round of polls without a match is checked for a device error and counted
+    /// against `max_us` + 10 % (a round is at least POLL_ROUND_CYCLES OSPI clocks, counted at
+    /// OCTACLK = 2 × SCLK so the limit is never short). A dropped future leaves `busy_unknown`.
+    async fn wait_ready_async(&mut self, max_us: u32) -> Result<(), Error> {
+        assert!(
+            self.ospi.has_interrupts(),
+            "embassy-ra: async flash operations need Ospi::with_interrupts"
+        );
+        let round_us = (POLL_ROUND_CYCLES * 1_000_000 / (2 * self.ospi.sclk().0 as u64)).max(1);
+        let rounds = (max_us as u64 + max_us as u64 / 10).div_ceil(round_us) + 1;
+        let c = self.cmd(Op::ReadStatus);
+        self.busy_unknown = true;
+        let mut n = 0;
+        loop {
+            if self.ospi.poll_status(&c, D::BUSY_MASK).await == PollEnd::Matched {
+                break;
+            }
+            let st = self.status()?;
+            if st.error.is_some() || !st.busy {
+                // An error, or idle with the poll's round just ending: the blocking check decides.
+                break;
+            }
+            n += 1;
+            if n >= rounds {
+                return Err(Error::Timeout);
+            }
+        }
+        self.busy_unknown = false;
+        self.wait_ready(0)
+    }
+
     fn check(offset: u32, len: usize, align: u32) -> Result<(), Error> {
         if offset as u64 + len as u64 > D::SIZE as u64 {
             return Err(Error::OutOfBounds);
@@ -574,6 +628,7 @@ impl<D: FlashDevice> ReadNorFlash for OspiFlash<'_, D> {
 
     fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), Error> {
         Self::check(offset, bytes.len(), 1)?;
+        self.settle()?;
         bytes.copy_from_slice(&self.mapped()[offset as usize..][..bytes.len()]);
         Ok(())
     }
@@ -594,6 +649,7 @@ impl<D: FlashDevice> NorFlash for OspiFlash<'_, D> {
         if from % D::ERASE_SIZE != 0 || to % D::ERASE_SIZE != 0 {
             return Err(Error::NotAligned);
         }
+        self.settle()?;
         let r = (|| {
             for (op, addr, _) in erase_ops::<D>(from, to) {
                 self.write_enable()?;
@@ -615,6 +671,7 @@ impl<D: FlashDevice> NorFlash for OspiFlash<'_, D> {
 
     fn write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), Error> {
         Self::check(offset, bytes.len(), D::WRITE_SIZE)?;
+        self.settle()?;
         let r = (|| {
             for (off, n) in pieces(offset, bytes.len() as u32, D::PAGE) {
                 self.write_enable()?;
@@ -624,6 +681,80 @@ impl<D: FlashDevice> NorFlash for OspiFlash<'_, D> {
             }
             Ok(())
         })();
+        self.ospi.map_changed(offset, bytes.len() as u32);
+        r
+    }
+}
+
+impl<D: FlashDevice> embedded_storage_async::nor_flash::ReadNorFlash for OspiFlash<'_, D> {
+    const READ_SIZE: usize = 1;
+
+    async fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), Error> {
+        ReadNorFlash::read(self, offset, bytes)
+    }
+
+    fn capacity(&self) -> usize {
+        D::SIZE as usize
+    }
+}
+
+/// Programs and erases that wait on OSPI0's interrupts (the OSPI needs
+/// [`Ospi::with_interrupts`]); reads are the blocking ones (memory-mapped).
+impl<D: FlashDevice> embedded_storage_async::nor_flash::NorFlash for OspiFlash<'_, D> {
+    const WRITE_SIZE: usize = D::WRITE_SIZE as usize;
+    const ERASE_SIZE: usize = D::ERASE_SIZE as usize;
+
+    async fn erase(&mut self, from: u32, to: u32) -> Result<(), Error> {
+        if to < from || to > D::SIZE {
+            return Err(Error::OutOfBounds);
+        }
+        if from % D::ERASE_SIZE != 0 || to % D::ERASE_SIZE != 0 {
+            return Err(Error::NotAligned);
+        }
+        self.settle()?;
+        self.dirty = Some((from, to - from));
+        let mut r = Ok(());
+        for (op, addr, _) in erase_ops::<D>(from, to) {
+            r = async {
+                self.write_enable()?;
+                let mut c = self.cmd(op);
+                c.addr = Some((addr, 4));
+                self.ospi.command(&c)?;
+                let max = if op == Op::EraseSmall {
+                    D::T_ERASE_SMALL_MAX_US
+                } else {
+                    D::T_ERASE_MAX_US
+                };
+                self.wait_ready_async(max).await
+            }
+            .await;
+            if r.is_err() {
+                break;
+            }
+        }
+        self.dirty = None;
+        self.ospi.map_changed(from, to - from);
+        r
+    }
+
+    async fn write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), Error> {
+        Self::check(offset, bytes.len(), D::WRITE_SIZE)?;
+        self.settle()?;
+        self.dirty = Some((offset, bytes.len() as u32));
+        let mut r = Ok(());
+        for (off, n) in pieces(offset, bytes.len() as u32, D::PAGE) {
+            r = async {
+                self.write_enable()?;
+                let i = (off - offset) as usize;
+                self.ospi.map_write(off, &bytes[i..i + n as usize]);
+                self.wait_ready_async(D::T_PROGRAM_MAX_US).await
+            }
+            .await;
+            if r.is_err() {
+                break;
+            }
+        }
+        self.dirty = None;
         self.ospi.map_changed(offset, bytes.len() as u32);
         r
     }
