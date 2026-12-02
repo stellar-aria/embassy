@@ -2,8 +2,8 @@
 
 use embassy_hal_internal::Peri;
 
-use super::driver::{Driver, InterruptHandler, Regs, SYSCFG, SYSCFG_DPRPU, SYSCFG_USBE, State, vbus_pin};
-use super::pipes::Speed;
+use super::driver::{Driver, InterruptHandler, State, common_ops, vbus_pin};
+use super::pipes::{PipePlan, Speed};
 use super::{Instance, VbusPin, sealed};
 use crate::gpio::{Drive, PeripheralPin};
 use crate::icu::Event;
@@ -12,9 +12,6 @@ use crate::pac;
 use crate::peripherals::{P814, P815, USBFS};
 
 static STATE: State = State::new();
-// SYSCFG (36.2.1): DRPD 5, DCFM 6 (0: device).
-const SYSCFG_DRPD: u16 = 1 << 5;
-const SYSCFG_DCFM: u16 = 1 << 6;
 /// USB_DP / USB_DM on P814 / P815 (PSEL 19).
 const PSEL_USB: u8 = 19;
 
@@ -23,14 +20,9 @@ impl sealed::Instance for USBFS {
     /// USBFS_USBI (Table 14.5).
     const EVENT: Event = Event(0x09A);
     const HS: bool = false;
-    /// MBW = 1: 16-bit FIFO access (36.2.7).
-    const MBW: u16 = 1 << 10;
-    /// DTLN[8:0] (36.2.9).
-    const DTLN_MASK: u16 = 0x1FF;
 
-    fn regs() -> Regs {
-        Regs(pac::USBFS.as_ptr() as usize)
-    }
+    // MBW = 1: 16-bit FIFO access (36.2.7).
+    common_ops!(USBFS, usbfs, true);
 
     fn state() -> &'static State {
         &STATE
@@ -40,46 +32,52 @@ impl sealed::Instance for USBFS {
         // 36.3.1: USBCLK, module stop off, SCKE = 1 (read back); then device mode, no pull-down,
         // USBE.
         super::usbfs_clock_on();
-        let r = Self::regs();
-        r.modify(SYSCFG, |v| v & !(SYSCFG_DCFM | SYSCFG_DRPD | SYSCFG_DPRPU));
-        r.modify(SYSCFG, |v| v | SYSCFG_USBE);
+        Self::set_device_mode();
+        Self::set_usbe(true);
     }
 
     fn stop() {
-        let r = Self::regs();
-        r.modify(SYSCFG, |v| v & !(SYSCFG_DPRPU | SYSCFG_USBE));
+        pac::USBFS.syscfg().modify(|w| {
+            w.set_dprpu(false);
+            w.set_usbe(false);
+        });
         super::usbfs_clock_off();
     }
 
     fn attach() {
-        Self::regs().modify(SYSCFG, |v| v | SYSCFG_DPRPU);
+        Self::set_dprpu(true);
     }
 
     fn after_reset() {
-        Self::regs().write(super::driver::DCPMAXP, 64);
+        pac::USBFS.dcpmaxp().write(|w| w.set_mxps(64));
     }
 
-    fn read_fifo(r: Regs, buf: &mut [u8]) {
+    fn pipe_buffer(_plan: &PipePlan) {}
+
+    fn read_fifo(buf: &mut [u8]) {
         // 16-bit reads, byte N in [7:0] and N + 1 in [15:8] (BIGEND = 0, Table 36.5); an odd last
         // byte comes in the low half of a last halfword.
+        let fifo = pac::USBFS.cfifo();
         let mut chunks = buf.chunks_exact_mut(2);
         for c in &mut chunks {
-            c.copy_from_slice(&r.read(super::driver::CFIFO).to_le_bytes());
+            c.copy_from_slice(&fifo.read().0.to_le_bytes());
         }
         if let [last] = chunks.into_remainder() {
-            *last = r.read(super::driver::CFIFO) as u8;
+            *last = fifo.read().0 as u8;
         }
     }
 
-    fn write_fifo(r: Regs, data: &[u8]) {
+    fn write_fifo(data: &[u8]) {
         // 16-bit writes; an odd last byte as one 8-bit access at the low lane (byte access is
         // allowed with MBW = 1, 36.2.7).
+        let r = pac::USBFS;
         let mut chunks = data.chunks_exact(2);
         for c in &mut chunks {
-            r.write(super::driver::CFIFO, u16::from_le_bytes([c[0], c[1]]));
+            r.cfifo()
+                .write_value(pac::usbfs::regs::Cfifo(u16::from_le_bytes([c[0], c[1]])));
         }
         if let [last] = chunks.remainder() {
-            r.write8(super::driver::CFIFO, *last);
+            r.cfifol().write_value(pac::usbfs::regs::Cfifol(*last));
         }
     }
 }

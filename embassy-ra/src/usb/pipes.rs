@@ -34,16 +34,10 @@ pub(crate) fn pid_writes(from: Pid, to: Pid) -> &'static [u16] {
     }
 }
 
-/// The value to write to a write-0-to-clear status register to clear the bits in `clear` and no
-/// others (36.2.16 note 1: 1 everywhere else).
-pub(crate) const fn w0c(clear: u16) -> u16 {
-    !clear
-}
-
 /// One endpoint's pipe: its number (1–9), type, direction, endpoint number, packet size, and on
 /// USBHS its buffer (PIPEBUF.BUFNMB / BUFSIZE = blocks of 64 B − 1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct PipePlan {
+pub struct PipePlan {
     pub pipe: u8,
     pub ep_type: EndpointType,
     pub dir_in: bool,
@@ -321,11 +315,5 @@ mod tests {
         assert_eq!(pid_writes(Pid::Nak, Pid::Buf), &[0b01]);
         assert_eq!(pid_writes(Pid::Buf, Pid::Nak), &[0b00]);
         assert!(pid_writes(Pid::Buf, Pid::Buf).is_empty());
-    }
-
-    #[test]
-    fn w0c_mask() {
-        assert_eq!(w0c(1 << 12), 0xEFFF);
-        assert_eq!(w0c(0b11), 0xFFFC);
     }
 }

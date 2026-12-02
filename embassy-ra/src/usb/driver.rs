@@ -1,8 +1,9 @@
 //! The `embassy-usb-driver` implementation shared by USBFS and USBHS (sections 36 and 37: the same
 //! pipe-based controller; the per-instance parts are in `fs.rs` and `hs.rs`).
 //!
-//! Registers are reached by offset from the instance's base: the offsets used here are the same on
-//! both (36.2, 37.2). The interrupt handler reads each status register, clears what it saw
+//! Registers are reached through the PAC: the operations the driver needs are written once over a
+//! PAC module ([`common_ops`]) and expanded for `pac::usbfs` and `pac::usbhs`, which ra-data gives
+//! the same shape. The interrupt handler reads each status register, clears what it saw
 //! (write 0 to clear, 1 elsewhere) and latches it into the instance's `State`, then wakes the task
 //! waiting for it; the tasks never race the handler for a status bit.
 
@@ -17,105 +18,314 @@ use embassy_usb_driver::{
     Direction, EndpointAddress, EndpointAllocError, EndpointError, EndpointInfo, EndpointType, Event, Unsupported,
 };
 
-use super::pipes::{Allocator, Pid, PipePlan, Speed, pid_writes, w0c};
+use super::pipes::{Allocator, Pid, PipePlan, Speed, pid_writes};
 use super::{Instance, VbusPin};
 use crate::gpio::{Drive, PeripheralPin};
 use crate::icu;
 use crate::interrupt::typelevel::{Binding, Handler, Interrupt};
 
-// Register offsets (36.2 / 37.2).
-pub(crate) const SYSCFG: usize = 0x000;
-pub(crate) const DVSTCTR0: usize = 0x008;
-pub(crate) const CFIFO: usize = 0x014;
-pub(crate) const CFIFOSEL: usize = 0x020;
-pub(crate) const CFIFOCTR: usize = 0x022;
-pub(crate) const INTENB0: usize = 0x030;
-pub(crate) const INTENB1: usize = 0x032;
-pub(crate) const BRDYENB: usize = 0x036;
-pub(crate) const NRDYENB: usize = 0x038;
-pub(crate) const BEMPENB: usize = 0x03A;
-pub(crate) const INTSTS0: usize = 0x040;
-pub(crate) const INTSTS1: usize = 0x042;
-pub(crate) const BRDYSTS: usize = 0x046;
-pub(crate) const BEMPSTS: usize = 0x04A;
-pub(crate) const USBADDR: usize = 0x050;
-pub(crate) const USBREQ: usize = 0x054;
-pub(crate) const USBVAL: usize = 0x056;
-pub(crate) const USBINDX: usize = 0x058;
-pub(crate) const USBLENG: usize = 0x05A;
-pub(crate) const DCPCFG: usize = 0x05C;
-pub(crate) const DCPMAXP: usize = 0x05E;
-pub(crate) const DCPCTR: usize = 0x060;
-pub(crate) const PIPESEL: usize = 0x064;
-pub(crate) const PIPECFG: usize = 0x068;
-pub(crate) const PIPEBUF: usize = 0x06A;
-pub(crate) const PIPEMAXP: usize = 0x06C;
-pub(crate) const PIPEPERI: usize = 0x06E;
-/// PIPEnCTR, n = 1–9: 0x070 + 2 × (n − 1) (pipes 6–9 at 0x07A–0x080 follow on).
-pub(crate) const fn pipectr(n: u8) -> usize {
-    0x070 + 2 * (n as usize - 1)
-}
-
-// SYSCFG (36.2.1 / 37.2.1).
-pub(crate) const SYSCFG_USBE: u16 = 1 << 0;
-pub(crate) const SYSCFG_DPRPU: u16 = 1 << 4;
-// INTSTS0 (36.2.16).
-const STS0_VALID: u16 = 1 << 3;
-const STS0_VBSTS: u16 = 1 << 7;
-const STS0_BRDY: u16 = 1 << 8;
-const STS0_BEMP: u16 = 1 << 10;
-const STS0_CTRT: u16 = 1 << 11;
-const STS0_DVST: u16 = 1 << 12;
-const STS0_RESM: u16 = 1 << 14;
-const STS0_VBINT: u16 = 1 << 15;
-// INTENB0 (36.2.12).
-const ENB0: u16 = (1 << 8) | (1 << 10) | (1 << 11) | (1 << 12) | (1 << 14) | (1 << 15);
-// DCPCTR / PIPEnCTR (36.2.35–36).
-const CTR_PID: u16 = 0b11;
-const CTR_CCPL: u16 = 1 << 2;
-const CTR_PBUSY: u16 = 1 << 5;
-const CTR_SQCLR: u16 = 1 << 8;
-const CTR_ACLRM: u16 = 1 << 9;
-const CTR_BSTS: u16 = 1 << 15;
-// CFIFOSEL / CFIFOCTR (36.2.7–9).
-const SEL_ISEL: u16 = 1 << 5;
-const CTR_FRDY: u16 = 1 << 13;
-pub(crate) const CTR_BCLR: u16 = 1 << 14;
-pub(crate) const CTR_BVAL: u16 = 1 << 15;
-// DVSTCTR0.WKUP (36.2.3).
-const DVSTCTR0_WKUP: u16 = 1 << 8;
+/// Events the interrupt handler latches for the tasks (the driver's own encoding, not register
+/// bits): INTSTS0's VBINT, RESM, DVST, CTRT and VALID (36.2.16).
+pub(crate) const EV_VBINT: u16 = 1 << 0;
+pub(crate) const EV_RESM: u16 = 1 << 1;
+pub(crate) const EV_DVST: u16 = 1 << 2;
+pub(crate) const EV_CTRT: u16 = 1 << 3;
+pub(crate) const EV_VALID: u16 = 1 << 4;
 /// Polls before a FIFO or pipe wait counts as stuck.
 const POLLS: u32 = 1_000_000;
 
-/// A controller's registers, by offset from its base.
+/// INTSTS0 as read (36.2.16 / 37.2.x).
 #[derive(Clone, Copy)]
-pub struct Regs(pub usize);
+pub struct Sts0 {
+    pub ctsq: u8,
+    pub valid: bool,
+    pub dvsq: u8,
+    pub vbsts: bool,
+    pub brdy: bool,
+    pub bemp: bool,
+    pub ctrt: bool,
+    pub dvst: bool,
+    pub resm: bool,
+    pub vbint: bool,
+}
 
-impl Regs {
-    pub(crate) fn read(self, off: usize) -> u16 {
-        // Safety: a 16-bit register of this USB controller.
-        unsafe { ((self.0 + off) as *const u16).read_volatile() }
-    }
-    pub(crate) fn write(self, off: usize, v: u16) {
-        // Safety: as above.
-        unsafe { ((self.0 + off) as *mut u16).write_volatile(v) }
-    }
-    pub(crate) fn modify(self, off: usize, f: impl FnOnce(u16) -> u16) {
-        self.write(off, f(self.read(off)))
-    }
-    pub(crate) fn write8(self, off: usize, v: u8) {
-        // Safety: as above.
-        unsafe { ((self.0 + off) as *mut u8).write_volatile(v) }
-    }
-    pub(crate) fn read32(self, off: usize) -> u32 {
-        // Safety: a 32-bit FIFO port.
-        unsafe { ((self.0 + off) as *const u32).read_volatile() }
-    }
-    pub(crate) fn write32(self, off: usize, v: u32) {
-        // Safety: as above.
-        unsafe { ((self.0 + off) as *mut u32).write_volatile(v) }
+impl Sts0 {
+    /// The latched events (`EV_*`) it shows.
+    fn events(&self) -> u16 {
+        (self.vbint as u16 * EV_VBINT)
+            | (self.resm as u16 * EV_RESM)
+            | (self.dvst as u16 * EV_DVST)
+            | (self.ctrt as u16 * EV_CTRT)
+            | (self.valid as u16 * EV_VALID)
     }
 }
+
+/// A pipe's (or the DCP's) control register as read: PID, PBUSY, BSTS (36.2.35–36).
+#[derive(Clone, Copy)]
+pub struct Ctr {
+    pub pid: u8,
+    pub pbusy: bool,
+    pub bsts: bool,
+}
+
+/// The register operations the driver needs, written once over a PAC module (`usbfs`, `usbhs`;
+/// ra-data gives them the same shape) and expanded in each instance's `impl sealed::Instance`.
+/// `$mbw` is CFIFOSEL.MBW for the FIFO width used.
+macro_rules! common_ops {
+    ($inst:ident, $m:ident, $mbw:expr) => {
+        fn sts0() -> $crate::usb::driver::Sts0 {
+            let v = $crate::pac::$inst.intsts0().read();
+            $crate::usb::driver::Sts0 {
+                ctsq: v.ctsq(),
+                valid: v.valid(),
+                dvsq: v.dvsq(),
+                vbsts: v.vbsts(),
+                brdy: v.brdy(),
+                bemp: v.bemp(),
+                ctrt: v.ctrt(),
+                dvst: v.dvst(),
+                resm: v.resm(),
+                vbint: v.vbint(),
+            }
+        }
+
+        fn clear_sts0(ev: u16) {
+            use $crate::usb::driver::*;
+            // Write 0 to clear, 1 to the other flags (36.2.16 note 1).
+            $crate::pac::$inst.intsts0().write(|w| {
+                w.set_vbint(ev & EV_VBINT == 0);
+                w.set_resm(ev & EV_RESM == 0);
+                w.set_sofr(true);
+                w.set_dvst(ev & EV_DVST == 0);
+                w.set_ctrt(ev & EV_CTRT == 0);
+                w.set_valid(ev & EV_VALID == 0);
+            });
+        }
+
+        fn take_brdy() -> u16 {
+            let r = $crate::pac::$inst;
+            let b = r.brdysts().read().pipebrdy() & r.brdyenb().read().pipebrdye();
+            if b != 0 {
+                r.brdysts().write(|w| w.set_pipebrdy(!b & 0x3FF));
+            }
+            b
+        }
+
+        fn take_bemp() -> u16 {
+            let r = $crate::pac::$inst;
+            let b = r.bempsts().read().pipebemp() & r.bempenb().read().pipebempe();
+            if b != 0 {
+                r.bempsts().write(|w| w.set_pipebemp(!b & 0x3FF));
+            }
+            b
+        }
+
+        fn set_pipe_irqs(mask: u16, on: bool) {
+            let r = $crate::pac::$inst;
+            r.brdyenb().modify(|w| {
+                w.set_pipebrdye(if on {
+                    w.pipebrdye() | mask
+                } else {
+                    w.pipebrdye() & !mask
+                })
+            });
+            r.bempenb().modify(|w| {
+                w.set_pipebempe(if on {
+                    w.pipebempe() | mask
+                } else {
+                    w.pipebempe() & !mask
+                })
+            });
+        }
+
+        fn irq_init() {
+            let r = $crate::pac::$inst;
+            r.intsts1().write_value($crate::pac::$m::regs::Intsts1(0));
+            Self::clear_sts0(
+                $crate::usb::driver::EV_VBINT
+                    | $crate::usb::driver::EV_RESM
+                    | $crate::usb::driver::EV_DVST
+                    | $crate::usb::driver::EV_CTRT
+                    | $crate::usb::driver::EV_VALID,
+            );
+            r.intenb1().write(|_| {});
+            r.nrdyenb().write(|_| {});
+            r.brdyenb().write(|w| w.set_pipebrdye(1));
+            r.bempenb().write(|w| w.set_pipebempe(1));
+            r.dcpcfg().write(|_| {});
+            r.dcpmaxp().write(|w| w.set_mxps(64));
+            r.intenb0().write(|w| {
+                w.set_brdye(true);
+                w.set_bempe(true);
+                w.set_ctre(true);
+                w.set_dvse(true);
+                w.set_rsme(true);
+                w.set_vbse(true);
+            });
+        }
+
+        fn set_device_mode() {
+            $crate::pac::$inst.syscfg().modify(|w| {
+                w.set_dcfm(false);
+                w.set_drpd(false);
+                w.set_dprpu(false);
+            });
+        }
+
+        fn set_usbe(on: bool) {
+            $crate::pac::$inst.syscfg().modify(|w| w.set_usbe(on));
+        }
+
+        fn set_dprpu(on: bool) {
+            $crate::pac::$inst.syscfg().modify(|w| w.set_dprpu(on));
+        }
+
+        fn wakeup() {
+            $crate::pac::$inst.dvstctr0().modify(|w| w.set_wkup(true));
+        }
+
+        fn select_fifo(pipe: u8, isel: bool) {
+            $crate::pac::$inst.cfifosel().write(|w| {
+                w.set_curpipe(pipe);
+                w.set_isel(isel);
+                w.set_mbw($mbw);
+            });
+        }
+
+        fn fifo_selected(pipe: u8, isel: bool) -> bool {
+            let v = $crate::pac::$inst.cfifosel().read();
+            v.curpipe() == pipe && v.isel() == isel
+        }
+
+        fn fifo_ready() -> bool {
+            $crate::pac::$inst.cfifoctr().read().frdy()
+        }
+
+        fn fifo_len() -> usize {
+            $crate::pac::$inst.cfifoctr().read().dtln() as usize
+        }
+
+        fn fifo_bclr() {
+            $crate::pac::$inst.cfifoctr().write(|w| w.set_bclr(true));
+        }
+
+        fn fifo_bval() {
+            $crate::pac::$inst.cfifoctr().write(|w| w.set_bval(true));
+        }
+
+        fn deselect(pipe: u8) {
+            if $crate::pac::$inst.cfifosel().read().curpipe() == pipe {
+                Self::select_fifo(0, false);
+            }
+        }
+
+        fn request() -> [u8; 8] {
+            let r = $crate::pac::$inst;
+            let q = r.usbreq().read();
+            let v = r.usbval().read().wvalue().to_le_bytes();
+            let i = r.usbindx().read().windex().to_le_bytes();
+            let l = r.usbleng().read().wlentuh().to_le_bytes();
+            [
+                q.bmrequesttype(),
+                q.brequest(),
+                v[0],
+                v[1],
+                i[0],
+                i[1],
+                l[0],
+                l[1],
+            ]
+        }
+
+        fn ctr(n: u8) -> $crate::usb::driver::Ctr {
+            let r = $crate::pac::$inst;
+            if n == 0 {
+                let v = r.dcpctr().read();
+                $crate::usb::driver::Ctr {
+                    pid: v.pid(),
+                    pbusy: v.pbusy(),
+                    bsts: v.bsts(),
+                }
+            } else {
+                let v = r.pipectr(n as usize - 1).read();
+                $crate::usb::driver::Ctr {
+                    pid: v.pid(),
+                    pbusy: v.pbusy(),
+                    bsts: v.bsts(),
+                }
+            }
+        }
+
+        fn write_pid(n: u8, pid: u8) {
+            let r = $crate::pac::$inst;
+            if n == 0 {
+                r.dcpctr().modify(|w| {
+                    w.set_pid(pid);
+                    w.set_ccpl(false);
+                    w.set_sqclr(false);
+                    w.set_sqset(false);
+                });
+            } else {
+                r.pipectr(n as usize - 1).modify(|w| {
+                    w.set_pid(pid);
+                    w.set_sqclr(false);
+                    w.set_sqset(false);
+                    w.set_aclrm(false);
+                });
+            }
+        }
+
+        fn set_ccpl() {
+            $crate::pac::$inst.dcpctr().modify(|w| {
+                w.set_ccpl(true);
+                w.set_sqclr(false);
+                w.set_sqset(false);
+            });
+        }
+
+        fn sqclr(n: u8) {
+            $crate::pac::$inst.pipectr(n as usize - 1).modify(|w| {
+                w.set_sqclr(true);
+                w.set_sqset(false);
+                w.set_aclrm(false);
+            });
+        }
+
+        fn aclrm(n: u8, on: bool) {
+            $crate::pac::$inst.pipectr(n as usize - 1).modify(|w| {
+                w.set_aclrm(on);
+                w.set_sqclr(false);
+                w.set_sqset(false);
+            });
+        }
+
+        fn pipe_config(plan: &$crate::usb::pipes::PipePlan) {
+            let r = $crate::pac::$inst;
+            let ty: u8 = match plan.ep_type {
+                embassy_usb_driver::EndpointType::Bulk => 0b01,
+                embassy_usb_driver::EndpointType::Interrupt => 0b10,
+                embassy_usb_driver::EndpointType::Isochronous => 0b11,
+                embassy_usb_driver::EndpointType::Control => 0,
+            };
+            r.pipesel().write(|w| w.set_pipesel(plan.pipe));
+            r.pipecfg().write(|w| {
+                w.set_type_(ty);
+                w.set_dblb(plan.dblb);
+                w.set_dir(plan.dir_in);
+                w.set_epnum(plan.epnum);
+            });
+            Self::pipe_buffer(plan);
+            r.pipemaxp().write(|w| w.set_mxps(plan.mps));
+            r.pipeperi().write(|_| {});
+            r.pipesel().write(|w| w.set_pipesel(0));
+        }
+
+        fn usbaddr() -> u8 {
+            $crate::pac::$inst.usbaddr().read().usbaddr()
+        }
+    };
+}
+pub(crate) use common_ops;
 
 fn spin(what: &str, done: impl Fn() -> bool) {
     if !(0..POLLS).any(|_| done()) {
@@ -170,40 +380,37 @@ pub struct InterruptHandler<T: Instance> {
 
 impl<T: Instance, I: Interrupt> Handler<I> for InterruptHandler<T> {
     unsafe fn on_interrupt() {
-        let r = T::regs();
         let s = T::state();
-        let sts0 = r.read(INTSTS0);
-        if sts0 & STS0_BRDY != 0 {
-            let b = r.read(BRDYSTS) & r.read(BRDYENB);
-            r.write(BRDYSTS, w0c(b));
+        let sts0 = T::sts0();
+        if sts0.brdy {
+            let b = T::take_brdy();
             s.brdy.fetch_or(b, Ordering::AcqRel);
             wake_pipes(s, b);
         }
-        if sts0 & STS0_BEMP != 0 {
-            let b = r.read(BEMPSTS) & r.read(BEMPENB);
-            r.write(BEMPSTS, w0c(b));
+        if sts0.bemp {
+            let b = T::take_bemp();
             s.bemp.fetch_or(b, Ordering::AcqRel);
             wake_pipes(s, b);
         }
-        let ev = sts0 & (STS0_VBINT | STS0_RESM | STS0_DVST | STS0_CTRT | STS0_VALID);
+        let ev = sts0.events();
         if ev != 0 {
-            if ev & STS0_DVST != 0 {
-                s.dvsq.store(((sts0 >> 4) & 7) as u8, Ordering::Release);
+            if sts0.dvst {
+                s.dvsq.store(sts0.dvsq, Ordering::Release);
             }
-            if ev & STS0_CTRT != 0 {
-                s.ctsq.store((sts0 & 7) as u8, Ordering::Release);
+            if sts0.ctrt {
+                s.ctsq.store(sts0.ctsq, Ordering::Release);
             }
-            r.write(INTSTS0, w0c(ev));
+            T::clear_sts0(ev);
             s.events.fetch_or(ev, Ordering::AcqRel);
-            if ev & (STS0_VBINT | STS0_RESM | STS0_DVST) != 0 {
+            if ev & (EV_VBINT | EV_RESM | EV_DVST) != 0 {
                 s.bus_waker.wake();
             }
-            if ev & (STS0_CTRT | STS0_VALID) != 0 {
+            if ev & (EV_CTRT | EV_VALID) != 0 {
                 s.ep0_waker.wake();
             }
         }
         // One read back before the ICU flag is cleared (14.4: the source must have negated).
-        let _ = r.read(INTSTS0);
+        let _ = T::sts0();
         icu::clear(I::IRQ);
     }
 }
@@ -371,19 +578,7 @@ impl<'d, T: Instance> Bus<'d, T> {
             return;
         }
         T::start(self.cap);
-        let r = T::regs();
-        r.write(
-            INTSTS0,
-            w0c(STS0_VBINT | STS0_RESM | STS0_DVST | STS0_CTRT | STS0_VALID),
-        );
-        r.write(INTSTS1, 0);
-        r.write(INTENB1, 0);
-        r.write(BRDYENB, 1);
-        r.write(BEMPENB, 1);
-        r.write(NRDYENB, 0);
-        r.write(DCPCFG, 0);
-        r.write(DCPMAXP, 64);
-        r.write(INTENB0, ENB0);
+        T::irq_init();
     }
 
     fn vbus_present(&self) -> bool {
@@ -391,11 +586,10 @@ impl<'d, T: Instance> Bus<'d, T> {
             return true;
         }
         // VBSTS read equal three times (36.2.16 VBINT).
-        let r = T::regs();
         loop {
-            let a = r.read(INTSTS0) & STS0_VBSTS;
-            if r.read(INTSTS0) & STS0_VBSTS == a && r.read(INTSTS0) & STS0_VBSTS == a {
-                return a != 0;
+            let a = T::sts0().vbsts;
+            if T::sts0().vbsts == a && T::sts0().vbsts == a {
+                return a;
             }
         }
     }
@@ -408,10 +602,9 @@ impl<'d, T: Instance> embassy_usb_driver::Bus for Bus<'d, T> {
     }
 
     async fn disable(&mut self) {
-        trace!("usb: disable");
         let s = T::state();
         if s.running.swap(false, Ordering::AcqRel) {
-            T::regs().modify(SYSCFG, |v| v & !SYSCFG_DPRPU);
+            T::set_dprpu(false);
             T::stop();
         }
         // Every endpoint ends: pending transfers return Disabled.
@@ -437,12 +630,12 @@ impl<'d, T: Instance> embassy_usb_driver::Bus for Bus<'d, T> {
                 }
                 return Poll::Pending;
             }
-            let ev = s.take(STS0_VBINT | STS0_RESM | STS0_DVST);
-            if ev & STS0_VBINT != 0 && self.vbus.is_some() && !self.vbus_present() {
+            let ev = s.take(EV_VBINT | EV_RESM | EV_DVST);
+            if ev & EV_VBINT != 0 && self.vbus.is_some() && !self.vbus_present() {
                 self.power_reported = false;
                 return Poll::Ready(Event::PowerRemoved);
             }
-            if ev & STS0_DVST != 0 {
+            if ev & EV_DVST != 0 {
                 let dvsq = s.dvsq.load(Ordering::Acquire);
                 if dvsq & 0b100 != 0 {
                     return Poll::Ready(Event::Suspend);
@@ -457,7 +650,7 @@ impl<'d, T: Instance> embassy_usb_driver::Bus for Bus<'d, T> {
                     return Poll::Ready(Event::Reset);
                 }
             }
-            if ev & STS0_RESM != 0 {
+            if ev & EV_RESM != 0 {
                 return Poll::Ready(Event::Resume);
             }
             Poll::Pending
@@ -467,14 +660,12 @@ impl<'d, T: Instance> embassy_usb_driver::Bus for Bus<'d, T> {
 
     fn endpoint_set_enabled(&mut self, ep: EndpointAddress, enabled: bool) {
         let Some(plan) = self.pipe_of(ep) else { return };
-        let r = T::regs();
         let s = T::state();
         let n = plan.pipe;
         set_pid::<T>(n, Pid::Nak);
         if enabled {
             configure_pipe::<T>(&plan);
-            r.modify(BRDYENB, |v| v | 1 << n);
-            r.modify(BEMPENB, |v| v | 1 << n);
+            T::set_pipe_irqs(1 << n, true);
             set_pid::<T>(n, Pid::Buf);
             s.enabled.fetch_or(1 << n, Ordering::AcqRel);
         } else {
@@ -485,7 +676,7 @@ impl<'d, T: Instance> embassy_usb_driver::Bus for Bus<'d, T> {
 
     fn endpoint_set_stalled(&mut self, ep: EndpointAddress, stalled: bool) {
         if ep.index() == 0 {
-            set_pid_dcp::<T>(if stalled { Pid::Stall } else { Pid::Nak });
+            set_pid::<T>(0, if stalled { Pid::Stall } else { Pid::Nak });
             return;
         }
         let Some(plan) = self.pipe_of(ep) else { return };
@@ -496,7 +687,7 @@ impl<'d, T: Instance> embassy_usb_driver::Bus for Bus<'d, T> {
             // ClearFeature(ENDPOINT_HALT): back to NAK, DATA0 (SQCLR), then running again
             // (36.3.4.7).
             set_pid::<T>(n, Pid::Nak);
-            T::regs().modify(pipectr(n), |v| (v & CTR_PID) | CTR_SQCLR);
+            T::sqclr(n);
             if T::state().enabled.load(Ordering::Acquire) & (1 << n) != 0 {
                 set_pid::<T>(n, Pid::Buf);
             }
@@ -505,85 +696,53 @@ impl<'d, T: Instance> embassy_usb_driver::Bus for Bus<'d, T> {
     }
 
     fn endpoint_is_stalled(&mut self, ep: EndpointAddress) -> bool {
-        let off = match self.pipe_of(ep) {
-            Some(p) if ep.index() != 0 => pipectr(p.pipe),
-            _ => DCPCTR,
+        let n = match self.pipe_of(ep) {
+            Some(p) if ep.index() != 0 => p.pipe,
+            _ => 0,
         };
-        T::regs().read(off) & 0b10 != 0
+        T::ctr(n).pid & 0b10 != 0
     }
 
     async fn remote_wakeup(&mut self) -> Result<(), Unsupported> {
-        let r = T::regs();
         if T::state().dvsq.load(Ordering::Acquire) & 0b100 == 0 {
             return Err(Unsupported);
         }
-        r.modify(DVSTCTR0, |v| v | DVSTCTR0_WKUP);
+        T::wakeup();
         Ok(())
     }
 }
 
-/// The current PID of pipe `n` (1–9).
-fn pid_of(v: u16) -> Pid {
-    match v & CTR_PID {
+/// The PID as the `Pid` steps know it.
+fn pid_of(v: u8) -> Pid {
+    match v {
         0 => Pid::Nak,
         1 => Pid::Buf,
         _ => Pid::Stall,
     }
 }
 
-/// Move pipe `n`'s PID to `to` by the allowed steps (36.2.35), waiting for PBUSY = 0 after a
-/// software BUF → NAK.
+/// Move pipe `n`'s (0: the DCP's) PID to `to` by the allowed steps (36.2.35), waiting for
+/// PBUSY = 0 after a software BUF → NAK.
 fn set_pid<T: Instance>(n: u8, to: Pid) {
-    let r = T::regs();
-    let off = pipectr(n);
-    let from = pid_of(r.read(off));
+    let from = pid_of(T::ctr(n).pid);
     for &v in pid_writes(from, to) {
-        // SQCLR/SQSET/ACLRM written 0 (no effect / off).
-        r.modify(off, |c| (c & !(CTR_PID | CTR_SQCLR | CTR_ACLRM)) | v);
+        T::write_pid(n, v as u8);
     }
-    if from == Pid::Buf && to == Pid::Nak {
-        spin("pipe idle", || r.read(off) & CTR_PBUSY == 0);
-    }
-}
-
-fn set_pid_dcp<T: Instance>(to: Pid) {
-    let r = T::regs();
-    let from = pid_of(r.read(DCPCTR));
-    for &v in pid_writes(from, to) {
-        r.modify(DCPCTR, |c| (c & !(CTR_PID | CTR_CCPL | CTR_SQCLR)) | v);
+    if n != 0 && from == Pid::Buf && to == Pid::Nak {
+        spin("pipe idle", || !T::ctr(n).pbusy);
     }
 }
 
 /// Configure pipe `plan.pipe` (36.3.4.1): with PID = NAK and the pipe in no CURPIPE, PIPESEL then
 /// PIPECFG / PIPEBUF / PIPEMAXP / PIPEPERI; ACLRM 1 → 0 clears its buffers; SQCLR starts DATA0.
 fn configure_pipe<T: Instance>(plan: &PipePlan) {
-    let r = T::regs();
     let n = plan.pipe;
-    if r.read(CFIFOSEL) & 0xF == n as u16 {
-        r.write(CFIFOSEL, T::MBW);
-    }
-    let ty: u16 = match plan.ep_type {
-        EndpointType::Bulk => 0b01,
-        EndpointType::Interrupt => 0b10,
-        EndpointType::Isochronous => 0b11,
-        EndpointType::Control => 0,
-    };
-    r.write(PIPESEL, n as u16);
-    r.write(
-        PIPECFG,
-        ty << 14 | (plan.dblb as u16) << 9 | (plan.dir_in as u16) << 4 | plan.epnum as u16,
-    );
-    if T::HS {
-        r.write(PIPEBUF, (plan.bufsize as u16) << 10 | plan.bufnmb as u16);
-    }
-    r.write(PIPEMAXP, plan.mps);
-    r.write(PIPEPERI, 0);
-    r.write(PIPESEL, 0);
-    let off = pipectr(n);
-    r.modify(off, |c| (c & CTR_PID) | CTR_ACLRM);
+    T::deselect(n);
+    T::pipe_config(plan);
+    T::aclrm(n, true);
     cortex_m::asm::delay(200); // ≥ 100 ns (36.3.6)
-    r.modify(off, |c| c & CTR_PID);
-    r.modify(off, |c| (c & CTR_PID) | CTR_SQCLR);
+    T::aclrm(n, false);
+    T::sqclr(n);
     let s = T::state();
     s.brdy.fetch_and(!(1 << n), Ordering::AcqRel);
     s.bemp.fetch_and(!(1 << n), Ordering::AcqRel);
@@ -592,13 +751,9 @@ fn configure_pipe<T: Instance>(plan: &PipePlan) {
 /// Select pipe `n` on CFIFO (`isel` for the DCP's direction) at the instance's width, and wait
 /// until the port is ready (36.3.7: read CURPIPE back, then FRDY).
 fn select_fifo<T: Instance>(n: u8, isel: bool) {
-    let r = T::regs();
-    let v = T::MBW | if isel { SEL_ISEL } else { 0 } | n as u16;
-    r.write(CFIFOSEL, v);
-    spin("FIFO select", || {
-        r.read(CFIFOSEL) & (SEL_ISEL | 0xF) == v & (SEL_ISEL | 0xF)
-    });
-    spin("FIFO ready", || r.read(CFIFOCTR) & CTR_FRDY != 0);
+    T::select_fifo(n, isel);
+    spin("FIFO select", || T::fifo_selected(n, isel));
+    spin("FIFO ready", T::fifo_ready);
 }
 
 /// Read the packet waiting in pipe `n` into `buf`: its length, or `BufferOverflow` if it doesn't
@@ -606,17 +761,16 @@ fn select_fifo<T: Instance>(n: u8, isel: bool) {
 fn read_packet<T: Instance>(n: u8, buf: &mut [u8]) -> Result<usize, EndpointError> {
     cortex_m::interrupt::free(|_| {
         select_fifo::<T>(n, false);
-        let r = T::regs();
-        let len = (r.read(CFIFOCTR) & T::DTLN_MASK) as usize;
+        let len = T::fifo_len();
         if len == 0 || len > buf.len() {
-            r.write(CFIFOCTR, CTR_BCLR);
+            T::fifo_bclr();
             return if len == 0 {
                 Ok(0)
             } else {
                 Err(EndpointError::BufferOverflow)
             };
         }
-        T::read_fifo(r, &mut buf[..len]);
+        T::read_fifo(&mut buf[..len]);
         Ok(len)
     })
 }
@@ -626,14 +780,13 @@ fn read_packet<T: Instance>(n: u8, buf: &mut [u8]) -> Result<usize, EndpointErro
 fn write_packet<T: Instance>(n: u8, isel: bool, data: &[u8], mps: usize) {
     cortex_m::interrupt::free(|_| {
         select_fifo::<T>(n, isel);
-        let r = T::regs();
         if data.is_empty() {
-            r.write(CFIFOCTR, CTR_BVAL);
+            T::fifo_bval();
             return;
         }
-        T::write_fifo(r, data);
+        T::write_fifo(data);
         if data.len() < mps {
-            r.write(CFIFOCTR, CTR_BVAL);
+            T::fifo_bval();
         }
     })
 }
@@ -662,15 +815,13 @@ impl<'d, T: Instance, D> embassy_usb_driver::Endpoint for Endpoint<'d, T, D> {
 /// disabled.
 async fn wait_ready<T: Instance>(n: u8) -> Result<(), EndpointError> {
     let s = T::state();
-    let r = T::regs();
     poll_fn(|cx| {
         s.pipe_wakers[n as usize].register(cx.waker());
         if s.enabled.load(Ordering::Acquire) & (1 << n) == 0 {
-            trace!("usb: pipe {} disabled", n);
             return Poll::Ready(Err(EndpointError::Disabled));
         }
         s.brdy.fetch_and(!(1 << n), Ordering::AcqRel);
-        if r.read(pipectr(n)) & CTR_BSTS != 0 {
+        if T::ctr(n).bsts {
             Poll::Ready(Ok(()))
         } else {
             Poll::Pending
@@ -723,7 +874,7 @@ impl<'d, T: Instance> ControlPipe<'d, T> {
             if !s.running.load(Ordering::Acquire) {
                 return Poll::Ready(Err(EndpointError::Disabled));
             }
-            if s.events.load(Ordering::Acquire) & STS0_VALID != 0 {
+            if s.events.load(Ordering::Acquire) & EV_VALID != 0 {
                 // A new SETUP: the transfer in progress is over (36.3.9.2).
                 return Poll::Ready(Err(EndpointError::Disabled));
             }
@@ -747,15 +898,14 @@ impl<'d, T: Instance> ControlPipe<'d, T> {
             self.complete();
         } else {
             write_packet::<T>(0, true, &[], self.mps as usize);
-            set_pid_dcp::<T>(Pid::Buf);
+            set_pid::<T>(0, Pid::Buf);
         }
     }
 
     /// Finish the status stage: PID = BUF with CCPL = 1 (36.3.9.2).
     fn complete(&self) {
-        let r = T::regs();
-        set_pid_dcp::<T>(Pid::Buf);
-        r.modify(DCPCTR, |c| (c & CTR_PID) | CTR_CCPL);
+        set_pid::<T>(0, Pid::Buf);
+        T::set_ccpl();
     }
 }
 
@@ -771,31 +921,27 @@ impl<'d, T: Instance> embassy_usb_driver::ControlPipe for ControlPipe<'d, T> {
         let s = T::state();
         poll_fn(|cx| {
             s.ep0_waker.register(cx.waker());
-            if s.take(STS0_VALID) != 0 {
+            if s.take(EV_VALID) != 0 {
                 Poll::Ready(())
             } else {
                 Poll::Pending
             }
         })
         .await;
-        let r = T::regs();
         // The request (36.2.22–25), read from the registers, not the FIFO.
-        let req = r.read(USBREQ).to_le_bytes();
-        let val = r.read(USBVAL).to_le_bytes();
-        let idx = r.read(USBINDX).to_le_bytes();
-        let len = r.read(USBLENG).to_le_bytes();
+        let req = T::request();
         s.brdy.fetch_and(!1, Ordering::AcqRel);
         s.bemp.fetch_and(!1, Ordering::AcqRel);
-        self.nodata_in = req[0] & 0x80 != 0 && len == [0, 0];
+        self.nodata_in = req[0] & 0x80 != 0 && req[6..] == [0, 0];
         trace!("usb: setup {:x}, ctsq {}", req, s.ctsq.load(Ordering::Relaxed));
-        [req[0], req[1], val[0], val[1], idx[0], idx[1], len[0], len[1]]
+        req
     }
 
     async fn data_out(&mut self, buf: &mut [u8], first: bool, _last: bool) -> Result<usize, EndpointError> {
         if first {
             // Receive direction, then let the host send.
-            T::regs().write(CFIFOSEL, T::MBW);
-            set_pid_dcp::<T>(Pid::Buf);
+            T::select_fifo(0, false);
+            set_pid::<T>(0, Pid::Buf);
         }
         self.wait_dcp(false).await?;
         read_packet::<T>(0, buf)
@@ -810,7 +956,7 @@ impl<'d, T: Instance> embassy_usb_driver::ControlPipe for ControlPipe<'d, T> {
             return Ok(());
         }
         write_packet::<T>(0, true, data, self.mps as usize);
-        set_pid_dcp::<T>(Pid::Buf);
+        set_pid::<T>(0, Pid::Buf);
         self.wait_dcp(true).await?;
         if last {
             // The host's status stage (a zero-length OUT) is ACKed once CCPL is set.
@@ -826,12 +972,12 @@ impl<'d, T: Instance> embassy_usb_driver::ControlPipe for ControlPipe<'d, T> {
 
     async fn reject(&mut self) {
         self.nodata_in = false;
-        set_pid_dcp::<T>(Pid::Stall);
+        set_pid::<T>(0, Pid::Stall);
     }
 
     async fn accept_set_address(&mut self, addr: u8) {
         // SET_ADDRESS is answered by the hardware (36.3.9.2(4)); USBADDR holds the result.
-        let _ = (addr, T::regs().read(USBADDR));
+        let _ = (addr, T::usbaddr());
     }
 }
 
@@ -839,9 +985,4 @@ impl<'d, T: Instance> embassy_usb_driver::ControlPipe for ControlPipe<'d, T> {
 pub(crate) fn vbus_pin<'d, T: Instance>(pin: Peri<'d, impl VbusPin<T>>) -> PeripheralPin<'d> {
     let psel = pin.psel();
     PeripheralPin::new(pin, psel, Drive::Low)
-}
-
-#[allow(unused)]
-fn _assert_flags() {
-    let _ = (SYSCFG, INTSTS1, NRDYENB);
 }

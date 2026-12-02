@@ -38,8 +38,8 @@ pub(crate) fn usbclk_plan(source: Hertz) -> Option<u8> {
 }
 
 pub(crate) mod sealed {
-    use super::driver::{Regs, State};
-    use super::pipes::Speed;
+    use super::driver::{Ctr, State, Sts0};
+    use super::pipes::{PipePlan, Speed};
     use crate::icu::Event;
 
     /// What differs between USBFS and USBHS.
@@ -49,11 +49,6 @@ pub(crate) mod sealed {
         const EVENT: Event;
         /// USBHS (PIPEBUF buffers, 32-bit FIFO, PHY).
         const HS: bool;
-        /// CFIFOSEL.MBW for the FIFO width used.
-        const MBW: u16;
-        /// CFIFOCTR.DTLN's width.
-        const DTLN_MASK: u16;
-        fn regs() -> Regs;
         fn state() -> &'static State;
         /// Clock, module and controller on (USBE set, pull-up off), allowed up to `cap`.
         fn start(cap: Speed);
@@ -64,9 +59,44 @@ pub(crate) mod sealed {
         /// After a bus reset: the DCP back to 64-byte packets, the negotiated speed taken in.
         fn after_reset();
         /// Read `buf.len()` bytes of the selected FIFO (the packet's length).
-        fn read_fifo(r: Regs, buf: &mut [u8]);
+        fn read_fifo(buf: &mut [u8]);
         /// Write `data` into the selected FIFO.
-        fn write_fifo(r: Regs, data: &[u8]);
+        fn write_fifo(data: &[u8]);
+        /// PIPEBUF for `plan` (USBHS; USBFS has fixed buffers).
+        fn pipe_buffer(plan: &PipePlan);
+
+        // Register operations, from `driver::common_ops!` over the instance's PAC module.
+        fn sts0() -> Sts0;
+        /// Clear the `EV_*` events in INTSTS0.
+        fn clear_sts0(ev: u16);
+        /// Enabled pipes' BRDY / BEMP flags (bit n = pipe n), cleared.
+        fn take_brdy() -> u16;
+        fn take_bemp() -> u16;
+        fn set_pipe_irqs(mask: u16, on: bool);
+        /// Interrupt flags cleared and the driver's interrupts enabled; the DCP at 64 bytes.
+        fn irq_init();
+        fn set_device_mode();
+        fn set_usbe(on: bool);
+        fn set_dprpu(on: bool);
+        fn wakeup();
+        fn select_fifo(pipe: u8, isel: bool);
+        fn fifo_selected(pipe: u8, isel: bool) -> bool;
+        fn fifo_ready() -> bool;
+        fn fifo_len() -> usize;
+        fn fifo_bclr();
+        fn fifo_bval();
+        /// CFIFO off `pipe` if it's the current one.
+        fn deselect(pipe: u8);
+        fn request() -> [u8; 8];
+        /// Pipe `n`'s control register (0: DCPCTR).
+        fn ctr(n: u8) -> Ctr;
+        /// Write PID `pid` to pipe `n` (0: the DCP), the action bits 0.
+        fn write_pid(n: u8, pid: u8);
+        fn set_ccpl();
+        fn sqclr(n: u8);
+        fn aclrm(n: u8, on: bool);
+        fn pipe_config(plan: &PipePlan);
+        fn usbaddr() -> u8;
     }
 }
 
@@ -94,9 +124,6 @@ foreach_usb_pin!(impl_usb_pin);
 #[cfg_attr(test, allow(dead_code))]
 /// MSTPCRB.MSTPB11: USBFS (ch17).
 const MSTPB_USBFS: u32 = 1 << 11;
-#[cfg_attr(test, allow(dead_code))]
-/// SYSCFG.SCKE (36.2.1): USBFS's 48 MHz clock enable.
-const SYSCFG_SCKE: u16 = 1 << 10;
 
 /// USBCLK = PLL2Q / (whatever gives 48 MHz), then USBFS out of module stop once it's stable.
 /// Panics if PLL2Q can't give 48 MHz.
@@ -113,15 +140,15 @@ pub(crate) fn usbfs_clock_on() {
     crate::shared::modify_mstp(crate::shared::MstpReg::B, |v| v & !MSTPB_USBFS);
     while crate::pac::MSTP.mstpcrb().read().0 & MSTPB_USBFS != 0 {}
     let r = crate::pac::USBFS;
-    r.syscfg().modify(|v| v.0 |= SYSCFG_SCKE);
+    r.syscfg().modify(|w| w.set_scke(true));
     // SCKE reads back 1 once the clock runs (36.2.1 note).
-    while r.syscfg().read().0 & SYSCFG_SCKE == 0 {}
+    while !r.syscfg().read().scke() {}
 }
 
 /// Stop USBFS's clock and module-stop it.
 #[cfg(not(test))]
 pub(crate) fn usbfs_clock_off() {
-    crate::pac::USBFS.syscfg().modify(|v| v.0 &= !SYSCFG_SCKE);
+    crate::pac::USBFS.syscfg().modify(|w| w.set_scke(false));
     crate::shared::modify_mstp(crate::shared::MstpReg::B, |v| v | MSTPB_USBFS);
     while crate::pac::MSTP.mstpcrb().read().0 & MSTPB_USBFS == 0 {}
 }
