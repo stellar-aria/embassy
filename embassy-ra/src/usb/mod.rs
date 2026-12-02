@@ -4,6 +4,8 @@
 //! USBFS needs USBCLK = 48 MHz (36.1, 9.10.15), taken here from PLL2Q (see
 //! [`crate::rcc::Config::pll_1ghz_usb`]); USBHS's PHY runs from the main oscillator.
 
+pub(crate) mod pipes;
+
 use crate::time::Hertz;
 
 /// USBCKDIVCR.USBCKDIV codes and their divisions (9.2.x).
