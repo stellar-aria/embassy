@@ -128,39 +128,73 @@ channel!(DMAC05, 5);
 channel!(DMAC06, 6);
 channel!(DMAC07, 7);
 
-// DMTMD (17.2.10): MD 15:14 (00 normal), SZ 9:8, DCTG 1:0 (00 software, 01 interrupt/event).
-const DMTMD_DCTG_EVENT: u16 = 0b01;
-// DMTMD repeat mode (17.2.10): MD 01, DTS 10 (no repeat area: the counter reloads, the addresses
-// run on), TKP.
-const DMTMD_MD_REPEAT: u16 = 0b01 << 14;
-const DMTMD_DTS_NONE: u16 = 0b10 << 12;
-const DMTMD_TKP: u16 = 1 << 10;
-// DMAMD (17.2.12): SM 15:14 and DM 7:6, 00 fixed, 10 incremented.
-const DMAMD_SM_INC: u16 = 0b10 << 14;
-const DMAMD_DM_INC: u16 = 0b10 << 6;
-// DMAMD SARA 12:8, DARA 4:0: an extended repeat area of 2^code bytes (Table 17.2).
-const DMAMD_SARA_SHIFT: u16 = 8;
-// DMINT (17.2.11): DTIE, transfer end interrupt.
-const DMINT_DTIE: u8 = 1 << 4;
-// DMREQ (17.2.15): SWREQ, CLRS (keep SWREQ set until the transfer ends).
-const DMREQ_SWREQ_HOLD: u8 = (1 << 0) | (1 << 4);
-// DMSTS (17.2.16): DTIF, ACT.
-const DMSTS_DTIF: u8 = 1 << 4;
-const DMSTS_ACT: u8 = 1 << 7;
-/// This core's ICU DELSRn (14.2): DMAC channel n's trigger event, at ICU + 0x280 + 4 × n.
-const DELSR_OFFSET: usize = 0x280;
-/// ICU DELSRn.IR (14.2.18): a DMAC activation request is pending.
-const DELSR_IR: u32 = 1 << 16;
+use pac::dmac::regs::{Dmamd, Dmcra, Dmtmd};
+
+/// DMTMD (17.2.10): transfer unit size code `sz` (SZ), started by an event (DCTG = 01) or by
+/// software (00), in normal mode (MD = 00) or in repeat mode (MD = 01, DTS = 10: no repeat area,
+/// the counter reloads and the addresses run on; TKP).
+fn dmtmd(sz: u8, event: bool, repeat: bool) -> Dmtmd {
+    let mut v = Dmtmd(0);
+    v.set_sz(sz);
+    v.set_dctg(if event { 0b01 } else { 0b00 });
+    if repeat {
+        v.set_md(0b01);
+        v.set_dts(0b10);
+        v.set_tkp(true);
+    }
+    v
+}
+
+/// DMAMD (17.2.12): source and destination addresses incremented (SM / DM = 10) or fixed (00).
+fn dmamd(src_inc: bool, dst_inc: bool) -> Dmamd {
+    let mut v = Dmamd(0);
+    v.set_sm(if src_inc { 0b10 } else { 0b00 });
+    v.set_dm(if dst_inc { 0b10 } else { 0b00 });
+    v
+}
+
+/// DMAMD for a ring: the ring side incremented within an extended repeat area of 2^`area` bytes
+/// (SARA / DARA, Table 17.2), the register side fixed.
+fn dmamd_ring(ring_is_source: bool, area: u8) -> Dmamd {
+    let mut v = dmamd(ring_is_source, !ring_is_source);
+    if ring_is_source {
+        v.set_sara(area);
+    } else {
+        v.set_dara(area);
+    }
+    v
+}
+
+/// DMCRA in block mode (17.2.8): `units` in both the block size and the count (1024 is 0).
+fn dmcra_block(units: usize) -> Dmcra {
+    let l = (units & 0x3FF) as u16;
+    let mut v = Dmcra(0);
+    v.set_dmcrah(l);
+    v.set_dmcral(l);
+    v
+}
+
+/// The DMAC channels, by number.
+const CHANNELS: [pac::dmac::Dmac; 8] = [
+    pac::DMAC00,
+    pac::DMAC01,
+    pac::DMAC02,
+    pac::DMAC03,
+    pac::DMAC04,
+    pac::DMAC05,
+    pac::DMAC06,
+    pac::DMAC07,
+];
 /// Polls waiting for a stopped channel to go idle.
 const STOP_POLLS: u32 = 1_000_000;
 
 fn regs(n: u8) -> pac::dmac::Dmac {
-    // Safety: channel n's registers, 0x40 apart from DMAC00 (SVD).
-    unsafe { pac::dmac::Dmac::from_ptr((pac::DMAC00.as_ptr() as usize + 0x40 * n as usize) as _) }
+    CHANNELS[n as usize]
 }
 
-fn delsr(n: u8) -> *mut u32 {
-    (pac::ICU.as_ptr() as usize + DELSR_OFFSET + 4 * n as usize) as *mut u32
+/// This core's ICU DELSRn (14.2.18): DMAC channel n's trigger event.
+fn delsr(n: u8) -> pac::common::Reg<pac::icu::regs::Delsr, pac::common::RW> {
+    pac::ICU.delsr(n as usize)
 }
 
 static WAKERS: [AtomicWaker; 8] = [const { AtomicWaker::new() }; 8];
@@ -178,8 +212,8 @@ impl<T: Interrupt> Handler<T> for InterruptHandler {
             // Clear and count as one step: a reader at a higher priority never sees the flag
             // cleared but not yet counted.
             cortex_m::interrupt::free(|_| {
-                if r.dmsts().read().0 & DMSTS_DTIF != 0 {
-                    r.dmsts().modify(|s| s.0 &= !DMSTS_DTIF);
+                if r.dmsts().read().dtif() {
+                    r.dmsts().modify(|w| w.set_dtif(false));
                     // A ring finished a half (repeat mode with TKP: the transfer end of each repeat).
                     HALVES[n as usize].fetch_add(1, Ordering::Release);
                 }
@@ -280,7 +314,7 @@ pub(crate) struct RingSnap {
 pub(crate) fn ring_snapshot(n: u8, ring_is_source: bool) -> RingSnap {
     let r = regs(n);
     cortex_m::interrupt::free(|_| {
-        let f = r.dmsts().read().0 & DMSTS_DTIF != 0;
+        let f = r.dmsts().read().dtif();
         RingSnap {
             halves: HALVES[n as usize].load(Ordering::Acquire) + f as u32,
             addr: if ring_is_source {
@@ -295,8 +329,7 @@ pub(crate) fn ring_snapshot(n: u8, ring_is_source: bool) -> RingSnap {
 /// Wait until channel `n` has no transfer running and no request pending.
 pub(crate) fn ring_quiesce(n: u8) {
     let r = regs(n);
-    // Safety: this core's DELSRn for this channel (read only).
-    let quiet = || r.dmsts().read().0 & DMSTS_ACT == 0 && unsafe { delsr(n).read_volatile() } & DELSR_IR == 0;
+    let quiet = || !r.dmsts().read().act() && !delsr(n).read().ir();
     if !(0..STOP_POLLS).any(|_| quiet()) {
         panic!("embassy-ra: DMA channel {} did not go quiet", n);
     }
@@ -304,17 +337,16 @@ pub(crate) fn ring_quiesce(n: u8) {
 
 /// Whether channel `n` is enabled (DMCNT.DTE): a transfer error clears it (17.5).
 pub(crate) fn channel_running(n: u8) -> bool {
-    regs(n).dmcnt().read().0 & 1 != 0
+    regs(n).dmcnt().read().dte()
 }
 
 /// Re-enable a ring channel `n` that a transfer error stopped (17.5: DTE and DELSRn cleared, the
 /// address and count registers as they were), triggered by `request` again.
 pub(crate) fn ring_rearm(n: u8, request: Event) {
     if !channel_running(n) {
-        // Safety: this core's DELSRn for this channel.
-        unsafe { delsr(n).write_volatile(request.0 as u32 & 0x3FF) };
+        delsr(n).write(|w| w.set_dels(request.0));
         cortex_m::asm::dsb();
-        regs(n).dmcnt().write_value(pac::dmac::regs::Dmcnt(1));
+        regs(n).dmcnt().write(|w| w.set_dte(true));
     }
 }
 
@@ -397,25 +429,19 @@ impl<'d> Dma<'d> {
         let (src, dst) = if ring_is_source { (ring, reg) } else { (reg, ring) };
         r.dmsar().write_value(src);
         r.dmdar().write_value(dst);
-        let l = ((len / 2) & 0x3FF) as u32; // 1024 is 0x000 (17.2.8)
-        r.dmcra().write_value(pac::dmac::regs::Dmcra(l << 16 | l));
-        r.dmcrb().write_value(pac::dmac::regs::Dmcrb(1 << 16 | 1));
-        r.dmtmd().write_value(pac::dmac::regs::Dmtmd(
-            DMTMD_MD_REPEAT | DMTMD_DTS_NONE | DMTMD_TKP | ((W::SIZE as u16) << 8) | DMTMD_DCTG_EVENT,
-        ));
-        let area = bytes.trailing_zeros() as u16;
-        let amd = if ring_is_source {
-            DMAMD_SM_INC | area << DMAMD_SARA_SHIFT
-        } else {
-            DMAMD_DM_INC | area
-        };
-        r.dmamd().write_value(pac::dmac::regs::Dmamd(amd));
-        r.dmint().write_value(pac::dmac::regs::Dmint(DMINT_DTIE));
-        r.dmsts().write_value(pac::dmac::regs::Dmsts(0));
-        // Safety: this core's DELSRn for this channel.
-        unsafe { delsr(n).write_volatile(request.0 as u32 & 0x3FF) };
+        r.dmcra().write_value(dmcra_block(len / 2));
+        r.dmcrb().write(|w| {
+            w.set_dmcrbh(1);
+            w.set_dmcrbl(1);
+        });
+        r.dmtmd().write_value(dmtmd(W::SIZE, true, true));
+        r.dmamd()
+            .write_value(dmamd_ring(ring_is_source, bytes.trailing_zeros() as u8));
+        r.dmint().write(|w| w.set_dtie(true));
+        r.dmsts().write(|_| {});
+        delsr(n).write(|w| w.set_dels(request.0));
         cortex_m::asm::dsb();
-        r.dmcnt().write_value(pac::dmac::regs::Dmcnt(1));
+        r.dmcnt().write(|w| w.set_dte(true));
         self.ring = Some(RingState {
             _event: claim,
             base: ring,
@@ -440,9 +466,9 @@ impl<'d> Dma<'d> {
         let r = regs(self.n);
         let (h, addr) = loop {
             let h = HALVES[self.n as usize].load(Ordering::Acquire);
-            let f1 = r.dmsts().read().0 & DMSTS_DTIF != 0;
+            let f1 = r.dmsts().read().dtif();
             let addr = if s.source { r.dmsar().read() } else { r.dmdar().read() };
-            let f2 = r.dmsts().read().0 & DMSTS_DTIF != 0;
+            let f2 = r.dmsts().read().dtif();
             if f1 == f2 && HALVES[self.n as usize].load(Ordering::Acquire) == h {
                 break (h + f1 as u32, addr);
             }
@@ -513,7 +539,7 @@ impl<'d> Dma<'d> {
                     bus_addr(s),
                     bus_addr(d),
                     count,
-                    DMAMD_SM_INC | DMAMD_DM_INC,
+                    dmamd(true, true),
                     None,
                     &after,
                 )
@@ -552,7 +578,7 @@ impl<'d> Dma<'d> {
                 bus_addr(src as usize),
                 bus_addr(d),
                 dst.len(),
-                DMAMD_DM_INC,
+                dmamd(false, true),
                 Some(request),
                 &after,
             )
@@ -581,7 +607,7 @@ impl<'d> Dma<'d> {
                 bus_addr(s),
                 bus_addr(dst as usize),
                 src.len(),
-                DMAMD_SM_INC,
+                dmamd(true, false),
                 Some(request),
                 &|| {},
             )
@@ -611,7 +637,7 @@ impl<'d> Dma<'d> {
         }
         check_event_paced_len(count);
         let _event = EventClaim::new(request);
-        let amd = if src_inc { DMAMD_SM_INC } else { 0 } | if dst_inc { DMAMD_DM_INC } else { 0 };
+        let amd = dmamd(src_inc, dst_inc);
         unsafe { self.transfer(W::SIZE, src, dst, count, amd, Some(request), &|| {}) }.await;
     }
 
@@ -624,7 +650,7 @@ impl<'d> Dma<'d> {
         src: u32,
         dst: u32,
         count: usize,
-        amd: u16,
+        amd: Dmamd,
         event: Option<Event>,
         after: &dyn Fn(),
     ) {
@@ -633,15 +659,13 @@ impl<'d> Dma<'d> {
         stop(n);
         r.dmsar().write_value(src);
         r.dmdar().write_value(dst);
-        r.dmcra().write_value(pac::dmac::regs::Dmcra(count as u32));
-        let dctg = if event.is_some() { DMTMD_DCTG_EVENT } else { 0 };
-        r.dmtmd().write_value(pac::dmac::regs::Dmtmd(((sz as u16) << 8) | dctg));
-        r.dmamd().write_value(pac::dmac::regs::Dmamd(amd));
-        r.dmint().write_value(pac::dmac::regs::Dmint(DMINT_DTIE));
-        r.dmsts().write_value(pac::dmac::regs::Dmsts(0));
+        r.dmcra().write(|w| w.set_dmcral(count as u16));
+        r.dmtmd().write_value(dmtmd(sz, event.is_some(), false));
+        r.dmamd().write_value(amd);
+        r.dmint().write(|w| w.set_dtie(true));
+        r.dmsts().write(|_| {});
         if let Some(e) = event {
-            // Safety: this core's DELSRn for this channel.
-            unsafe { delsr(n).write_volatile(e.0 as u32 & 0x3FF) };
+            delsr(n).write(|w| w.set_dels(e.0));
         }
         cortex_m::asm::dsb();
 
@@ -649,14 +673,18 @@ impl<'d> Dma<'d> {
             stop(n);
             after();
         });
-        r.dmcnt().write_value(pac::dmac::regs::Dmcnt(1));
+        r.dmcnt().write(|w| w.set_dte(true));
         if event.is_none() {
-            r.dmreq().write_value(pac::dmac::regs::Dmreq(DMREQ_SWREQ_HOLD));
+            // DMREQ (17.2.15): SWREQ, with CLRS keeping it set until the transfer ends.
+            r.dmreq().write(|w| {
+                w.set_swreq(true);
+                w.set_clrs(true);
+            });
         }
         poll_fn(|cx| {
             WAKERS[n as usize].register(cx.waker());
             // DTE clears itself when the count runs out (17.2.14).
-            if r.dmcnt().read().0 & 1 == 0 {
+            if !r.dmcnt().read().dte() {
                 Poll::Ready(())
             } else {
                 Poll::Pending
@@ -716,13 +744,12 @@ impl Drop for Dma<'_> {
 fn stop(n: u8) {
     let r = regs(n);
     r.dmreq().write_value(pac::dmac::regs::Dmreq(0));
-    r.dmcnt().write_value(pac::dmac::regs::Dmcnt(0));
+    r.dmcnt().write(|_| {});
     // The buffers' borrows end after this; a channel still active could keep writing them.
-    if !(0..STOP_POLLS).any(|_| r.dmsts().read().0 & DMSTS_ACT == 0) {
+    if !(0..STOP_POLLS).any(|_| !r.dmsts().read().act()) {
         panic!("embassy-ra: DMA channel {} did not stop", n);
     }
-    // Safety: this core's DELSRn for this channel.
-    unsafe { delsr(n).write_volatile(0) };
+    delsr(n).write(|_| {});
     r.dmsts().write_value(pac::dmac::regs::Dmsts(0));
 }
 
@@ -809,6 +836,33 @@ pub(crate) fn dcache_invalidate_after(addr: usize, len: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The DMAC mode words equal what the bit-constant code before the PAC conversion wrote
+    /// (DMTMD: MD 15:14, DTS 13:12, TKP 10, SZ 9:8, DCTG 1:0; DMAMD: SM 15:14, SARA 12:8, DM 7:6,
+    /// DARA 4:0; DMCRA: DMCRAH 25:16, DMCRAL 15:0).
+    #[test]
+    fn dmac_values() {
+        for sz in [0u8, 1, 2] {
+            assert_eq!(dmtmd(sz, false, false).0, (sz as u16) << 8);
+            assert_eq!(dmtmd(sz, true, false).0, (sz as u16) << 8 | 0b01);
+            assert_eq!(
+                dmtmd(sz, true, true).0,
+                0b01 << 14 | 0b10 << 12 | 1 << 10 | (sz as u16) << 8 | 0b01
+            );
+        }
+        assert_eq!(dmamd(false, false).0, 0);
+        assert_eq!(dmamd(true, false).0, 0b10 << 14);
+        assert_eq!(dmamd(false, true).0, 0b10 << 6);
+        assert_eq!(dmamd(true, true).0, 0b10 << 14 | 0b10 << 6);
+        for area in [1u8, 6, 12, 16] {
+            assert_eq!(dmamd_ring(true, area).0, 0b10 << 14 | (area as u16) << 8);
+            assert_eq!(dmamd_ring(false, area).0, 0b10 << 6 | area as u16);
+        }
+        for len in [2usize, 64, 1024, 2048] {
+            let l = ((len / 2) & 0x3FF) as u32;
+            assert_eq!(dmcra_block(len / 2).0, l << 16 | l);
+        }
+    }
 
     #[test]
     fn ring_positions() {

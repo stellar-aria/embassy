@@ -88,9 +88,6 @@ static DONE: [AtomicBool; 96] = [const { AtomicBool::new(false) }; 96];
 /// Polls waiting for a detached slot's in-flight DTC unit to finish.
 const DTC_IDLE_POLLS: u32 = 1_000_000;
 
-// DTCST (18.2.13): DTCST bit 0 starts the module.
-const DTCST_START: u8 = 1;
-
 /// Handler for a slot whose event drives a DTC transfer: the CPU interrupt after the last transfer.
 pub struct InterruptHandler;
 
@@ -114,9 +111,9 @@ impl<'d> Dtc<'d> {
         // DMAC0 and DTC0, or DMAC1 and DTC1 (one module-stop bit per pair, 11.2).
         crate::shared::set_module_stop(crate::shared::Module::dmac(Core::current()), false);
         let dtc = pac::DTC0;
-        dtc.dtcst().write_value(pac::dtc::regs::Dtcst(0));
+        dtc.dtcst().write(|_| {});
         dtc.dtcvbr_sec().write_value(VECTORS.0.as_ptr() as u32);
-        dtc.dtcst().write_value(pac::dtc::regs::Dtcst(DTCST_START));
+        dtc.dtcst().write(|w| w.set_dtcst(true));
         Self { _p: PhantomData }
     }
 
@@ -151,8 +148,8 @@ impl<'d> Dtc<'d> {
             // (DTCSTS: ACT 15, VECN 7:0, 18.2.14) before `info`'s borrow ends.
             pac::ICU.ielsr(n).write(|_| {});
             let busy = || {
-                let s = pac::DTC0.dtcsts().read().0;
-                s & (1 << 15) != 0 && (s & 0xFF) as usize == n
+                let s = pac::DTC0.dtcsts().read();
+                s.act() && s.vecn() as usize == n
             };
             if (0..DTC_IDLE_POLLS).all(|_| busy()) {
                 panic!("embassy-ra: DTC transfer on slot {} did not finish", n);
