@@ -2,7 +2,10 @@
 //!
 //! Register values come from `values.rs` (pure, host-tested) and the PAC's fields.
 
-use super::values::{momcr, mrcfreq, mrefreq, pll2ccr, pll2ccr2, pllccr, pllccr2, prcr, sckdivcr, sckdivcr2, sramprcr};
+use super::values::{
+    bckacr, bckadivcr, bckcr_async, may_switch_bclka, momcr, mrcfreq, mrefreq, pll2ccr, pll2ccr2, pllccr, pllccr2,
+    prcr, sckdivcr, sckdivcr2, sramprcr,
+};
 use super::{Clocks, Config, VoltageScale};
 use crate::pac;
 use crate::pac::mstp::regs::Mstpcrb;
@@ -197,6 +200,41 @@ pub(crate) fn apply(config: &Config, clocks: &Clocks) {
             sysc.pll2cr().write(|w| w.set_pll2stp(false));
         }
         wait_for("PLL2 to lock", || sysc.oscsf().read().pll2sf());
+    }
+
+    // 6c. BCLKA (9.2.62), kept if already as configured (SDRAM may be running from it).
+    if let Some(b) = config.bclka {
+        let same = sysc.bckacr().read().bckacksel() == bckacr(b).bckacksel()
+            && sysc.bckadivcr().read() == bckadivcr(b)
+            && sysc.bckcr().read() == bckcr_async();
+        if !same {
+            assert!(
+                may_switch_bclka(pac::BUS.sdccr().read().exenb()),
+                "embassy-ra: BCLKA can't change while SDRAM access is on (the switch stops SDCLK, 9.2.62)"
+            );
+            let leaving_1n = sysc.bckadivcr().read().bckackdiv() != 0;
+            // 1. Clock outputs off when leaving a 1/n setting.
+            if leaving_1n {
+                sysc.sdckocr().write(|_| {});
+                sysc.ebckocr().write(|_| {});
+            }
+            // 2, 3. Request, wait until ready (no BCLKA output meanwhile).
+            sysc.bckacr().modify(|w| w.set_bckacksreq(true));
+            wait_for("the BCLKA switch", || sysc.bckacr().read().bckacksrdy());
+            // 4. Back to BCLK when leaving a 1/n setting.
+            if leaving_1n {
+                sysc.bckcr().modify(|w| w.set_ebckasel(false));
+            }
+            // 5. The new setting (BCKACKSREQ still 1).
+            sysc.bckcr().write_value(bckcr_async());
+            sysc.bckadivcr().write_value(bckadivcr(b));
+            let mut cr = bckacr(b);
+            cr.set_bckacksreq(true);
+            sysc.bckacr().write_value(cr);
+            // 6, 7. Request off; BCLKA runs once SRDY reads 0.
+            sysc.bckacr().write_value(bckacr(b));
+            wait_for("the BCLKA switch", || !sysc.bckacr().read().bckacksrdy());
+        }
     }
 
     // 7. Dividers. SCKDIVCR2 bits 11:8 must equal MRICK (15:12).

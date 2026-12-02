@@ -54,6 +54,10 @@ mod tests {
         for i in 1..=15 {
             assert!(PINS16.iter().any(|(f, _)| *f == std::format!("A{i}")), "A{i}");
         }
-        assert!(PINS16.iter().all(|(f, _)| !matches!(*f, "A0" | "A16" | "DQ16" | "DQM2")));
+        assert!(
+            PINS16
+                .iter()
+                .all(|(f, _)| !matches!(*f, "A0" | "A16" | "DQ16" | "DQM2"))
+        );
     }
 }

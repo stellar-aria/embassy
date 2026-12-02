@@ -1,7 +1,7 @@
 //! The clock registers' values, built from the plan by pure functions so host tests can pin them
 //! (`ra8m2.rs`, which writes them, is target-only).
 
-use super::plan::{Dividers, Pll};
+use super::plan::{Bclka, Dividers, Pll};
 use crate::pac::mram::regs as mram_regs;
 use crate::pac::sram::regs as sram_regs;
 use crate::pac::sysc::regs as sysc_regs;
@@ -111,8 +111,98 @@ pub(crate) fn mrefreq(mhz: u32) -> mram_regs::Mrefreq {
     v
 }
 
+/// BCKACR (9.2.62): BCLKA's source, no switch request.
+pub(crate) fn bckacr(b: Bclka) -> sysc_regs::Bckacr {
+    let mut v = sysc_regs::Bckacr(0);
+    v.set_bckacksel(b.src.code());
+    v
+}
+
+/// BCKADIVCR (9.2.58): BCLKA's division.
+pub(crate) fn bckadivcr(b: Bclka) -> sysc_regs::Bckadivcr {
+    let mut v = sysc_regs::Bckadivcr(0);
+    v.set_bckackdiv(b.div.code());
+    v
+}
+
+/// BCKCR (9.2.12) with BCLKA selected (EBCKASEL = 1) for the external bus, EBCLK and SDCLK;
+/// BCLKDIV = 0.
+pub(crate) fn bckcr_async() -> sysc_regs::Bckcr {
+    let mut v = sysc_regs::Bckcr(0);
+    v.set_ebckasel(true);
+    v
+}
+
+/// Whether BCLKA may be switched: not while SDRAM access is on (SDCCR.EXENB): the switch stops
+/// SDCLK (9.2.62 step 1) and with it refresh.
+pub(crate) const fn may_switch_bclka(sdram_enabled: bool) -> bool {
+    !sdram_enabled
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn bclka_values() {
+        use crate::rcc::{Bclka, BclkaDiv, BclkaSrc};
+        // BCKACR.BCKACKSEL (9.2.62): PLL2R 1010; BCKADIVCR.BCKACKDIV (9.2.58): /2 = 0b0001;
+        // BCKCR.EBCKASEL (9.2.12) = 1: BCLKA for the external bus, EBCLK and SDCLK.
+        let b = Bclka {
+            src: BclkaSrc::Pll2R,
+            div: BclkaDiv::Div2,
+        };
+        assert_eq!(bckacr(b).0, 0b1010);
+        assert_eq!(bckadivcr(b).0, 0b0001);
+        assert_eq!(bckcr_async().0, 1 << 7);
+        let codes = [
+            (BclkaDiv::Div1, 0b0000),
+            (BclkaDiv::Div2, 0b0001),
+            (BclkaDiv::Div4, 0b0010),
+            (BclkaDiv::Div6, 0b0011),
+            (BclkaDiv::Div8, 0b0100),
+            (BclkaDiv::Div10, 0b0111),
+            (BclkaDiv::Div16, 0b1000),
+            (BclkaDiv::Div32, 0b1001),
+        ];
+        for (d, code) in codes {
+            assert_eq!(
+                bckadivcr(Bclka {
+                    src: BclkaSrc::Moco,
+                    div: d
+                })
+                .0,
+                code,
+                "{d:?}"
+            );
+        }
+        let srcs = [
+            (BclkaSrc::Moco, 0b0001),
+            (BclkaSrc::Pll1P, 0b0101),
+            (BclkaSrc::Pll2P, 0b0110),
+            (BclkaSrc::Pll1Q, 0b0111),
+            (BclkaSrc::Pll1R, 0b1000),
+            (BclkaSrc::Pll2Q, 0b1001),
+            (BclkaSrc::Pll2R, 0b1010),
+        ];
+        for (s, code) in srcs {
+            assert_eq!(
+                bckacr(Bclka {
+                    src: s,
+                    div: BclkaDiv::Div1
+                })
+                .0,
+                code,
+                "{s:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_bclka_switch_while_sdram_on() {
+        assert!(may_switch_bclka(false));
+        assert!(!may_switch_bclka(true));
+    }
+
     extern crate std;
     use super::*;
     use crate::rcc::Config;

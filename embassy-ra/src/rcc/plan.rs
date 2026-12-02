@@ -301,6 +301,8 @@ pub struct Config {
     /// PLL2, fed from the main oscillator: the source of the USB clocks (and other peripheral
     /// clocks). Off unless set.
     pub pll2: Option<Pll2>,
+    /// BCLKA, for the external bus and SDRAM (SDCLK). Off (SDCLK from BCLK) unless set.
+    pub bclka: Option<Bclka>,
     pub sys: SysClkSrc,
     pub div: Dividers,
     pub voltage: VoltageScale,
@@ -313,6 +315,7 @@ impl Default for Config {
             mosc: None,
             pll1: None,
             pll2: None,
+            bclka: None,
             sys: SysClkSrc::Moco,
             div: Dividers::all(ClkDiv::Div1),
             voltage: VoltageScale::Vscr2,
@@ -323,9 +326,106 @@ impl Default for Config {
 /// PLL2 has PLL1's dividers, multiplier and ranges (Table 9.1; PLL2CCR/PLL2CCR2, 9.2.9–9.2.10).
 pub type Pll2 = Pll;
 
+/// BCLKA's source (BCKACR.BCKACKSEL, 9.2.62).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum BclkaSrc {
+    Moco,
+    Pll1P,
+    Pll2P,
+    Pll1Q,
+    Pll1R,
+    Pll2Q,
+    Pll2R,
+}
+
+impl BclkaSrc {
+    pub(crate) const fn code(self) -> u8 {
+        match self {
+            Self::Moco => 0b0001,
+            Self::Pll1P => 0b0101,
+            Self::Pll2P => 0b0110,
+            Self::Pll1Q => 0b0111,
+            Self::Pll1R => 0b1000,
+            Self::Pll2Q => 0b1001,
+            Self::Pll2R => 0b1010,
+        }
+    }
+}
+
+/// BCLKA's division (BCKADIVCR.BCKACKDIV, 9.2.58). The register has no /3 or /5, though Table
+/// 9.2 lists them; the register's codes are the ones offered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum BclkaDiv {
+    Div1,
+    Div2,
+    Div4,
+    Div6,
+    Div8,
+    Div10,
+    Div16,
+    Div32,
+}
+
+impl BclkaDiv {
+    pub(crate) const fn code(self) -> u8 {
+        match self {
+            Self::Div1 => 0b0000,
+            Self::Div2 => 0b0001,
+            Self::Div4 => 0b0010,
+            Self::Div6 => 0b0011,
+            Self::Div8 => 0b0100,
+            Self::Div10 => 0b0111,
+            Self::Div16 => 0b1000,
+            Self::Div32 => 0b1001,
+        }
+    }
+
+    pub(crate) const fn divisor(self) -> u32 {
+        match self {
+            Self::Div1 => 1,
+            Self::Div2 => 2,
+            Self::Div4 => 4,
+            Self::Div6 => 6,
+            Self::Div8 => 8,
+            Self::Div10 => 10,
+            Self::Div16 => 16,
+            Self::Div32 => 32,
+        }
+    }
+}
+
+/// The asynchronous external bus clock (BCLKA): with it set, the external bus, EBCLK and SDCLK
+/// run from it (BCKCR.EBCKASEL = 1, 9.2.12) instead of BCLK.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct Bclka {
+    pub src: BclkaSrc,
+    pub div: BclkaDiv,
+}
+
+/// BCLKA's limit (Table 9.2) and its source's (the "800 MHz" input column).
+const BCLKA_MAX: u64 = 133_333_334;
+const BCLKA_SRC_MAX: u64 = 800 * MHZ;
+
 impl Pll {
     /// PLL2 for USB from a 24 MHz crystal: /1 × 80 = 1920 MHz VCO; P /8 = 240 MHz, Q /4 and R /4
     /// = 480 MHz (USBCLK = PLL2Q / 10 = 48 MHz, USB60CLK = PLL2Q / 8 = 60 MHz).
+    /// PLL2 for SDRAM and USB from a 24 MHz crystal: /1 × 100 = 2400 MHz VCO (the top of Table
+    /// 9.1's range); P /8 = 300 MHz, Q /5 = 480 MHz (the USB clocks as [`Self::usb_24mhz`]), R /9 =
+    /// 266.67 MHz (BCLKA / 2 = 133.33 MHz).
+    pub const fn sdram_usb_24mhz() -> Self {
+        Self {
+            div: PllDiv::Div1,
+            mul: 100,
+            frac: PllFrac::None,
+            p: PllOutDiv::Div8,
+            q: PllQrDiv::Div5,
+            r: PllQrDiv::Div9,
+        }
+    }
+
     pub const fn usb_24mhz() -> Self {
         Self {
             div: PllDiv::Div1,
@@ -346,6 +446,18 @@ impl Config {
         c
     }
 
+    /// [`Self::pll_1ghz`] with PLL2 for SDRAM and USB ([`Pll::sdram_usb_24mhz`]) and SDCLK at
+    /// 133.33 MHz: BCLKA = PLL2R (266.67 MHz) / 2. Needs a 24 MHz crystal.
+    pub const fn pll_1ghz_sdram(mosc: Hertz) -> Self {
+        let mut c = Self::pll_1ghz(mosc);
+        c.pll2 = Some(Pll::sdram_usb_24mhz());
+        c.bclka = Some(Bclka {
+            src: BclkaSrc::Pll2R,
+            div: BclkaDiv::Div2,
+        });
+        c
+    }
+
     /// CPUCLK0 at 1 GHz from a crystal: MOSC / 3 × 250 = 2 GHz VCO, PLL1P = VCO / 2.
     /// CPUCLK1, ICLK, MRICLK, PCLKD and PCLKE at 250 MHz; MRPCLK, PCLKA, PCLKC and BCLK at
     /// 125 MHz; PCLKB at 62.5 MHz. Assumes a 24 MHz crystal for those numbers (the EK-RA8M2's);
@@ -354,6 +466,7 @@ impl Config {
         Self {
             mosc: Some(mosc),
             pll2: None,
+            bclka: None,
             pll1: Some(Pll {
                 div: PllDiv::Div3,
                 mul: 250,
@@ -408,6 +521,8 @@ pub struct Clocks {
     pub pll2r: Hertz,
     /// The main oscillator; 0 when it's off.
     pub mosc: Hertz,
+    /// BCLKA; 0 when off (SDCLK then runs from BCLK).
+    pub bclka: Hertz,
 }
 
 /// Why a [`Config`] was rejected.
@@ -576,6 +691,39 @@ pub fn plan(config: &Config) -> Result<Clocks, ConfigError> {
         }
     }
 
+    let bclka = match config.bclka {
+        None => Hertz(0),
+        Some(b) => {
+            let src: u64 = match b.src {
+                BclkaSrc::Moco => MOCO.0 as u64,
+                BclkaSrc::Pll1P if config.pll1.is_some() => {
+                    let (mosc, pll) = config.mosc.zip(config.pll1).ok_or(ConfigError::NoSource)?;
+                    pll1_vco(mosc, &pll)? / pll.p.divisor() as u64
+                }
+                BclkaSrc::Pll1Q if config.pll1.is_some() => qr[0].0 as u64,
+                BclkaSrc::Pll1R if config.pll1.is_some() => qr[1].0 as u64,
+                BclkaSrc::Pll2P if config.pll2.is_some() => pll2[0].0 as u64,
+                BclkaSrc::Pll2Q if config.pll2.is_some() => pll2[1].0 as u64,
+                BclkaSrc::Pll2R if config.pll2.is_some() => pll2[2].0 as u64,
+                _ => return Err(ConfigError::NoSource),
+            };
+            if src > BCLKA_SRC_MAX {
+                return Err(ConfigError::ClockTooFast {
+                    clock: "bclka source",
+                    hz: src as u32,
+                });
+            }
+            let hz = src / b.div.divisor() as u64;
+            if hz > BCLKA_MAX {
+                return Err(ConfigError::ClockTooFast {
+                    clock: "bclka",
+                    hz: hz as u32,
+                });
+            }
+            Hertz(hz as u32)
+        }
+    };
+
     let divs = config.div.iter();
     if divs.iter().any(|d| d.is_ternary()) && divs.iter().any(|d| d.is_binary()) {
         return Err(ConfigError::MixedDivisions);
@@ -601,6 +749,7 @@ pub fn plan(config: &Config) -> Result<Clocks, ConfigError> {
         pll2q: pll2[1],
         pll2r: pll2[2],
         mosc: config.mosc.unwrap_or(Hertz(0)),
+        bclka,
     };
 
     if config.voltage == VoltageScale::Vscr2 && clocks.cpu0.0 > CPU0_MAX_VSCR2 {
@@ -633,6 +782,66 @@ pub fn plan(config: &Config) -> Result<Clocks, ConfigError> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn pll_1ghz_sdram_plans_133mhz() {
+        // PLL2 VCO 24 MHz × 100 = 2400 MHz: R /9 = 266.67 MHz, BCLKA = PLL2R /2 = 133.33 MHz
+        // (BCKADIVCR has no /3 or /5, 9.2.58); Q /5 = 480 MHz keeps the USB clocks.
+        let c = plan(&Config::pll_1ghz_sdram(Hertz::mhz(24))).unwrap();
+        assert_eq!(c.pll2r, Hertz(266_666_666));
+        assert_eq!(c.pll2q, Hertz(480_000_000));
+        assert_eq!(c.bclka, Hertz(133_333_333));
+        // PLL1 and the system clocks as pll_1ghz.
+        let base = plan(&Config::pll_1ghz(Hertz::mhz(24))).unwrap();
+        assert_eq!(
+            (c.cpu0, c.bclk, c.pll1q, c.pll1r),
+            (base.cpu0, base.bclk, base.pll1q, base.pll1r)
+        );
+        assert_eq!(base.bclka, Hertz(0));
+    }
+
+    #[test]
+    fn bclka_limits() {
+        // Over 133 MHz (Table 9.2).
+        let mut c = Config::pll_1ghz_sdram(Hertz::mhz(24));
+        c.bclka = Some(Bclka {
+            src: BclkaSrc::Pll2R,
+            div: BclkaDiv::Div1,
+        });
+        assert_eq!(
+            plan(&c),
+            Err(ConfigError::ClockTooFast {
+                clock: "bclka",
+                hz: 266_666_666
+            })
+        );
+        // A source that isn't running (PLL2 off).
+        let mut off = Config::pll_1ghz(Hertz::mhz(24));
+        off.bclka = Some(Bclka {
+            src: BclkaSrc::Pll2R,
+            div: BclkaDiv::Div2,
+        });
+        assert_eq!(plan(&off), Err(ConfigError::NoSource));
+        // A source over BCLKA's 800 MHz input limit (PLL1P = 1 GHz).
+        c.bclka = Some(Bclka {
+            src: BclkaSrc::Pll1P,
+            div: BclkaDiv::Div8,
+        });
+        assert_eq!(
+            plan(&c),
+            Err(ConfigError::ClockTooFast {
+                clock: "bclka source",
+                hz: 1_000_000_000
+            })
+        );
+        // MOCO / 1: fine.
+        c.bclka = Some(Bclka {
+            src: BclkaSrc::Moco,
+            div: BclkaDiv::Div1,
+        });
+        assert_eq!(plan(&c).unwrap().bclka, Hertz::mhz(8));
+    }
+
     use super::*;
     use crate::time::Hertz;
 

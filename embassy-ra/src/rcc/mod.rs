@@ -49,6 +49,24 @@ pub(crate) enum UsbClkSrc {
     Pll2Q = 0b1001,
 }
 
+/// The SDRAM clock: BCLKA if configured (BCKCR.EBCKASEL = 1), else BCLK (Table 9.2).
+#[cfg(not(test))]
+pub fn sdclk() -> crate::time::Hertz {
+    let c = clocks();
+    if c.bclka.0 != 0 { c.bclka } else { c.bclk }
+}
+
+/// SDCLK pin output on or off (SDCKOCR.SDCKOEN, 9.2.32; PRCR.PRC0 open around it).
+#[cfg(not(test))]
+pub(crate) fn set_sdclk(on: bool) {
+    let sysc = crate::pac::SYSC;
+    crate::shared::with_register_lock(|| {
+        sysc.prcr_s().write_value(values::prcr(true));
+        sysc.sdckocr().write(|w| w.set_sdckoen(on));
+        sysc.prcr_s().write_value(values::prcr(false));
+    });
+}
+
 /// Switch USBCLK to `src` / USBCKDIV code `div`. Returns MSTPCRB as it was.
 #[cfg(not(test))]
 pub(crate) fn set_usbclk(src: UsbClkSrc, div: u8) -> crate::pac::mstp::regs::Mstpcrb {

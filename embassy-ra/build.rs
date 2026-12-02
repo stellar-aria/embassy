@@ -333,12 +333,23 @@ fn main() {
             println!("cargo:rustc-cfg={cfg}");
             writeln!(sp, "/// The pins of SDRAM on a {} bus space, one field per function (lower case).\npub struct {name}<'d> {{", if name == "Pins32" { "32-bit" } else { "16-bit" }).unwrap();
             for (f, p) in funcs.iter().zip(&found) {
-                writeln!(sp, "    pub {}: embassy_hal_internal::Peri<'d, crate::peripherals::{}>,", f.to_lowercase(), p.unwrap()).unwrap();
+                writeln!(
+                    sp,
+                    "    pub {}: embassy_hal_internal::Peri<'d, crate::peripherals::{}>,",
+                    f.to_lowercase(),
+                    p.unwrap()
+                )
+                .unwrap();
             }
             writeln!(sp, "}}").unwrap();
             writeln!(sp, "impl<'d> {name}<'d> {{\n    /// Claim and route every pin to its SDRAM function (PSEL 11, PMR = 1), high-speed drive.\n    #[allow(dead_code)]\n    pub(crate) fn route(self) -> [crate::gpio::PeripheralPin<'d>; {}] {{\n        [", funcs.len()).unwrap();
             for f in &funcs {
-                writeln!(sp, "            crate::gpio::PeripheralPin::new(self.{}, 11, crate::gpio::Drive::HighSpeedHigh),", f.to_lowercase()).unwrap();
+                writeln!(
+                    sp,
+                    "            crate::gpio::PeripheralPin::new(self.{}, 11, crate::gpio::Drive::HighSpeedHigh),",
+                    f.to_lowercase()
+                )
+                .unwrap();
             }
             writeln!(sp, "        ]\n    }}\n}}").unwrap();
         }
