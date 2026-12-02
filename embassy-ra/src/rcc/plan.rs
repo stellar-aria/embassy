@@ -368,6 +368,10 @@ pub struct Clocks {
     pub pclkd: Hertz,
     pub pclke: Hertz,
     pub bclk: Hertz,
+    /// PLL1's Q and R outputs (sources for OCTACLK and other peripheral clocks); 0 when PLL1 is
+    /// off (plain `Hertz`, not `Option`: the shared state is valid all-zero).
+    pub pll1q: Hertz,
+    pub pll1r: Hertz,
 }
 
 /// Why a [`Config`] was rejected.
@@ -500,13 +504,15 @@ pub fn plan(config: &Config) -> Result<Clocks, ConfigError> {
         }
     };
     // A PLL that is configured but not selected must still be valid, outputs included.
+    let mut qr = [Hertz(0), Hertz(0)];
     if let (Some(mosc), Some(pll)) = (config.mosc, config.pll1) {
         let vco = pll1_vco(mosc, &pll)?;
-        for (clock, div) in [("pll1q", pll.q), ("pll1r", pll.r)] {
+        for (i, (clock, div)) in [("pll1q", pll.q), ("pll1r", pll.r)].into_iter().enumerate() {
             let hz = vco * 2 / div.twice_divisor();
             if hz > PLL1QR_MAX {
                 return Err(ConfigError::ClockTooFast { clock, hz: hz as u32 });
             }
+            qr[i] = Hertz(hz as u32);
         }
     } else if config.pll1.is_some() {
         return Err(ConfigError::NoSource);
@@ -531,6 +537,8 @@ pub fn plan(config: &Config) -> Result<Clocks, ConfigError> {
         pclkd: f(d.pclkd),
         pclke: f(d.pclke),
         bclk: f(d.bclk),
+        pll1q: qr[0],
+        pll1r: qr[1],
     };
 
     if config.voltage == VoltageScale::Vscr2 && clocks.cpu0.0 > CPU0_MAX_VSCR2 {
@@ -582,6 +590,9 @@ mod tests {
         assert_eq!(c.pclkd, Hertz(250 * MHZ));
         assert_eq!(c.pclke, Hertz(250 * MHZ));
         assert_eq!(c.bclk, Hertz(125 * MHZ));
+        // PLL1Q and PLL1R: the 2 GHz VCO / 6 (OCTACLK's source).
+        assert_eq!(c.pll1q, Hertz(333_333_333));
+        assert_eq!(c.pll1r, Hertz(333_333_333));
     }
 
     #[test]
@@ -591,6 +602,7 @@ mod tests {
             c.cpu0, c.cpu1, c.iclk, c.mriclk, c.mrpclk, c.pclka, c.pclkb, c.pclkc, c.pclkd, c.pclke, c.bclk,
         ];
         assert!(all.iter().all(|&f| f == Hertz(8 * MHZ)), "{all:?}");
+        assert_eq!(c.pll1q, Hertz(0));
     }
 
     #[test]

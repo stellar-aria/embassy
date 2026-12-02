@@ -276,3 +276,37 @@ pub(crate) fn gpt_sync_clock() {
     );
     unsafe { gtclkcr.write_volatile(GTCLKCR_BPEN) };
 }
+
+// OCTACKCR (9.2.45): OCTACKSEL 3:0, OCTACKSREQ 6, OCTACKSRDY 7. OCTACKDIVCR (9.2.40): OCTACKDIV 3:0.
+const OCTACKCR_SREQ: u8 = 1 << 6;
+const OCTACKCR_SRDY: u8 = 1 << 7;
+/// MSTPCRB.MSTPB16/17: OSPI0/DOTF0 and OSPI1/DOTF1 (ch17).
+const MSTPB_OSPI: u32 = (1 << 16) | (1 << 17);
+
+/// Switch OCTACLK to source `sel` (OCTACKSEL code) divided by `div` (OCTACKDIV code), by the
+/// procedure under 9.2.45: both OSPI units module-stopped first when leaving a 1/n setting
+/// (n ≠ 1), then the OCTACKSREQ / OCTACKSRDY handshake. Returns the MSTPB16/17 bits as they were
+/// (the caller restores them once the clock is stable, ch17 note 3).
+pub(crate) fn set_octaclk(sel: u8, div: u8) -> u32 {
+    let sysc = pac::SYSC;
+    crate::shared::with_register_lock(|| {
+        let mstp = pac::MSTP.mstpcrb().read().0 & MSTPB_OSPI;
+        if sysc.octackdivcr().read().0 & 0xF != 0 {
+            pac::MSTP.mstpcrb().modify(|v| v.0 |= MSTPB_OSPI);
+            wait_for("OSPI module stop", || {
+                pac::MSTP.mstpcrb().read().0 & MSTPB_OSPI == MSTPB_OSPI
+            });
+        }
+        sysc.prcr_s().write_value(sysc_regs::PrcrS(PRCR_UNLOCK));
+        let cr = sysc.octackcr().read().0 & 0xF;
+        sysc.octackcr().write_value(sysc_regs::Octackcr(cr | OCTACKCR_SREQ));
+        wait_for("OCTACLK switch ready", || sysc.octackcr().read().0 & OCTACKCR_SRDY != 0);
+        sysc.octackdivcr().write_value(sysc_regs::Octackdivcr(div & 0xF));
+        sysc.octackcr()
+            .write_value(sysc_regs::Octackcr((sel & 0xF) | OCTACKCR_SREQ));
+        sysc.octackcr().write_value(sysc_regs::Octackcr(sel & 0xF));
+        wait_for("OCTACLK switch done", || sysc.octackcr().read().0 & OCTACKCR_SRDY == 0);
+        sysc.prcr_s().write_value(sysc_regs::PrcrS(PRCR_LOCK));
+        mstp
+    })
+}

@@ -168,6 +168,34 @@ fn main() {
     }
     writeln!(g, "}} }}").unwrap();
 
+    // OSPI0 pins (Table 44.2, PSEL 28): `OM_0_SCLK`, `OM_0_CS0`/`CS1`, `OM_0_SIO0`–`7`, `OM_0_DQS`,
+    // `OM_0_RESET`. The macro gets (pin, trait, psel, number): the chip select or SIO index, else 0.
+    writeln!(
+        g,
+        "#[allow(unused_macros)]\nmacro_rules! foreach_ospi_pin {{ ($m:ident) => {{"
+    )
+    .unwrap();
+    if singletons.iter().any(|s| s == "OSPI0_B") {
+        for f in METADATA.pin_functions {
+            if f.psel != 28 || !pins.iter().any(|p| p.name == f.pin) {
+                continue;
+            }
+            let Some(sig) = f.signal.strip_prefix("OM_0_") else { continue };
+            let (tr, n) = match sig {
+                "SCLK" => ("SclkPin", 0),
+                "DQS" => ("DqsPin", 0),
+                "RESET" => ("ResetPin", 0),
+                s => match (s.strip_prefix("CS"), s.strip_prefix("SIO")) {
+                    (Some(n), _) => ("CsPin", n.parse::<u8>().unwrap()),
+                    (_, Some(n)) => ("SioPin", n.parse::<u8>().unwrap()),
+                    _ => continue,
+                },
+            };
+            writeln!(g, "    $m!({}, {tr}, {}, {n});", f.pin, f.psel).unwrap();
+        }
+    }
+    writeln!(g, "}} }}").unwrap();
+
     // IIC pins (User's Manual 20.6): `SCL1_A` at PSEL 7 is IIC1's SCL in pin group A. (The SCI's
     // simple-I2C functions use the same names at PSEL 4 and 5.)
     writeln!(

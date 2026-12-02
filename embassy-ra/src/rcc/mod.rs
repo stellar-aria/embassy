@@ -26,3 +26,15 @@ pub(crate) fn init(config: Config) -> Clocks {
     ra8m2::gpt_sync_clock();
     clocks
 }
+
+/// OCTACLK sources (OCTACKCR.OCTACKSEL, 9.2.45).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OctaClkSrc {
+    Pll1Q = 0b0111,
+}
+
+/// Switch OCTACLK to `src` / OCTACKDIV code `div` (9.2.40). Returns MSTPB16/17 as they were.
+#[cfg(not(test))]
+pub(crate) fn set_octaclk(src: OctaClkSrc, div: u8) -> u32 {
+    ra8m2::set_octaclk(src as u8, div)
+}
