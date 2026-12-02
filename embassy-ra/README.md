@@ -143,6 +143,16 @@ The pin-function table (`data/chips/R7KA8M2JF-pinfunctions.yaml`: each pin's per
 parsed from the User's Manual's section 20.6 tables, converted to markdown, with
 `cargo run -p ra-data-gen -- pinfunctions <ch20 markdown>`; the result is committed, the manual isn't.
 
+Drivers reach every Renesas register through the PAC's typed fields (`w.set_spe(true)`, `r.read().tdre()`), never
+hand-written bit masks or computed addresses. The generator drops the SVD's enums whose variants are only numerals
+(`'0'`, `'01'`, `'1xx'`), so fields are plain bools and integers, and the transforms in `data/transforms/` fix the
+SVD's shape where it gets in the way: register and field arrays (`ICU.DELSR[n]`, `IPC.CH[n]`, `PORT.PCNTR3.POSR[pin]`,
+the ADC's per-unit bits), fields the SVD leaves out (reserved bits that must be written 1, IPC's CLR bits), and the
+USBFS block given USBHS's shape. Whole-register values are built by small functions pinned by host tests.
+`scripts/raw-regs.sh` lists any hand-written register access left; the few on purpose carry a `raw-reg:` comment:
+Arm core registers (cache maintenance, MPU, MSCR: not in Renesas's SVD), flash-resident calibration and version data,
+the OSPI memory window and RAM buffers, and diagnostic dumps of a whole register.
+
 ## Tests
 
 Host tests (the clock plan, DMA chunking, SPI divider and command encoding, and the like):
