@@ -93,6 +93,10 @@ impl sealed::Instance for USBHS {
         &STATE
     }
 
+    fn speed() -> Speed {
+        hs_speed().unwrap_or(Speed::Full)
+    }
+
     fn start(cap: Speed) {
         crate::shared::set_module_stop(crate::shared::Module::Usbhs, false);
         let r = pac::USBHS;

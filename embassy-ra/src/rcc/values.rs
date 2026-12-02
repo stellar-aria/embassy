@@ -178,7 +178,14 @@ mod tests {
             src: BclkaSrc::Pll2R,
             div: BclkaDiv::Div2,
         };
-        assert_eq!(BclkaState::of(b), BclkaState { sel: 0b1010, div: 0b0001, ebckasel: true });
+        assert_eq!(
+            BclkaState::of(b),
+            BclkaState {
+                sel: 0b1010,
+                div: 0b0001,
+                ebckasel: true
+            }
+        );
         let codes = [
             (BclkaDiv::Div1, 0b0000),
             (BclkaDiv::Div2, 0b0001),
@@ -243,13 +250,32 @@ mod tests {
     fn bclka_parks_on_moco_before_the_oscillators() {
         // 9.2.62: BCLKA's source may only stop when it's MOCO. apply() may stop or reprogram any
         // PLL, so BCLKA on one moves to MOCO first (the reset state: MOCO /1, SDCLK from BCLK).
-        assert_eq!(BCLKA_RESET, BclkaState { sel: 0b0001, div: 0, ebckasel: false });
+        assert_eq!(
+            BCLKA_RESET,
+            BclkaState {
+                sel: 0b0001,
+                div: 0,
+                ebckasel: false
+            }
+        );
         assert_eq!(bclka_park(PLL2Q_4), Some(BCLKA_RESET));
         for sel in [0b0101, 0b0110, 0b0111, 0b1000, 0b1001, 0b1010] {
-            assert_eq!(bclka_park(BclkaState { sel, div: 0, ebckasel: false }), Some(BCLKA_RESET), "{sel:#b}");
+            assert_eq!(
+                bclka_park(BclkaState {
+                    sel,
+                    div: 0,
+                    ebckasel: false
+                }),
+                Some(BCLKA_RESET),
+                "{sel:#b}"
+            );
         }
         assert_eq!(bclka_park(BCLKA_RESET), None);
-        let moco_div2 = BclkaState { sel: 0b0001, div: 0b0001, ebckasel: true };
+        let moco_div2 = BclkaState {
+            sel: 0b0001,
+            div: 0b0001,
+            ebckasel: true,
+        };
         assert_eq!(bclka_park(moco_div2), None);
     }
 
@@ -264,8 +290,18 @@ mod tests {
         // No BCLKA wanted: SDCLK back on BCLK (else sdclk() would report BCLK for a clock that
         // isn't), the source and division left as they are.
         assert_eq!(bclka_target(None, BCLKA_RESET), BCLKA_RESET);
-        let left = BclkaState { sel: 0b0001, div: 0b0001, ebckasel: true };
-        assert_eq!(bclka_target(None, left), BclkaState { ebckasel: false, ..left });
+        let left = BclkaState {
+            sel: 0b0001,
+            div: 0b0001,
+            ebckasel: true,
+        };
+        assert_eq!(
+            bclka_target(None, left),
+            BclkaState {
+                ebckasel: false,
+                ..left
+            }
+        );
     }
 
     // The values today's raw constant expressions produced (run once, written in as literals): the

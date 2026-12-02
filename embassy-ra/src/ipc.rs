@@ -18,7 +18,7 @@ use core::marker::PhantomData;
 use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use core::task::Poll;
 
-use embassy_hal_internal::drop::OnDrop;
+use core::mem::DropGuard;
 use embassy_sync::waitqueue::AtomicWaker;
 
 use crate::cpu::Core;
@@ -176,7 +176,7 @@ impl<'d> Ipc<'d> {
         if WAITING.fetch_or(bit, Ordering::AcqRel) & bit != 0 {
             panic!("embassy-ra: two tasks waiting for IPC signal {}", n);
         }
-        let _waiting = OnDrop::new(|| {
+        let _waiting = DropGuard::new((), |()| {
             WAITING.fetch_and(!bit, Ordering::AcqRel);
         });
         let me = self.me;

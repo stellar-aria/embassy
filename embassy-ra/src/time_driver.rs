@@ -16,8 +16,7 @@ use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicU32, Ordering, compiler_fence};
 
 use critical_section::CriticalSection;
-use embassy_sync::blocking_mutex::Mutex;
-use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use critical_section::Mutex;
 use embassy_time_driver::Driver;
 use embassy_time_queue_utils::Queue;
 
@@ -93,13 +92,13 @@ struct AlarmState {
 
 pub(crate) struct GptDriver {
     period: AtomicU32,
-    alarm: Mutex<CriticalSectionRawMutex, AlarmState>,
-    queue: Mutex<CriticalSectionRawMutex, RefCell<Queue>>,
+    alarm: Mutex<AlarmState>,
+    queue: Mutex<RefCell<Queue>>,
 }
 
 embassy_time_driver::time_driver_impl!(static DRIVER: GptDriver = GptDriver {
     period: AtomicU32::new(0),
-    alarm: Mutex::const_new(CriticalSectionRawMutex::new(), AlarmState { timestamp: Cell::new(u64::MAX) }),
+    alarm: Mutex::new(AlarmState { timestamp: Cell::new(u64::MAX) }),
     queue: Mutex::new(RefCell::new(Queue::new())),
 });
 

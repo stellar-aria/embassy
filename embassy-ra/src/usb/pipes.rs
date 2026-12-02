@@ -1,7 +1,7 @@
 //! Pipe allocation and register-write rules shared by USBFS and USBHS (36.3.4, 37.3.7).
 #![cfg_attr(not(target_os = "none"), allow(dead_code))]
 
-use embassy_usb_driver::{EndpointAllocError, EndpointType};
+use embassy_usb_driver::{EndpointAllocError, EndpointInterval, EndpointType};
 
 /// The bus speed: what the controller is allowed to run at, or what it negotiated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,8 +46,34 @@ pub struct PipePlan {
     pub dblb: bool,
     pub bufnmb: u8,
     pub bufsize: u8,
-    /// PIPEPERI.IITV (isochronous pipes; 0 otherwise).
+    /// The endpoint's polling period.
+    pub interval: EndpointInterval,
+    /// PIPEPERI.IITV (isochronous pipes; 0 otherwise), for the bus speed the plan is at.
     pub iitv: u8,
+}
+
+impl PipePlan {
+    /// The plan with IITV for `speed` (36.2.34 counts frames at full speed, microframes at high
+    /// speed), as negotiated at a bus reset.
+    pub(crate) fn at_speed(self, speed: Speed) -> Self {
+        Self {
+            iitv: if self.ep_type == EndpointType::Isochronous {
+                iitv_at(self.interval, speed)
+            } else {
+                0
+            },
+            ..self
+        }
+    }
+}
+
+/// PIPEPERI.IITV for an isochronous `interval` on a bus at `speed`.
+pub(crate) const fn iitv_at(interval: EndpointInterval, speed: Speed) -> u8 {
+    let s = match speed {
+        Speed::Full => embassy_usb_driver::Speed::Full,
+        Speed::High => embassy_usb_driver::Speed::High,
+    };
+    iitv(interval.b_interval(s, EndpointType::Isochronous))
 }
 
 /// PIPEPERI.IITV for an isochronous endpoint's `bInterval` (every 2^(b−1) (micro)frames; IITV n
@@ -113,7 +139,7 @@ impl Allocator {
         dir_in: bool,
         epnum: Option<u8>,
         mps: u16,
-        interval: u8,
+        interval: EndpointInterval,
         cap: Speed,
     ) -> Result<PipePlan, EndpointAllocError> {
         if !valid_mps(ep_type, mps, cap, self.hs_hw) {
@@ -164,12 +190,10 @@ impl Allocator {
             dblb,
             bufnmb,
             bufsize,
-            iitv: if ep_type == EndpointType::Isochronous {
-                iitv(interval)
-            } else {
-                0
-            },
-        })
+            interval,
+            iitv: 0,
+        }
+        .at_speed(cap))
     }
 }
 
@@ -181,7 +205,15 @@ mod tests {
     use super::*;
 
     fn alloc(a: &mut Allocator, t: EndpointType, dir_in: bool, mps: u16, cap: Speed) -> Result<PipePlan, ()> {
-        a.alloc(t, dir_in, None, mps, 1, cap).map_err(|_| ())
+        a.alloc(
+            t,
+            dir_in,
+            None,
+            mps,
+            embassy_usb_driver::EndpointInterval::from_ms(1),
+            cap,
+        )
+        .map_err(|_| ())
     }
 
     #[test]
@@ -191,6 +223,26 @@ mod tests {
         assert!(valid_mps(EndpointType::Bulk, 512, Speed::High, true));
         assert!(valid_mps(EndpointType::Bulk, 64, Speed::Full, true));
         assert!(!valid_mps(EndpointType::Bulk, 512, Speed::Full, true));
+    }
+
+    #[test]
+    fn iitv_follows_the_bus_speed() {
+        use embassy_usb_driver::EndpointInterval;
+        // Every 4 ms: bInterval 3 at full speed (2^2 frames), 6 at high speed (2^5 microframes):
+        // IITV 2 and 5 (36.2.34 counts in the bus's own frames).
+        let every_4ms = EndpointInterval::from_ms(4);
+        assert_eq!(iitv_at(every_4ms, Speed::Full), 2);
+        assert_eq!(iitv_at(every_4ms, Speed::High), 5);
+        // Every microframe at high speed, every frame at full speed.
+        assert_eq!(iitv_at(EndpointInterval::from_microframes(1), Speed::High), 0);
+        assert_eq!(iitv_at(EndpointInterval::from_microframes(1), Speed::Full), 0);
+        // A pipe's plan carries the interval; the allocation's IITV is at the controller's limit.
+        let mut a = Allocator::new(true);
+        let p = a
+            .alloc(EndpointType::Isochronous, true, None, 512, every_4ms, Speed::High)
+            .unwrap();
+        assert_eq!((p.interval, p.iitv), (every_4ms, 5));
+        assert_eq!(p.at_speed(Speed::Full).iitv, 2);
     }
 
     #[test]
@@ -277,11 +329,28 @@ mod tests {
         let i2 = alloc(&mut a, EndpointType::Interrupt, true, 8, Speed::Full).unwrap();
         assert_eq!(i2.epnum, 2);
         // A requested address in use is refused.
-        assert!(a.alloc(EndpointType::Bulk, true, Some(1), 64, 0, Speed::Full).is_err());
+        assert!(
+            a.alloc(
+                EndpointType::Bulk,
+                true,
+                Some(1),
+                64,
+                embassy_usb_driver::EndpointInterval::NONE,
+                Speed::Full
+            )
+            .is_err()
+        );
         assert_eq!(
-            a.alloc(EndpointType::Bulk, true, Some(5), 64, 0, Speed::Full)
-                .unwrap()
-                .epnum,
+            a.alloc(
+                EndpointType::Bulk,
+                true,
+                Some(5),
+                64,
+                embassy_usb_driver::EndpointInterval::NONE,
+                Speed::Full
+            )
+            .unwrap()
+            .epnum,
             5
         );
     }

@@ -10,5 +10,4 @@ publish = false
 [dependencies]
 nusb = "0.2.9"
 anyhow = "1"
-futures-lite = "2"
 libc = "0.2"

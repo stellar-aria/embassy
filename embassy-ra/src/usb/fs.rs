@@ -28,6 +28,10 @@ impl sealed::Instance for USBFS {
         &STATE
     }
 
+    fn speed() -> Speed {
+        Speed::Full
+    }
+
     fn start(_cap: Speed) {
         // 36.3.1: USBCLK, module stop off, SCKE = 1 (read back); then device mode, no pull-down,
         // USBE.

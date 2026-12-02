@@ -14,8 +14,8 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use core::task::Poll;
 
+use core::mem::DropGuard;
 use embassy_hal_internal::Peri;
-use embassy_hal_internal::drop::OnDrop;
 use embassy_sync::waitqueue::AtomicWaker;
 
 use crate::cpu::Core;
@@ -159,7 +159,7 @@ impl<'d> Dtc<'d> {
             cortex_m::peripheral::NVIC::unpend(slot);
             VECTORS.0[n].store(0, Ordering::Relaxed);
         };
-        let guard = OnDrop::new(detach);
+        let guard = DropGuard::new((), |()| detach());
         // A stale IR or pend from the slot's last use is cleared before the event is routed.
         icu::clear(slot);
         cortex_m::peripheral::NVIC::unpend(slot);
@@ -176,7 +176,7 @@ impl<'d> Dtc<'d> {
             }
         })
         .await;
-        guard.defuse();
+        DropGuard::dismiss(guard);
         detach();
         // The DTC wrote the transfer information back (MRA.WBDIS = 0).
         dcache_invalidate_after(info_ptr as usize, core::mem::size_of::<TransferInfo>());

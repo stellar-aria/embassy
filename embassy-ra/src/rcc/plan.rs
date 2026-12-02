@@ -853,7 +853,6 @@ mod tests {
         assert_eq!(plan(&c), Err(ConfigError::BadRatio { a: "iclk", b: "bclka" }));
     }
 
-
     #[test]
     fn pll_1ghz_from_24mhz() {
         let c = plan(&Config::pll_1ghz(Hertz::mhz(24))).unwrap();

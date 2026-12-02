@@ -152,13 +152,25 @@ pub(crate) fn init_steps(bus: BusWidth) -> &'static [Step] {
 /// area is lost (15.3.11).
 pub(crate) const ENTER_SELF_REFRESH: &[Step] = {
     use Step::*;
-    &[CleanInvalidateCache, AccessOff, WaitAccessOff, CheckStatus, SelfRefreshOn]
+    &[
+        CleanInvalidateCache,
+        AccessOff,
+        WaitAccessOff,
+        CheckStatus,
+        SelfRefreshOn,
+    ]
 };
 
 /// Self-refresh recovery (Fig 15.49), then the lines the M85 may have fetched meanwhile dropped.
 pub(crate) const EXIT_SELF_REFRESH: &[Step] = {
     use Step::*;
-    &[CheckStatus, SelfRefreshOff, WaitSelfRefreshExit, AccessOn, CleanInvalidateCache]
+    &[
+        CheckStatus,
+        SelfRefreshOff,
+        WaitSelfRefreshExit,
+        AccessOn,
+        CleanInvalidateCache,
+    ]
 };
 
 /// Access, self-refresh, refresh and SDCLK off (Table 15.31's order), dirty lines written back
@@ -274,7 +286,9 @@ impl<'d, F: FnOnce() -> HeldPins<'d>> Controller<'d, F> {
     }
 
     fn regs(&self) -> &config::Registers {
-        self.regs.as_ref().expect("embassy-ra: SDRAM setting step without register values")
+        self.regs
+            .as_ref()
+            .expect("embassy-ra: SDRAM setting step without register values")
     }
 }
 
@@ -417,7 +431,8 @@ impl<'d> Sdram<'d> {
         // can't be initialized again.
         let regs = config::registers(&config, crate::rcc::sdclk())?;
         let r = pac::BUS;
-        if programmed_since_reset(r.sdir().read().0, r.sdmod().read().0) { // raw-reg: compared whole against the reset values
+        if programmed_since_reset(r.sdir().read().0, r.sdmod().read().0) {
+            // raw-reg: compared whole against the reset values
             return Err(Error::AlreadyInitialized);
         }
         crate::claim::claim_or_panic(crate::claim::Resource::Peripheral(crate::peripheral_index::SDRAM));
@@ -528,7 +543,11 @@ mod tests {
     impl Hw for Fake {
         fn step(&mut self, s: Step) -> Result<(), Error> {
             self.log.push(s);
-            if self.fail.contains(&s) { Err(Error::Timeout("fake")) } else { Ok(()) }
+            if self.fail.contains(&s) {
+                Err(Error::Timeout("fake"))
+            } else {
+                Ok(())
+            }
         }
     }
 
@@ -594,11 +613,23 @@ mod tests {
         use Step::*;
         assert_eq!(
             ENTER_SELF_REFRESH,
-            &[CleanInvalidateCache, AccessOff, WaitAccessOff, CheckStatus, SelfRefreshOn]
+            &[
+                CleanInvalidateCache,
+                AccessOff,
+                WaitAccessOff,
+                CheckStatus,
+                SelfRefreshOn
+            ]
         );
         assert_eq!(
             EXIT_SELF_REFRESH,
-            &[CheckStatus, SelfRefreshOff, WaitSelfRefreshExit, AccessOn, CleanInvalidateCache]
+            &[
+                CheckStatus,
+                SelfRefreshOff,
+                WaitSelfRefreshExit,
+                AccessOn,
+                CleanInvalidateCache
+            ]
         );
         assert_eq!(
             SHUT_DOWN,

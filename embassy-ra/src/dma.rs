@@ -20,7 +20,7 @@ use core::ops::Range;
 use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use core::task::Poll;
 
-use embassy_hal_internal::drop::OnDrop;
+use core::mem::DropGuard;
 use embassy_hal_internal::{Peri, PeripheralType};
 use embassy_sync::waitqueue::AtomicWaker;
 
@@ -670,7 +670,7 @@ impl<'d> Dma<'d> {
         }
         cortex_m::asm::dsb();
 
-        let guard = OnDrop::new(|| {
+        let guard = DropGuard::new((), |()| {
             stop(n);
             after();
         });
@@ -692,7 +692,7 @@ impl<'d> Dma<'d> {
             }
         })
         .await;
-        guard.defuse();
+        DropGuard::dismiss(guard);
         stop(n);
         after();
     }

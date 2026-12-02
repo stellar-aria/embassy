@@ -9,7 +9,7 @@ mod fs;
 mod hs;
 pub(crate) mod pipes;
 
-pub use driver::{Bus, ControlPipe, Driver, Endpoint, In, InterruptHandler, Out};
+pub use driver::{Bus, Driver, Endpoint, InterruptHandler};
 pub use hs::{HsConfig, hs_speed};
 pub use pipes::Speed;
 
@@ -54,6 +54,8 @@ pub(crate) mod sealed {
         fn start(cap: Speed);
         /// Controller and clock off, module stopped.
         fn stop();
+        /// The bus speed negotiated at the last reset.
+        fn speed() -> Speed;
         /// Turn the D+ pull-up on (connect).
         fn attach();
         /// Read `buf.len()` bytes of the selected FIFO (the packet's length).

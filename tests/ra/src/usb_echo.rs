@@ -35,7 +35,7 @@ use embassy_usb::descriptor::{SynchronizationType, UsageType};
 use embassy_usb::driver::{
     Direction as UsbDirection, Driver, Endpoint, EndpointAddress, EndpointError, EndpointIn, EndpointOut,
 };
-use embassy_usb::{Builder, Config, Handler};
+use embassy_usb::{Builder, Config, EndpointOptions, Handler, UsbDeviceSpeed};
 
 static EXPECT: AtomicU32 = AtomicU32::new(0);
 static DISABLED_READ: AtomicBool = AtomicBool::new(false);
@@ -179,6 +179,12 @@ pub async fn run<D: Driver<'static>>(driver: D, opts: Options) {
     config.product = Some(product);
     config.serial_number = Some("0001");
     config.max_packet_size_0 = ep0_mps;
+    // 512-byte bulk is high speed's; full speed's is 64 (the endpoints take the speed's size).
+    config.max_speed = if bulk_mps > 64 {
+        UsbDeviceSpeed::High
+    } else {
+        UsbDeviceSpeed::Full
+    };
     // Safety: one run per firmware, the only user of BUFFERS.
     let b = unsafe { &mut *core::ptr::addr_of_mut!(BUFFERS) };
     let mut builder = Builder::new(
@@ -193,8 +199,8 @@ pub async fn run<D: Driver<'static>>(driver: D, opts: Options) {
     let mut function = builder.function(0xFF, 0, 0);
     let mut interface = function.interface();
     let mut alt = interface.alt_setting(0xFF, 0, 0, None);
-    let mut ep_out = alt.endpoint_bulk_out(None, bulk_mps);
-    let mut ep_in = alt.endpoint_bulk_in(None, bulk_mps);
+    let mut ep_out = alt.endpoint_bulk_out(None, EndpointOptions::new());
+    let mut ep_in = alt.endpoint_bulk_in(None, EndpointOptions::new());
     let mut ep_int = alt.endpoint_interrupt_in(None, int_mps, 1);
     let mut iso_if = function.interface();
     iso_if.alt_setting(0xFF, 0, 0, None);
@@ -206,6 +212,7 @@ pub async fn run<D: Driver<'static>>(driver: D, opts: Options) {
         SynchronizationType::Asynchronous,
         UsageType::DataEndpoint,
         &[],
+        EndpointOptions::new(),
     );
     let mut iso_out = iso_alt.endpoint_isochronous_out(
         Some(EndpointAddress::from_parts(3, UsbDirection::Out)),
@@ -214,6 +221,7 @@ pub async fn run<D: Driver<'static>>(driver: D, opts: Options) {
         SynchronizationType::Asynchronous,
         UsageType::DataEndpoint,
         &[],
+        EndpointOptions::new(),
     );
     drop(function);
     let mut usb = builder.build();
@@ -241,7 +249,7 @@ pub async fn run<D: Driver<'static>>(driver: D, opts: Options) {
         let buf = unsafe { &mut *core::ptr::addr_of_mut!(ECHO) };
         loop {
             ep_out.wait_enabled().await;
-            let mut got = match ep_out.read(&mut buf[..mps]).await {
+            let mut got = match ep_out.read_transfer(&mut buf[..mps]).await {
                 Ok(n) => n,
                 Err(EndpointError::Disabled) => {
                     defmt::info!("usb test device: echo read ended Disabled");
@@ -253,19 +261,14 @@ pub async fn run<D: Driver<'static>>(driver: D, opts: Options) {
             let want = (EXPECT.load(Ordering::Relaxed) as usize).min(buf.len());
             while got < want {
                 let end = (got + mps).min(buf.len());
-                match ep_out.read(&mut buf[got..end]).await {
+                match ep_out.read_transfer(&mut buf[got..end]).await {
                     Ok(n) => got += n,
                     Err(_) => break,
                 }
             }
-            for chunk in buf[..got].chunks(mps) {
-                if ep_in.write(chunk).await.is_err() {
-                    break;
-                }
-            }
-            if got % mps == 0 {
-                let _ = ep_in.write(&[]).await;
-            }
+            // One transfer: the driver splits it into packets and ends a multiple of the packet
+            // size (or nothing) with a ZLP.
+            let _ = ep_in.write_transfer(&buf[..got], true).await;
         }
     };
     let counter = async {
@@ -274,7 +277,7 @@ pub async fn run<D: Driver<'static>>(driver: D, opts: Options) {
             ep_int.wait_enabled().await;
             Timer::after_millis(10).await;
             if ep_int
-                .write(&n.to_le_bytes()[..(int_mps as usize).min(4)])
+                .write_transfer(&n.to_le_bytes()[..(int_mps as usize).min(4)], false)
                 .await
                 .is_ok()
             {
@@ -296,7 +299,7 @@ pub async fn run<D: Driver<'static>>(driver: D, opts: Options) {
             loop {
                 iso_in.wait_enabled().await;
                 fill_iso(&mut inb[..n], seq);
-                if iso_in.write(&inb[..n]).await.is_ok() {
+                if iso_in.write_transfer(&inb[..n], false).await.is_ok() {
                     seq = seq.wrapping_add(1);
                 }
             }
@@ -304,7 +307,7 @@ pub async fn run<D: Driver<'static>>(driver: D, opts: Options) {
         let rx = async {
             loop {
                 iso_out.wait_enabled().await;
-                if let Ok(got) = iso_out.read(&mut outb[..n]).await {
+                if let Ok(got) = iso_out.read_transfer(&mut outb[..n]).await {
                     let ok = got >= 4 && {
                         let seq = u32::from_le_bytes([outb[0], outb[1], outb[2], outb[3]]);
                         outb[4..got]

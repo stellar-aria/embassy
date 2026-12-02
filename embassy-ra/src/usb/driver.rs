@@ -15,7 +15,8 @@ use core::task::Poll;
 use embassy_hal_internal::Peri;
 use embassy_sync::waitqueue::AtomicWaker;
 use embassy_usb_driver::{
-    Direction, EndpointAddress, EndpointAllocError, EndpointError, EndpointInfo, EndpointType, Event, Unsupported,
+    Direction, EndpointAddress, EndpointAllocError, EndpointConfig, EndpointDisabledError, EndpointError, EndpointInfo,
+    EndpointType, Event, Unsupported,
 };
 
 use super::pipes::{Allocator, Pid, PipePlan, Speed, pid_writes, valid_ep0_mps};
@@ -428,7 +429,7 @@ impl<T: Instance, I: Interrupt> Handler<I> for InterruptHandler<T> {
 }
 
 /// Latch INTSTS0's events into `s` and wake whoever waits for them; returns the events to clear.
-/// VALID is latched but left set: `ControlPipe::setup` clears it once it has read the request,
+/// VALID is latched but left set: `Bus::poll` clears it once it has read the request,
 /// so until then the hardware refuses DCP PID = BUF (36.2.30 PID note) and a stage still running
 /// for an abandoned request can't send.
 fn latch(s: &State, sts0: &Sts0) -> u16 {
@@ -448,12 +449,10 @@ fn latch(s: &State, sts0: &Sts0) -> u16 {
             s.ctsq.store(sts0.ctsq, Ordering::Release);
         }
         s.events.fetch_or(latched, Ordering::AcqRel);
-        if ev & (EV_VBINT | EV_RESM | EV_DVST) != 0 {
-            s.bus_waker.wake();
-        }
-        if ev & (EV_CTRT | EV_VALID) != 0 {
-            s.ep0_waker.wake();
-        }
+        // Both wakers for any event: `Bus::poll` reports SETUPs too, and a control stage in
+        // progress returns at once on a bus event (the stack doesn't poll meanwhile).
+        s.bus_waker.wake();
+        s.ep0_waker.wake();
     }
     ev & !EV_VALID
 }
@@ -529,114 +528,87 @@ impl<'d, T: Instance> Driver<'d, T> {
         }
     }
 
-    fn alloc(
-        &mut self,
-        ep_type: EndpointType,
-        dir: Direction,
-        ep_addr: Option<EndpointAddress>,
-        mps: u16,
-        interval_ms: u8,
-    ) -> Result<(PipePlan, EndpointInfo), EndpointAllocError> {
-        let dir_in = dir == Direction::In;
+    fn alloc(&mut self, dir: Direction, config: &EndpointConfig) -> Result<Endpoint<'d, T>, EndpointAllocError> {
+        // No high-bandwidth (several transactions per microframe) pipes.
+        if config.additional_transactions != 0 {
+            return Err(EndpointAllocError);
+        }
         let plan = self.alloc.alloc(
-            ep_type,
-            dir_in,
-            ep_addr.map(|a| a.index() as u8),
-            mps,
-            interval_ms,
+            config.ep_type,
+            dir == Direction::In,
+            config.addr.map(|a| a.index() as u8),
+            config.max_packet_size,
+            config.interval,
             self.cap,
         )?;
         self.plans[plan.pipe as usize] = Some(plan);
-        let info = EndpointInfo {
-            addr: EndpointAddress::from_parts(plan.epnum as usize, dir),
-            ep_type,
-            max_packet_size: mps,
-            interval_ms,
-        };
-        Ok((plan, info))
+        let info = EndpointInfo::new(
+            EndpointAddress::from_parts(plan.epnum as usize, dir),
+            config.ep_type,
+            config.max_packet_size,
+            config.interval,
+        );
+        Ok(Endpoint {
+            plan,
+            info,
+            _p: PhantomData,
+        })
     }
 }
 
-/// An endpoint of controller `T` in direction `D`.
-pub struct Endpoint<'d, T: Instance, D> {
+/// An endpoint of controller `T` (either direction: `info().addr` says which).
+pub struct Endpoint<'d, T: Instance> {
     plan: PipePlan,
     info: EndpointInfo,
-    _p: PhantomData<(&'d T, D)>,
+    _p: PhantomData<&'d T>,
 }
 
-/// Marker types for [`Endpoint`].
-pub enum In {}
-pub enum Out {}
-
 impl<'d, T: Instance> embassy_usb_driver::Driver<'d> for Driver<'d, T> {
-    type EndpointOut = Endpoint<'d, T, Out>;
-    type EndpointIn = Endpoint<'d, T, In>;
-    type ControlPipe = ControlPipe<'d, T>;
+    type EndpointOut = Endpoint<'d, T>;
+    type EndpointIn = Endpoint<'d, T>;
     type Bus = Bus<'d, T>;
 
-    fn alloc_endpoint_out(
-        &mut self,
-        ep_type: EndpointType,
-        ep_addr: Option<EndpointAddress>,
-        max_packet_size: u16,
-        interval_ms: u8,
-    ) -> Result<Self::EndpointOut, EndpointAllocError> {
-        let (plan, info) = self.alloc(ep_type, Direction::Out, ep_addr, max_packet_size, interval_ms)?;
-        Ok(Endpoint {
-            plan,
-            info,
-            _p: PhantomData,
-        })
+    fn alloc_endpoint_out(&mut self, config: &EndpointConfig) -> Result<Self::EndpointOut, EndpointAllocError> {
+        self.alloc(Direction::Out, config)
     }
 
-    fn alloc_endpoint_in(
-        &mut self,
-        ep_type: EndpointType,
-        ep_addr: Option<EndpointAddress>,
-        max_packet_size: u16,
-        interval_ms: u8,
-    ) -> Result<Self::EndpointIn, EndpointAllocError> {
-        let (plan, info) = self.alloc(ep_type, Direction::In, ep_addr, max_packet_size, interval_ms)?;
-        Ok(Endpoint {
-            plan,
-            info,
-            _p: PhantomData,
-        })
+    fn alloc_endpoint_in(&mut self, config: &EndpointConfig) -> Result<Self::EndpointIn, EndpointAllocError> {
+        self.alloc(Direction::In, config)
     }
 
-    fn start(self, control_max_packet_size: u16) -> (Self::Bus, Self::ControlPipe) {
+    fn start(self, control_max_packet_size: u16) -> Self::Bus {
         assert!(
             valid_ep0_mps(control_max_packet_size),
             "embassy-ra: USB endpoint 0 packet size must be 8, 16, 32 or 64"
         );
         T::state().ep0_mps.store(control_max_packet_size, Ordering::Relaxed);
-        (
-            Bus {
-                plans: self.plans,
-                cap: self.cap,
-                vbus: self.vbus,
-                _pins: self.pins,
-                power_reported: false,
-                _p: PhantomData,
-            },
-            ControlPipe {
-                mps: control_max_packet_size,
-                nodata_in: None,
-                _p: PhantomData,
-            },
-        )
+        Bus {
+            plans: self.plans,
+            cap: self.cap,
+            vbus: self.vbus,
+            _pins: self.pins,
+            power_reported: false,
+            mps: control_max_packet_size,
+            _p: PhantomData,
+        }
     }
 }
 
-/// The bus side of the driver.
+/// The bus side of the driver, the control pipe (the DCP, 36.3.9) included.
 pub struct Bus<'d, T: Instance> {
     plans: [Option<PipePlan>; 10],
     cap: Speed,
     vbus: Option<PeripheralPin<'d>>,
     _pins: Option<[PeripheralPin<'d>; 2]>,
     power_reported: bool,
+    /// Endpoint 0's packet size.
+    mps: u16,
     _p: PhantomData<&'d T>,
 }
+
+// CTSQ stages (36.2.16): 001 read data, 010 read status, 011 write data, 100 write status,
+// 101 no-data status, 110 sequence error, 000 idle / end.
+const CTSQ_NODATA: u8 = 0b101;
 
 impl<'d, T: Instance> Bus<'d, T> {
     fn pipe_of(&self, ep: EndpointAddress) -> Option<PipePlan> {
@@ -670,6 +642,69 @@ impl<'d, T: Instance> Bus<'d, T> {
                 return a;
             }
         }
+    }
+
+    /// Whether the control request in progress can no longer complete: the bus is down, or a
+    /// reset, suspend, VBUS change or new SETUP is waiting for `poll` (left for it to report).
+    fn control_aborted(&self) -> bool {
+        let s = T::state();
+        let vbus = if self.vbus.is_some() { EV_VBINT } else { 0 };
+        !s.running.load(Ordering::Acquire)
+            || s.events.load(Ordering::Acquire) & (EV_VALID | EV_RESET | EV_SUSPEND | vbus) != 0
+    }
+
+    /// Wait for one of the DCP's buffer events (`bemp` for IN, else BRDY), or the request's
+    /// abort.
+    async fn wait_dcp(&self, bemp: bool) -> Result<(), EndpointDisabledError> {
+        let s = T::state();
+        poll_fn(|cx| {
+            s.ep0_waker.register(cx.waker());
+            if self.control_aborted() {
+                return Poll::Ready(Err(EndpointDisabledError));
+            }
+            let flags = if bemp { &s.bemp } else { &s.brdy };
+            if flags.fetch_and(!1, Ordering::AcqRel) & 1 != 0 {
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Pending
+            }
+        })
+        .await
+    }
+
+    /// Send one packet of the DCP's IN data stage and wait until the host has it.
+    async fn dcp_in_packet(&self, data: &[u8]) -> Result<(), EndpointDisabledError> {
+        write_packet::<T>(0, true, data, self.mps as usize);
+        set_pid::<T>(0, Pid::Buf);
+        self.wait_dcp(true).await
+    }
+
+    /// Finish the status stage: PID = BUF with CCPL = 1 (36.3.9.2).
+    fn complete(&self) {
+        set_pid::<T>(0, Pid::Buf);
+        T::set_ccpl();
+    }
+
+    /// The SETUP waiting, if any: the request (36.2.24–27), read from the registers, not the FIFO;
+    /// then VALID cleared (which lets PID = BUF be set again) and whatever an abandoned stage left
+    /// in the DCP's buffer dropped (BCLR, allowed at PID = NAK, which the SETUP set: 36.3.9.2(1)).
+    fn take_setup(&self) -> Option<[u8; 8]> {
+        let s = T::state();
+        if s.events.load(Ordering::Acquire) & EV_VALID == 0 {
+            return None;
+        }
+        let req = cortex_m::interrupt::free(|_| {
+            let req = T::request();
+            T::clear_sts0(EV_VALID);
+            s.take(EV_VALID);
+            req
+        });
+        select_checked::<T>(0, true);
+        T::fifo_bclr();
+        s.brdy.fetch_and(!1, Ordering::AcqRel);
+        s.bemp.fetch_and(!1, Ordering::AcqRel);
+        trace!("usb: setup {:x}, ctsq {}", req, s.ctsq.load(Ordering::Relaxed));
+        Some(req)
     }
 }
 
@@ -722,20 +757,86 @@ impl<'d, T: Instance> embassy_usb_driver::Bus for Bus<'d, T> {
                         for w in &s.pipe_wakers {
                             w.wake();
                         }
-                        // DCPMAXP back to the stack's endpoint-0 size.
+                        // DCPMAXP back to the stack's endpoint-0 size; isochronous intervals in
+                        // the negotiated speed's (micro)frames.
                         T::set_dcp_mps(s.ep0_mps.load(Ordering::Relaxed));
-                        return Poll::Ready(Event::Reset);
+                        let speed = T::speed();
+                        for p in self.plans.iter_mut().flatten() {
+                            *p = p.at_speed(speed);
+                        }
+                        return Poll::Ready(Event::Reset(match speed {
+                            Speed::Full => embassy_usb_driver::Speed::Full,
+                            Speed::High => embassy_usb_driver::Speed::High,
+                        }));
                     }
                     BusChange::Suspend => return Poll::Ready(Event::Suspend),
                     BusChange::Resume => return Poll::Ready(Event::Resume),
                 }
             }
-            Poll::Pending
+            match self.take_setup() {
+                Some(req) => Poll::Ready(Event::Setup(req)),
+                None => Poll::Pending,
+            }
         })
         .await
     }
 
-    fn endpoint_set_enabled(&mut self, ep: EndpointAddress, enabled: bool) {
+    fn control_max_packet_size(&self) -> usize {
+        self.mps as usize
+    }
+
+    async fn control_data_out(&mut self, buf: &mut [u8]) -> Result<usize, EndpointError> {
+        let mps = self.mps as usize;
+        // Receive direction (read back, 36.2.6), then let the host send.
+        select_checked::<T>(0, false);
+        set_pid::<T>(0, Pid::Buf);
+        let mut got = 0;
+        loop {
+            self.wait_dcp(false).await.map_err(|_| EndpointError::Disabled)?;
+            let n = read_packet::<T>(0, &mut buf[got..])?;
+            got += n;
+            if n < mps || got == buf.len() {
+                return Ok(got);
+            }
+        }
+    }
+
+    async fn control_data_in(&mut self, data: &[u8], needs_zlp: bool) -> Result<(), EndpointDisabledError> {
+        let mps = self.mps as usize;
+        if data.is_empty() && T::state().ctsq.load(Ordering::Acquire) == CTSQ_NODATA {
+            // No data stage (wLength 0): just the status stage.
+            self.complete();
+            return Ok(());
+        }
+        for chunk in data.chunks(mps) {
+            self.dcp_in_packet(chunk).await?;
+        }
+        // An empty response to a request with a data stage is one empty packet.
+        if data.is_empty() || (needs_zlp && data.len() % mps == 0) {
+            self.dcp_in_packet(&[]).await?;
+        }
+        // The host's status stage (a zero-length OUT) is ACKed once CCPL is set.
+        self.complete();
+        Ok(())
+    }
+
+    async fn control_accept(&mut self) {
+        if !self.control_aborted() {
+            self.complete();
+        }
+    }
+
+    async fn control_reject(&mut self) {
+        set_pid::<T>(0, Pid::Stall);
+    }
+
+    async fn control_accept_set_address(&mut self, addr: u8) {
+        // SET_ADDRESS is answered by the hardware (36.3.9.2(4)), which still raises VALID, so the
+        // stack sees the request (checked on the EK-RA8M2); USBADDR holds the result.
+        let _ = (addr, T::usbaddr());
+    }
+
+    async fn endpoint_set_enabled(&mut self, ep: EndpointAddress, enabled: bool) {
         let Some(plan) = self.pipe_of(ep) else { return };
         let s = T::state();
         let n = plan.pipe;
@@ -751,33 +852,28 @@ impl<'d, T: Instance> embassy_usb_driver::Bus for Bus<'d, T> {
         s.pipe_wakers[n as usize].wake();
     }
 
-    fn endpoint_set_stalled(&mut self, ep: EndpointAddress, stalled: bool) {
+    fn endpoint_is_enabled(&mut self, ep: EndpointAddress) -> bool {
+        if ep.index() == 0 {
+            return true;
+        }
+        self.pipe_of(ep).is_some_and(|p| pipe_enabled::<T>(p.pipe))
+    }
+
+    async fn endpoint_set_stalled(&mut self, ep: EndpointAddress, stalled: bool) {
         if ep.index() == 0 {
             set_pid::<T>(0, if stalled { Pid::Stall } else { Pid::Nak });
             return;
         }
-        let Some(plan) = self.pipe_of(ep) else { return };
-        let n = plan.pipe;
-        if stalled {
-            set_pid::<T>(n, Pid::Stall);
-        } else {
-            // ClearFeature(ENDPOINT_HALT): back to NAK, DATA0 (SQCLR), then running again
-            // (36.3.4.7).
-            set_pid::<T>(n, Pid::Nak);
-            T::sqclr(n);
-            if T::state().enabled.load(Ordering::Acquire) & (1 << n) != 0 {
-                set_pid::<T>(n, Pid::Buf);
-            }
+        if let Some(plan) = self.pipe_of(ep) {
+            set_stall::<T>(&plan, stalled);
         }
-        T::state().pipe_wakers[n as usize].wake();
     }
 
     fn endpoint_is_stalled(&mut self, ep: EndpointAddress) -> bool {
-        let n = match self.pipe_of(ep) {
-            Some(p) if ep.index() != 0 => p.pipe,
-            _ => 0,
-        };
-        T::ctr(n).pid & 0b10 != 0
+        match self.pipe_of(ep) {
+            Some(p) if ep.index() != 0 => is_stalled::<T>(&p),
+            _ => T::ctr(0).pid & 0b10 != 0,
+        }
     }
 
     async fn remote_wakeup(&mut self) -> Result<(), Unsupported> {
@@ -787,6 +883,33 @@ impl<'d, T: Instance> embassy_usb_driver::Bus for Bus<'d, T> {
         T::wakeup();
         Ok(())
     }
+}
+
+fn pipe_enabled<T: Instance>(n: u8) -> bool {
+    T::state().enabled.load(Ordering::Acquire) & (1 << n) != 0
+}
+
+/// Set or clear a STALL on a bulk or interrupt pipe (isochronous pipes have no halt). Clearing
+/// goes back to NAK, DATA0 (SQCLR), then running again if enabled (36.3.4.7).
+fn set_stall<T: Instance>(plan: &PipePlan, stalled: bool) {
+    if plan.ep_type == EndpointType::Isochronous {
+        return;
+    }
+    let n = plan.pipe;
+    if stalled {
+        set_pid::<T>(n, Pid::Stall);
+    } else {
+        set_pid::<T>(n, Pid::Nak);
+        T::sqclr(n);
+        if pipe_enabled::<T>(n) {
+            set_pid::<T>(n, Pid::Buf);
+        }
+    }
+    T::state().pipe_wakers[n as usize].wake();
+}
+
+fn is_stalled<T: Instance>(plan: &PipePlan) -> bool {
+    plan.ep_type != EndpointType::Isochronous && T::ctr(plan.pipe).pid & 0b10 != 0
 }
 
 /// The PID as the `Pid` steps know it.
@@ -877,9 +1000,9 @@ fn write_packet<T: Instance>(n: u8, isel: bool, data: &[u8], mps: usize) {
     })
 }
 
-impl<'d, T: Instance, D> embassy_usb_driver::Endpoint for Endpoint<'d, T, D> {
-    fn info(&self) -> &EndpointInfo {
-        &self.info
+impl<'d, T: Instance> embassy_usb_driver::Endpoint for Endpoint<'d, T> {
+    fn info(&self) -> EndpointInfo {
+        self.info
     }
 
     async fn wait_enabled(&mut self) {
@@ -887,7 +1010,7 @@ impl<'d, T: Instance, D> embassy_usb_driver::Endpoint for Endpoint<'d, T, D> {
         let s = T::state();
         poll_fn(|cx| {
             s.pipe_wakers[n as usize].register(cx.waker());
-            if s.enabled.load(Ordering::Acquire) & (1 << n) != 0 {
+            if pipe_enabled::<T>(n) {
                 Poll::Ready(())
             } else {
                 Poll::Pending
@@ -895,16 +1018,28 @@ impl<'d, T: Instance, D> embassy_usb_driver::Endpoint for Endpoint<'d, T, D> {
         })
         .await
     }
+
+    fn is_enabled(&self) -> bool {
+        pipe_enabled::<T>(self.plan.pipe)
+    }
+
+    async fn set_stalled(&mut self, stalled: bool) {
+        set_stall::<T>(&self.plan, stalled);
+    }
+
+    fn is_stalled(&self) -> bool {
+        is_stalled::<T>(&self.plan)
+    }
 }
 
 /// Wait until pipe `n`'s buffer is ready (BSTS = 1: data to read, or room to write) or the pipe is
 /// disabled.
-async fn wait_ready<T: Instance>(n: u8) -> Result<(), EndpointError> {
+async fn wait_ready<T: Instance>(n: u8) -> Result<(), EndpointDisabledError> {
     let s = T::state();
     poll_fn(|cx| {
         s.pipe_wakers[n as usize].register(cx.waker());
-        if s.enabled.load(Ordering::Acquire) & (1 << n) == 0 {
-            return Poll::Ready(Err(EndpointError::Disabled));
+        if !pipe_enabled::<T>(n) {
+            return Poll::Ready(Err(EndpointDisabledError));
         }
         s.brdy.fetch_and(!(1 << n), Ordering::AcqRel);
         if T::ctr(n).bsts {
@@ -916,168 +1051,35 @@ async fn wait_ready<T: Instance>(n: u8) -> Result<(), EndpointError> {
     .await
 }
 
-impl<'d, T: Instance> embassy_usb_driver::EndpointOut for Endpoint<'d, T, Out> {
-    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, EndpointError> {
+impl<'d, T: Instance> embassy_usb_driver::EndpointOut for Endpoint<'d, T> {
+    async fn read_transfer(&mut self, buf: &mut [u8]) -> Result<usize, EndpointError> {
         let n = self.plan.pipe;
-        wait_ready::<T>(n).await?;
-        read_packet::<T>(n, buf)
-    }
-}
-
-impl<'d, T: Instance> embassy_usb_driver::EndpointIn for Endpoint<'d, T, In> {
-    async fn write(&mut self, buf: &[u8]) -> Result<(), EndpointError> {
         let mps = self.plan.mps as usize;
-        if buf.len() > mps {
-            return Err(EndpointError::BufferOverflow);
+        let mut got = 0;
+        loop {
+            wait_ready::<T>(n).await.map_err(|_| EndpointError::Disabled)?;
+            let len = read_packet::<T>(n, &mut buf[got..])?;
+            got += len;
+            if len < mps || got == buf.len() {
+                return Ok(got);
+            }
         }
+    }
+}
+
+impl<'d, T: Instance> embassy_usb_driver::EndpointIn for Endpoint<'d, T> {
+    async fn write_transfer(&mut self, buf: &[u8], needs_zlp: bool) -> Result<(), EndpointDisabledError> {
         let n = self.plan.pipe;
-        wait_ready::<T>(n).await?;
-        write_packet::<T>(n, false, buf, mps);
-        Ok(())
-    }
-}
-
-/// The control pipe (the DCP, 36.3.9).
-pub struct ControlPipe<'d, T: Instance> {
-    mps: u16,
-    /// An IN request with wLength 0 the stack answered without calling the driver: embassy-usb's
-    /// `data_in_transfer` sends no chunk for empty data, and this hardware needs CCPL for the
-    /// status stage. Completed at the next `setup()` unless rejected first, or unless a bus reset
-    /// (the reset count it holds moved on) or a newer SETUP came in meanwhile.
-    nodata_in: Option<u8>,
-    _p: PhantomData<&'d T>,
-}
-
-// CTSQ stages (36.2.16): 001 read data, 010 read status, 011 write data, 100 write status,
-// 101 no-data status, 110 sequence error, 000 idle / end.
-const CTSQ_NODATA: u8 = 0b101;
-
-impl<'d, T: Instance> ControlPipe<'d, T> {
-    /// Wait for one of the DCP's buffer events (`bemp` for IN, else BRDY) or a new SETUP.
-    async fn wait_dcp(&self, bemp: bool) -> Result<(), EndpointError> {
-        let s = T::state();
-        poll_fn(|cx| {
-            s.ep0_waker.register(cx.waker());
-            if !s.running.load(Ordering::Acquire) {
-                return Poll::Ready(Err(EndpointError::Disabled));
-            }
-            if s.events.load(Ordering::Acquire) & EV_VALID != 0 {
-                // A new SETUP: the transfer in progress is over (36.3.9.2).
-                return Poll::Ready(Err(EndpointError::Disabled));
-            }
-            let flags = if bemp { &s.bemp } else { &s.brdy };
-            if flags.fetch_and(!1, Ordering::AcqRel) & 1 != 0 {
-                Poll::Ready(Ok(()))
-            } else {
-                Poll::Pending
-            }
-        })
-        .await
-    }
-
-    /// Answer an IN request with wLength 0: as a no-data request (CCPL) if the hardware staged it
-    /// so (CTSQ 101), else as a control read with an empty data packet, which is the host's status
-    /// stage (a zero-length IN).
-    fn finish_nodata_in(&self) {
-        let ctsq = T::state().ctsq.load(Ordering::Acquire);
-        trace!("usb: no-data IN, ctsq {}", ctsq);
-        if ctsq == CTSQ_NODATA {
-            self.complete();
-        } else {
-            write_packet::<T>(0, true, &[], self.mps as usize);
-            set_pid::<T>(0, Pid::Buf);
+        let mps = self.plan.mps as usize;
+        for chunk in buf.chunks(mps) {
+            wait_ready::<T>(n).await?;
+            write_packet::<T>(n, false, chunk, mps);
         }
-    }
-
-    /// Finish the status stage: PID = BUF with CCPL = 1 (36.3.9.2).
-    fn complete(&self) {
-        set_pid::<T>(0, Pid::Buf);
-        T::set_ccpl();
-    }
-}
-
-impl<'d, T: Instance> embassy_usb_driver::ControlPipe for ControlPipe<'d, T> {
-    fn max_packet_size(&self) -> usize {
-        self.mps as usize
-    }
-
-    async fn setup(&mut self) -> [u8; 8] {
-        let s = T::state();
-        if let Some(resets) = self.nodata_in.take() {
-            let current = s.resets.load(Ordering::Acquire) == resets;
-            if current && s.events.load(Ordering::Acquire) & EV_VALID == 0 {
-                self.finish_nodata_in();
-            }
-        }
-        poll_fn(|cx| {
-            s.ep0_waker.register(cx.waker());
-            if s.events.load(Ordering::Acquire) & EV_VALID != 0 {
-                Poll::Ready(())
-            } else {
-                Poll::Pending
-            }
-        })
-        .await;
-        // The request (36.2.24–27), read from the registers, not the FIFO; then VALID cleared
-        // (which lets PID = BUF be set again) and whatever an abandoned stage left in the DCP's
-        // buffer dropped (BCLR, allowed at PID = NAK, which the SETUP set: 36.3.9.2(1)).
-        let req = cortex_m::interrupt::free(|_| {
-            let req = T::request();
-            T::clear_sts0(EV_VALID);
-            s.take(EV_VALID);
-            req
-        });
-        select_checked::<T>(0, true);
-        T::fifo_bclr();
-        s.brdy.fetch_and(!1, Ordering::AcqRel);
-        s.bemp.fetch_and(!1, Ordering::AcqRel);
-        self.nodata_in = (req[0] & 0x80 != 0 && req[6..] == [0, 0]).then(|| s.resets.load(Ordering::Acquire));
-        trace!("usb: setup {:x}, ctsq {}", req, s.ctsq.load(Ordering::Relaxed));
-        req
-    }
-
-    async fn data_out(&mut self, buf: &mut [u8], first: bool, _last: bool) -> Result<usize, EndpointError> {
-        if first {
-            // Receive direction (read back, 36.2.6), then let the host send.
-            select_checked::<T>(0, false);
-            set_pid::<T>(0, Pid::Buf);
-        }
-        self.wait_dcp(false).await?;
-        read_packet::<T>(0, buf)
-    }
-
-    async fn data_in(&mut self, data: &[u8], _first: bool, last: bool) -> Result<(), EndpointError> {
-        let s = T::state();
-        self.nodata_in = None;
-        if data.is_empty() && last && s.ctsq.load(Ordering::Acquire) == CTSQ_NODATA {
-            // No data stage (wLength 0): just the status stage.
-            self.complete();
-            return Ok(());
-        }
-        write_packet::<T>(0, true, data, self.mps as usize);
-        set_pid::<T>(0, Pid::Buf);
-        self.wait_dcp(true).await?;
-        if last {
-            // The host's status stage (a zero-length OUT) is ACKed once CCPL is set.
-            self.complete();
+        if buf.is_empty() || (needs_zlp && buf.len() % mps == 0) {
+            wait_ready::<T>(n).await?;
+            write_packet::<T>(n, false, &[], mps);
         }
         Ok(())
-    }
-
-    async fn accept(&mut self) {
-        self.nodata_in = None;
-        self.complete();
-    }
-
-    async fn reject(&mut self) {
-        self.nodata_in = None;
-        set_pid::<T>(0, Pid::Stall);
-    }
-
-    async fn accept_set_address(&mut self, addr: u8) {
-        // SET_ADDRESS is answered by the hardware (36.3.9.2(4)), which still raises VALID, so the
-        // stack sees the request (checked on the EK-RA8M2); USBADDR holds the result.
-        let _ = (addr, T::usbaddr());
     }
 }
 

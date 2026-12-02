@@ -12,8 +12,8 @@ use core::future::poll_fn;
 use core::marker::PhantomData;
 use core::task::Poll;
 
+use core::mem::DropGuard;
 use embassy_hal_internal::Peri;
-use embassy_hal_internal::drop::OnDrop;
 use embassy_sync::waitqueue::AtomicWaker;
 
 use crate::claim::Resource;
@@ -588,7 +588,7 @@ impl<'d> Adc<'d, Async> {
     async fn scan(&mut self, chs: &[Channel<'_>], out: &mut [u16], diag: Option<Diag>) -> Result<(), Error> {
         let slot = self.slot.unwrap();
         let unit = self.start(chs, diag)?;
-        let guard = OnDrop::new(move || {
+        let guard = DropGuard::new((), move |()| {
             let r = pac::ADC_B;
             // Force-stop only a unit still converting (Table 53.56).
             if r.adsr().read().adact(unit as usize) {
@@ -609,7 +609,7 @@ impl<'d> Adc<'d, Async> {
             }
         })
         .await;
-        guard.defuse();
+        DropGuard::dismiss(guard);
         self.finish(unit, chs, out)
     }
 

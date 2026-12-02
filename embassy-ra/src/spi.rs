@@ -13,8 +13,8 @@
 
 use core::marker::PhantomData;
 
+use core::mem::DropGuard;
 use embassy_hal_internal::Peri;
-use embassy_hal_internal::drop::OnDrop;
 use embedded_hal_1::spi::{Mode, Phase, Polarity};
 
 use crate::claim::Resource;
@@ -630,7 +630,7 @@ impl<'d> Spi<'d, Async> {
         });
         // On a drop: after the channels have stopped (their futures drop first), the SPI stops,
         // and lines the CPU may have fetched mid-transfer are dropped.
-        let guard = OnDrop::new(move || {
+        let guard = DropGuard::new((), move |()| {
             abort(r);
             dcache_invalidate_after(mid.0, mid.1);
         });
@@ -706,7 +706,7 @@ impl<'d> Spi<'d, Async> {
         };
         embassy_futures::join::join(rx_chain, tx_chain).await;
         wait_for(r, "the bus to go idle", || !r.spsr().read().idlnf()).await;
-        guard.defuse();
+        DropGuard::dismiss(guard);
         r.spcr().modify(|w| {
             w.set_sptie(false);
             w.set_sprie(false);

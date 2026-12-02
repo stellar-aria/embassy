@@ -787,7 +787,7 @@ impl<'d> Ospi<'d> {
         // The 8D pad byte ignored.
         r.cdctl2().write_value(cdctl2(mask));
         enable();
-        let guard = embassy_hal_internal::drop::OnDrop::new(stop_poll);
+        let guard = core::mem::DropGuard::new((), |()| stop_poll());
         r.cdctl0().write_value(cdctl0(self.cs, true));
         let end = core::future::poll_fn(|cx| {
             WAKER.register(cx.waker());
@@ -806,7 +806,7 @@ impl<'d> Ospi<'d> {
             }
         })
         .await;
-        guard.defuse();
+        core::mem::DropGuard::dismiss(guard);
         stop_poll();
         end
     }

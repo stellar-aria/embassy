@@ -10,7 +10,11 @@ include!(concat!(env!("OUT_DIR"), "/sdram_pins.rs"));
 /// condition 2).
 #[cfg_attr(not(any(sdram_pins16, sdram_pins32, test)), allow(dead_code))]
 pub(crate) fn drive(func: &str) -> crate::gpio::Drive {
-    if func == "SDCLK" { crate::gpio::Drive::HighSpeedHigh } else { crate::gpio::Drive::High }
+    if func == "SDCLK" {
+        crate::gpio::Drive::HighSpeedHigh
+    } else {
+        crate::gpio::Drive::High
+    }
 }
 
 #[cfg(test)]
@@ -23,7 +27,9 @@ mod tests {
     fn drive_strengths() {
         use crate::gpio::Drive;
         assert_eq!(drive("SDCLK"), Drive::HighSpeedHigh);
-        for f in ["A2", "A16", "A1", "DQ0", "DQ31", "DQM3", "CKE", "SDCS", "RAS", "CAS", "WE"] {
+        for f in [
+            "A2", "A16", "A1", "DQ0", "DQ31", "DQM3", "CKE", "SDCS", "RAS", "CAS", "WE",
+        ] {
             assert_eq!(drive(f), Drive::High, "{f}");
         }
     }

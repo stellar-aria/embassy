@@ -13,8 +13,8 @@ use core::future::poll_fn;
 use core::marker::PhantomData;
 use core::task::Poll;
 
+use core::mem::DropGuard;
 use embassy_hal_internal::Peri;
-use embassy_hal_internal::drop::OnDrop;
 use embassy_sync::waitqueue::AtomicWaker;
 use embedded_hal_1::i2c::Operation;
 
@@ -508,7 +508,7 @@ impl<'d> I2c<'d, Async> {
         self.polling = false;
         let guard = abort_guard(self.regs, self.rate);
         let r = self.write_inner(addr, bytes).await;
-        guard.defuse();
+        DropGuard::dismiss(guard);
         r
     }
 
@@ -517,7 +517,7 @@ impl<'d> I2c<'d, Async> {
         self.polling = false;
         let guard = abort_guard(self.regs, self.rate);
         let r = self.read_inner(addr, buf).await;
-        guard.defuse();
+        DropGuard::dismiss(guard);
         r
     }
 
@@ -526,7 +526,7 @@ impl<'d> I2c<'d, Async> {
         self.polling = false;
         let guard = abort_guard(self.regs, self.rate);
         let r = self.write_read_inner(addr, bytes, buf).await;
-        guard.defuse();
+        DropGuard::dismiss(guard);
         r
     }
 
@@ -535,15 +535,15 @@ impl<'d> I2c<'d, Async> {
         self.polling = false;
         let guard = abort_guard(self.regs, self.rate);
         let r = self.transaction_outer(addr, ops).await;
-        guard.defuse();
+        DropGuard::dismiss(guard);
         r
     }
 }
 
 /// Ends a dropped async transfer: interrupts masked, a stop if still master, the module reset if
 /// the bus doesn't free (bounded by the hardware timeout).
-fn abort_guard(r: pac::iic::Iic, rate: BitRate) -> OnDrop<impl FnOnce()> {
-    OnDrop::new(move || {
+fn abort_guard(r: pac::iic::Iic, rate: BitRate) -> DropGuard<(), impl FnOnce(())> {
+    DropGuard::new((), move |()| {
         r.icier().write(|_| {});
         let cr2 = r.iccr2().read();
         let mut stopped = false;
