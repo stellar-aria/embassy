@@ -489,6 +489,19 @@ impl<'d, D: FlashDevice> OspiFlash<'d, D> {
         Ok(())
     }
 
+    /// The bus address of device `offset` in the memory map, for reading and executing in place
+    /// (XIP). The window is Normal, cacheable and executable in the default memory map, so code
+    /// there runs with no MPU setup: call a Thumb function at `map_addr(offset) | 1`. Programs and
+    /// erases drop the prefetch buffer and the D- and I-cache lines over what they change.
+    pub fn map_addr(&self, offset: u32) -> u32 {
+        assert!(
+            offset < D::SIZE,
+            "embassy-ra: flash offset {:#x} past the device",
+            offset
+        );
+        self.ospi.map_base() + offset
+    }
+
     /// The device's bytes through the memory map (borrowed: nothing programs meanwhile).
     pub fn mapped(&self) -> &[u8] {
         // Safety: the device's map window, mapped for reads, D::SIZE bytes; the borrow of self
