@@ -20,7 +20,7 @@ embassy_ra::bind_interrupts!(struct RxIrq {
     IEL9 => dma::InterruptHandler;
 });
 
-#[repr(C, align(32))]
+#[repr(C, align(1024))]
 struct Rings {
     tx: [u32; 256],
     rx: [u32; 256],
@@ -65,6 +65,10 @@ async fn main(_spawner: Spawner) {
         }
         defmt::assert_eq!(pfs(1, 14) & PCR, PCR, "RXD pull-up");
         defmt::assert_eq!(pfs(1, 15) & PCR, 0, "pull-up on TXD");
+        // The outputs at high drive, which the SSIE AC timing assumes (Table 62.74 note 1).
+        for pin in [12, 13, 15] {
+            defmt::assert_eq!(pfs(1, pin) >> 10 & 0b11, 0b11, "P1{=usize} drive", pin);
+        }
     }
     defmt::assert_eq!([pfs(1, 12), pfs(1, 13), pfs(1, 14), pfs(1, 15)], before);
     defmt::assert_ne!(pac::MSTP.mstpcrc().read().0 & (1 << 8), 0, "SSIE0 still running");

@@ -6,6 +6,7 @@
 //! and [`Ssie::sample_rate`] reports it.
 
 use core::marker::PhantomData;
+use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 use embassy_hal_internal::Peri;
 
@@ -19,6 +20,10 @@ use crate::time::Hertz;
 pub(crate) const CKDV_DIV: [u32; 13] = [1, 2, 4, 8, 16, 32, 64, 128, 6, 12, 24, 48, 96];
 /// The fastest bit clock: SSIBCK cycle ≥ 80 ns in master mode (Table 62, SSIE timing).
 pub(crate) const MAX_BCK: u64 = 12_500_000;
+/// The fastest master clock: GTIOC2A / AUDIO_CLK cycle ≥ 20 ns (Table 62.74).
+pub(crate) const MAX_MCK: u64 = 50_000_000;
+/// The slowest sample rate taken: frames up to 125 µs keep the halt and restart waits short.
+pub const MIN_SAMPLE_RATE: Hertz = Hertz(8_000);
 
 /// A master-clock plan: GPT322's GTPR, SSICR.CKDV, and the sample rate they give.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,9 +33,10 @@ pub(crate) struct ClockPlan {
     pub actual_fs: Hertz,
 }
 
-/// The plan whose sample rate is closest to `fs` for frames of `bits_per_frame` bits, with the bit
-/// clock at most 12.5 MHz: BCK = PCLKD / (2 × (GTPR + 1)) / CKDV, fs = BCK / bits_per_frame. Ties go
-/// to the smaller GTPR (the faster master clock). `Err(fs)` if no setting comes within 5 %.
+/// The plan whose sample rate is closest to `fs` for frames of `bits_per_frame` bits, with the
+/// master clock at most 50 MHz and the bit clock at most 12.5 MHz: MCK = PCLKD / (2 × (GTPR + 1)),
+/// BCK = MCK / CKDV, fs = BCK / bits_per_frame. Ties go to the smaller GTPR (the faster master
+/// clock). `Err(fs)` if no setting comes within 5 %.
 pub(crate) fn clock_plan(pclkd: Hertz, fs: Hertz, bits_per_frame: u32) -> Result<ClockPlan, Hertz> {
     let p = pclkd.0 as u64;
     let want = fs.0 as u64;
@@ -40,7 +46,7 @@ pub(crate) fn clock_plan(pclkd: Hertz, fs: Hertz, bits_per_frame: u32) -> Result
         // n = GTPR + 1 near p / (per_n × fs).
         let ideal = p / (per_n * want.max(1));
         for n in ideal.saturating_sub(1).max(1)..=ideal + 2 {
-            if n - 1 > u32::MAX as u64 || p / (2 * n * div as u64) > MAX_BCK {
+            if n - 1 > u32::MAX as u64 || p / (2 * n) > MAX_MCK || p / (2 * n * div as u64) > MAX_BCK {
                 continue;
             }
             let actual = p / (n * per_n);
@@ -74,6 +80,12 @@ pub enum Format {
 }
 
 /// Bits per sample. The system word (slot) is 16 bits for 16-bit data and 32 bits otherwise.
+///
+/// Samples are [`Sample`] words: 16-bit data in `u16` (the FIFO takes halfword accesses for it,
+/// Table 46.10); 24-bit data in bits 23:0 of a `u32` (right-justified, SSICR.PDTA = 1, Figs
+/// 46.8/46.9: bits 31:24 are not sent; the manual doesn't say what they hold on receive, so mask
+/// them);
+/// 32-bit data in a whole `u32`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum DataBits {
@@ -130,14 +142,17 @@ pub(crate) fn bits_per_frame(c: &Config) -> u32 {
 // SSICR (46.2.1).
 const SSICR_REN: u32 = 1 << 0;
 const SSICR_TEN: u32 = 1 << 1;
+const SSICR_PDTA: u32 = 1 << 9;
+const SSICR_LRCKP: u32 = 1 << 12;
 const SSICR_MST: u32 = 1 << 14;
 const SSICR_CKS: u32 = 1 << 30;
 
-/// SSICR for `c` with bit-clock divider code `ckdv`: master mode on GTIOC2A, standard I²S timing
-/// (DEL = 0: data one bit clock after the LRCK/FS edge; LRCKP = 0: the frame starts on the falling
-/// edge; BCKP = 0: data changes on falling BCK edges), SWL/DWL from the data bits (16/16, 32/24,
-/// 32/32), FRM from the channel count (00 for I²S, 01/10/11 for 4/6/8 TDM channels, Fig 46.13).
-/// TEN/REN are left 0.
+/// SSICR for `c` with bit-clock divider code `ckdv`: master mode on GTIOC2A, data one bit clock
+/// after the LRCK/FS edge (DEL = 0) changing on falling BCK edges (BCKP = 0); LRCKP per Table 46.5
+/// (I²S: 0, LRCK starts high and its falling edge starts the frame; TDM: 1, FS starts low and its
+/// rising edge starts the frame); SWL/DWL from the data bits (16/16, 32/24, 32/32), 24-bit data
+/// right-justified in the FIFO word (PDTA = 1); FRM from the channel count (00 for I²S, 01/10/11
+/// for 4/6/8 TDM channels, Fig 46.13). TEN/REN are left 0.
 pub(crate) fn ssicr(c: &Config, ckdv: u8) -> Result<u32, &'static str> {
     let (swl, dwl) = match c.data_bits {
         DataBits::B16 => (0b001, 0b001),
@@ -151,7 +166,15 @@ pub(crate) fn ssicr(c: &Config, ckdv: u8) -> Result<u32, &'static str> {
         Format::Tdm { channels: 8 } => 0b11,
         Format::Tdm { .. } => return Err("TDM takes 4, 6 or 8 channels (SSICR.FRM, Fig 46.13)"),
     };
-    Ok(SSICR_MST | SSICR_CKS | (ckdv as u32 & 0xF) << 4 | swl << 16 | dwl << 19 | frm << 22)
+    let lrckp = match c.format {
+        Format::I2s => 0,
+        Format::Tdm { .. } => SSICR_LRCKP,
+    };
+    let pdta = match c.data_bits {
+        DataBits::B24 => SSICR_PDTA,
+        _ => 0,
+    };
+    Ok(SSICR_MST | SSICR_CKS | pdta | lrckp | (ckdv as u32 & 0xF) << 4 | swl << 16 | dwl << 19 | frm << 22)
 }
 
 /// SSIOFR (46.2.7): OMOD 00 for I²S, 01 for TDM; LRCK/FS keeps running while idle (LRCONT, 46.9.2).
@@ -237,122 +260,299 @@ fn wait(what: &str, done: impl Fn() -> bool) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum Error {
-    /// The transmit DMA got ahead of what was written: samples went out that were never written
-    /// (stale ones, or zeros), or the transmit FIFO underflowed.
+    /// The transmit stream had a gap: the DMA reached samples that weren't written in time (from
+    /// then until the next write it sends silence: the ring is zeroed when this is found), or SSIE
+    /// was restarted after a hardware FIFO error. The samples of the failing call are not sent;
+    /// the next write starts a few samples ahead of the DMA, on a frame boundary.
     Underrun,
-    /// The receive DMA lapped the reader: samples were lost, or the receive FIFO overflowed.
+    /// The receive stream had a gap: the DMA overwrote samples before they were read, or SSIE was
+    /// restarted after a hardware FIFO error. The next read starts at the DMA's position, on a
+    /// frame boundary.
     Overrun,
 }
 
-/// Words left between the writer's resync point and the transmit DMA (zeros), so a write never
-/// lands where the DMA is reading.
-const TX_LEAD: u64 = 8;
-// SSISR error flags (46.2.2); cleared by writing 0.
-const SSISR_ROIRQ: u32 = 1 << 26;
-const SSISR_TUIRQ: u32 = 1 << 29;
+/// A sample word: `u16` for 16-bit data, `u32` for 24- and 32-bit data (see [`DataBits`]).
+pub trait Sample: crate::dma::Word + Default + Send {}
+impl Sample for u16 {}
+impl Sample for u32 {}
 
-/// One direction of the stream: its DMA channel, ring, and the words written to (TX) or read from
-/// (RX) the ring since the stream started (`None` until the first call or after an error).
-struct Side<'d> {
-    dma: Dma<'d>,
-    ring: *mut u32,
-    len: usize,
-    pos: Option<u64>,
+/// The FIFO access size for the data word length (Table 46.10).
+pub(crate) fn check_sample_word(size: usize, bits: DataBits) -> Result<(), &'static str> {
+    match (bits, size) {
+        (DataBits::B16, 2) | (DataBits::B24 | DataBits::B32, 4) => Ok(()),
+        (DataBits::B16, _) => Err("16-bit data takes u16 samples and rings (FIFO halfword access, Table 46.10)"),
+        _ => Err("24- and 32-bit data take u32 samples and rings (FIFO word access, Table 46.10)"),
+    }
 }
 
-impl Side<'_> {
-    /// Write `samples` (one word per channel slot, frame after frame) into the transmit ring,
-    /// waiting for room as the DMA sends it. `Err(Underrun)` if the DMA has sent past what was
-    /// written since the last call (the samples are then not written; the next call starts again
-    /// just ahead of the DMA, with zeros in between).
-    async fn write(&mut self, samples: &[u32]) -> Result<(), Error> {
-        let (ring, len) = (self.ring, self.len);
+/// A ring of `len` units of `size` bytes at `addr`, for a stream of `units_per_ms`: a power of
+/// two from 64 to 2048 units (the DMA counts halves of up to 1024), aligned to its size (the DMA
+/// wraps it by address bits, Table 17.2), and at least 1 ms long (a half-ring interrupt must be
+/// served before the next half ends).
+pub(crate) fn check_ring(addr: usize, len: usize, size: usize, units_per_ms: u64) -> Result<(), &'static str> {
+    if !len.is_power_of_two() || !(64..=2048).contains(&len) {
+        return Err("an SSIE ring is a power of two from 64 to 2048 samples");
+    }
+    if addr % (len * size) != 0 {
+        return Err("an SSIE ring must be aligned to its size in bytes");
+    }
+    if (len as u64) < units_per_ms {
+        return Err("an SSIE ring must hold at least 1 ms of samples");
+    }
+    Ok(())
+}
+
+/// Samples between a resynchronised writer and the transmit DMA (zeros), so the first write of a
+/// stream lands ahead of where the DMA reads.
+const TX_LEAD: u64 = 16;
+
+/// Where a writer resynchronises: at least `TX_LEAD` past the DMA's `count`, on a frame boundary
+/// (a whole number of `frame`s past `phase`, the count whose sample went out in channel 0).
+pub(crate) fn tx_resync(count: u64, frame: u64, phase: u64) -> u64 {
+    phase + (count + TX_LEAD - phase).div_ceil(frame) * frame
+}
+
+/// Where a reader resynchronises: the frame boundary at or before the DMA's `count`.
+pub(crate) fn rx_resync(count: u64, frame: u64, phase: u64) -> u64 {
+    phase + (count - phase) / frame * frame
+}
+
+/// Room in a transmit ring of `len` with `written` samples written and `count` sent; `None` if
+/// the DMA has sent past what was written.
+pub(crate) fn tx_free(written: u64, count: u64, len: usize) -> Option<usize> {
+    len.checked_sub(written.checked_sub(count)? as usize)
+}
+
+/// Whether the ring has crossed a half boundary since `start`.
+pub(crate) fn block_passed(start: u64, now: u64, half: u64) -> bool {
+    now / half != start / half
+}
+
+// SSISR (46.2.2): error flags, cleared by writing 0.
+const SSISR_ROIRQ: u32 = 1 << 26;
+const SSISR_RUIRQ: u32 = 1 << 27;
+const SSISR_TOIRQ: u32 = 1 << 28;
+const SSISR_TUIRQ: u32 = 1 << 29;
+const SSISR_ERRORS: u32 = SSISR_ROIRQ | SSISR_RUIRQ | SSISR_TOIRQ | SSISR_TUIRQ;
+
+/// The stream's restarts (one SSIE0, so one set): each restart bumps `EPOCH` after storing both
+/// rings' snapshots, taken with the DMA quiet, from which each side finds its new slot phase.
+static EPOCH: AtomicU32 = AtomicU32::new(0);
+static SNAP: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+/// The TX and RX DMA channels.
+static CHANNELS: [AtomicU8; 2] = [const { AtomicU8::new(0) }; 2];
+
+/// A hardware fault: a FIFO error flag, or a ring's DMA channel stopped by a transfer error.
+fn hw_fault() -> bool {
+    pac::SSIE0.ssisr().read().0 & SSISR_ERRORS != 0
+        || !crate::dma::channel_running(CHANNELS[0].load(Ordering::Relaxed))
+        || !crate::dma::channel_running(CHANNELS[1].load(Ordering::Relaxed))
+}
+
+/// Restart SSIE after a hardware fault (46.6.6): halt (Fig 46.56: TEN = REN = 0 until idle, the
+/// audio clock running, requests off), clear the flags and re-arm a stopped DMA channel (Fig
+/// 46.57), empty the FIFOs and resume as at the start. The DMA keeps its place in the rings; the
+/// sample each one moves next goes out in (or comes from) channel 0, so both sides take a new
+/// phase from the snapshots. Done with interrupts off (a frame or two), once per fault.
+fn restart() {
+    cortex_m::interrupt::free(|_| {
+        if !hw_fault() {
+            return;
+        }
+        let r = pac::SSIE0;
+        let (tx, rx) = (CHANNELS[0].load(Ordering::Relaxed), CHANNELS[1].load(Ordering::Relaxed));
+        r.ssicr().modify(|v| v.0 &= !(SSICR_TEN | SSICR_REN));
+        wait("idle", || r.ssisr().read().0 & SSISR_IIRQ != 0);
+        r.ssifcr().write_value(pac::ssie::regs::Ssifcr(SSIFCR_AUCKE));
+        r.ssisr().write_value(pac::ssie::regs::Ssisr(0));
+        crate::dma::ring_rearm(tx, EVENT_TXI);
+        crate::dma::ring_rearm(rx, EVENT_RXI);
+        crate::dma::ring_quiesce(tx);
+        crate::dma::ring_quiesce(rx);
+        let (st, sr) = (
+            crate::dma::ring_snapshot(tx, true),
+            crate::dma::ring_snapshot(rx, false),
+        );
+        for (i, v) in [st.halves, st.addr, sr.halves, sr.addr].into_iter().enumerate() {
+            SNAP[i].store(v, Ordering::Relaxed);
+        }
+        reset_fifos();
+        r.ssifcr()
+            .write_value(pac::ssie::regs::Ssifcr(SSIFCR_AUCKE | SSIFCR_TIE | SSIFCR_RIE));
+        r.ssicr().modify(|v| v.0 |= SSICR_TEN | SSICR_REN);
+        wait("start", || r.ssisr().read().0 & SSISR_IIRQ == 0);
+        EPOCH.fetch_add(1, Ordering::Release);
+    })
+}
+
+/// Empty both FIFOs (46.8.1 (2), (3)): reset, release, and see the reset bits read 0.
+fn reset_fifos() {
+    let r = pac::SSIE0;
+    r.ssifcr()
+        .write_value(pac::ssie::regs::Ssifcr(SSIFCR_AUCKE | SSIFCR_TFRST | SSIFCR_RFRST));
+    r.ssifcr().write_value(pac::ssie::regs::Ssifcr(SSIFCR_AUCKE));
+    wait("FIFO reset", || {
+        r.ssifcr().read().0 & (SSIFCR_TFRST | SSIFCR_RFRST) == 0
+    });
+}
+
+/// One direction of the stream: its DMA channel and ring, the samples written to (TX) or read
+/// from (RX) the ring since the stream started (`None` until the first call or after an error),
+/// and the restart it last saw with the count whose sample is channel 0 (`phase`).
+struct Side<'d, W> {
+    dma: Dma<'d>,
+    ring: *mut W,
+    len: usize,
+    frame: u64,
+    tx: bool,
+    pos: Option<u64>,
+    epoch: u32,
+    phase: u64,
+}
+
+// Safety: the ring pointer is the `&'d mut [W]` the Ssie borrowed, used only through this side.
+unsafe impl<W: Send> Send for Side<'_, W> {}
+
+impl<W: Sample> Side<'_, W> {
+    fn error(&self) -> Error {
+        if self.tx { Error::Underrun } else { Error::Overrun }
+    }
+
+    /// Restart on a hardware fault; then (or after a restart from the other side) take the new
+    /// phase, and report the gap if a stream was running.
+    fn check(&mut self) -> Result<(), Error> {
+        if hw_fault() {
+            restart();
+        }
+        let e = EPOCH.load(Ordering::Acquire);
+        if e != self.epoch {
+            self.epoch = e;
+            let i = if self.tx { 0 } else { 2 };
+            let snap = crate::dma::RingSnap {
+                halves: SNAP[i].load(Ordering::Relaxed),
+                addr: SNAP[i + 1].load(Ordering::Relaxed),
+            };
+            self.phase = self.dma.count_at(snap);
+            if self.pos.take().is_some() {
+                return Err(self.error());
+            }
+        }
+        Ok(())
+    }
+
+    /// The ring's index spans for `n` samples from count `at`: (start, first, rest).
+    fn spans(&self, at: u64, n: usize) -> (usize, usize, usize) {
+        let start = (at % self.len as u64) as usize;
+        let first = n.min(self.len - start);
+        (start, first, n - first)
+    }
+
+    fn assert_frames(&self, n: usize) {
+        assert!(
+            n as u64 % self.frame == 0,
+            "embassy-ra: SSIE reads and writes whole frames ({} samples)",
+            self.frame
+        );
+    }
+
+    /// Copy `src` into the ring from count `at` and clean it to SRAM.
+    fn put(&self, at: u64, src: &[W]) {
+        let (start, first, rest) = self.spans(at, src.len());
+        // Safety: inside the ring, in the part the DMA has sent already.
+        unsafe {
+            core::ptr::copy_nonoverlapping(src.as_ptr(), self.ring.add(start), first);
+            core::ptr::copy_nonoverlapping(src.as_ptr().add(first), self.ring, rest);
+        }
+        self.clean(start, first);
+        self.clean(0, rest);
+    }
+
+    /// Zero `n` samples of the ring from count `at` and clean them to SRAM.
+    fn zero(&self, at: u64, n: usize) {
+        let (start, first, rest) = self.spans(at, n);
+        // Safety: inside the ring.
+        unsafe {
+            core::ptr::write_bytes(self.ring.add(start), 0, first);
+            core::ptr::write_bytes(self.ring, 0, rest);
+        }
+        self.clean(start, first);
+        self.clean(0, rest);
+    }
+
+    fn clean(&self, index: usize, n: usize) {
+        crate::dma::dcache_clean(self.ring.wrapping_add(index) as usize, n * size_of::<W>());
+    }
+
+    /// The transmit stream had a gap: silence from here (the whole ring zeroed), resync next.
+    fn underrun(&mut self) -> Result<(), Error> {
+        self.pos = None;
+        self.zero(0, self.len);
+        Err(Error::Underrun)
+    }
+
+    async fn write(&mut self, samples: &[W]) -> Result<(), Error> {
+        self.assert_frames(samples.len());
         let mut done = 0;
         while done < samples.len() {
+            self.check()?;
             let count = self.dma.ring_count();
-            if take_flag(SSISR_TUIRQ) {
-                self.pos = None;
-                return Err(Error::Underrun);
-            }
             let written = match self.pos {
-                Some(w) if count > w => {
-                    self.pos = None;
-                    return Err(Error::Underrun);
-                }
                 Some(w) => w,
                 None => {
-                    // Resync: zeros for the lead, then write from there.
-                    for k in count..count + TX_LEAD {
-                        // Safety: inside the ring, ahead of the DMA.
-                        unsafe { ring.add((k % len as u64) as usize).write_volatile(0) };
-                    }
-                    crate::dma::dcache_clean(ring as usize, len * 4);
-                    self.pos = Some(count + TX_LEAD);
-                    count + TX_LEAD
+                    let p = tx_resync(count, self.frame, self.phase);
+                    self.zero(count, (p - count) as usize);
+                    self.pos = Some(p);
+                    p
                 }
             };
-            let free = len - (written - count) as usize;
+            let Some(free) = tx_free(written, count, self.len) else {
+                return self.underrun();
+            };
             if free == 0 {
-                self.wait_wrap().await;
+                self.wait_half(count).await;
                 continue;
             }
             let n = free.min(samples.len() - done);
-            for (k, &s) in samples[done..done + n].iter().enumerate() {
-                let i = ((written + k as u64) % len as u64) as usize;
-                // Safety: inside the ring, in the part the DMA has sent already.
-                unsafe { ring.add(i).write_volatile(s) };
+            self.put(written, &samples[done..done + n]);
+            // Sent before it was in SRAM? Then a stale sample went out in its place.
+            if self.dma.ring_count() > written {
+                return self.underrun();
             }
-            let start = (written % len as u64) as usize;
-            let first = n.min(len - start);
-            crate::dma::dcache_clean(ring.wrapping_add(start) as usize, first * 4);
-            crate::dma::dcache_clean(ring as usize, (n - first) * 4);
             self.pos = Some(written + n as u64);
             done += n;
         }
         Ok(())
     }
 
-    /// Read `samples.len()` words from the receive ring, waiting for the DMA to bring them.
-    /// `Err(Overrun)` if the DMA lapped the reader since the last call (the next call starts again
-    /// at the DMA's position).
-    async fn read(&mut self, samples: &mut [u32]) -> Result<(), Error> {
-        let (ring, len) = (self.ring, self.len);
+    async fn read(&mut self, samples: &mut [W]) -> Result<(), Error> {
+        self.assert_frames(samples.len());
         let mut done = 0;
         while done < samples.len() {
+            self.check()?;
             let count = self.dma.ring_count();
-            if take_flag(SSISR_ROIRQ) {
+            let read = *self.pos.get_or_insert_with(|| rx_resync(count, self.frame, self.phase));
+            let Ok(avail) = crate::dma::ring_distance(count, read, self.len) else {
                 self.pos = None;
                 return Err(Error::Overrun);
-            }
-            let read = *self.pos.get_or_insert(count);
-            let avail = match crate::dma::ring_distance(count, read, len) {
-                Ok(a) => a,
-                Err(_) => {
-                    self.pos = None;
-                    return Err(Error::Overrun);
-                }
             };
             if avail == 0 {
-                self.wait_wrap().await;
+                self.wait_half(count).await;
                 continue;
             }
             let n = avail.min(samples.len() - done);
-            let start = (read % len as u64) as usize;
-            let first = n.min(len - start);
-            // The DMA wrote these words to SRAM; drop any cached copy (whole lines inside the ring,
-            // which the CPU never writes).
-            // Safety: lines of the RX ring only.
+            let (start, first, rest) = self.spans(read, n);
+            // The DMA wrote these to SRAM: drop cached copies (the CPU never writes this ring, and
+            // it's aligned to whole lines).
+            crate::dma::dcache_invalidate_dma_lines(self.ring.wrapping_add(start) as usize, first * size_of::<W>());
+            crate::dma::dcache_invalidate_dma_lines(self.ring as usize, rest * size_of::<W>());
+            let dst = &mut samples[done..done + n];
+            // Safety: inside the ring, in the part the DMA has written.
             unsafe {
-                crate::cache::invalidate(ring.wrapping_add(start) as usize, first * 4);
-                crate::cache::invalidate(ring as usize, (n - first) * 4);
+                core::ptr::copy_nonoverlapping(self.ring.add(start), dst.as_mut_ptr(), first);
+                core::ptr::copy_nonoverlapping(self.ring, dst.as_mut_ptr().add(first), rest);
             }
-            for (k, s) in samples[done..done + n].iter_mut().enumerate() {
-                let i = ((read + k as u64) % len as u64) as usize;
-                // Safety: inside the ring, in the part the DMA has written.
-                *s = unsafe { ring.add(i).read_volatile() };
-            }
-            // Lapped while copying: the oldest words were overwritten.
-            if crate::dma::ring_distance(self.dma.ring_count(), read, len).is_err() {
+            // Lapped while copying: the oldest samples may have been overwritten.
+            if crate::dma::ring_distance(self.dma.ring_count(), read, self.len).is_err() {
                 self.pos = None;
                 return Err(Error::Overrun);
             }
@@ -362,13 +562,13 @@ impl Side<'_> {
         Ok(())
     }
 
-    /// Wait for the ring's next wrap: room (TX) or data (RX) comes as the DMA moves on.
-    async fn wait_wrap(&self) {
-        let start = self.dma.ring_count();
-        let len = self.len as u64;
+    /// Wait until the ring crosses a half boundary after `start` (the count the caller decided
+    /// on), or a hardware fault shows.
+    async fn wait_half(&self, start: u64) {
+        let half = self.len as u64 / 2;
         core::future::poll_fn(|cx| {
             self.dma.ring_waker(cx);
-            if self.dma.ring_count() / len != start / len {
+            if block_passed(start, self.dma.ring_count(), half) || hw_fault() {
                 core::task::Poll::Ready(())
             } else {
                 core::task::Poll::Pending
@@ -379,53 +579,54 @@ impl Side<'_> {
 }
 
 /// The transmit half of a split [`Ssie`].
-pub struct Writer<'a, 'd> {
-    side: &'a mut Side<'d>,
+pub struct Writer<'a, 'd, W: Sample = u32> {
+    side: &'a mut Side<'d, W>,
 }
 
-impl Writer<'_, '_> {
-    /// Write `samples` (one word per channel slot, frame after frame) into the transmit ring,
-    /// waiting for room as the DMA sends it. `Err(Underrun)` if the DMA has sent past what was
-    /// written since the last call (the samples are then not written; the next call starts again
-    /// just ahead of the DMA, with zeros in between).
-    pub async fn write(&mut self, samples: &[u32]) -> Result<(), Error> {
+impl<W: Sample> Writer<'_, '_, W> {
+    /// See [`Ssie::write`].
+    pub async fn write(&mut self, samples: &[W]) -> Result<(), Error> {
         self.side.write(samples).await
     }
 }
 
 /// The receive half of a split [`Ssie`].
-pub struct Reader<'a, 'd> {
-    side: &'a mut Side<'d>,
+pub struct Reader<'a, 'd, W: Sample = u32> {
+    side: &'a mut Side<'d, W>,
 }
 
-impl Reader<'_, '_> {
-    /// Read `samples.len()` words from the receive ring, waiting for the DMA to bring them.
-    /// `Err(Overrun)` if the DMA lapped the reader since the last call (the next call starts again
-    /// at the DMA's position).
-    pub async fn read(&mut self, samples: &mut [u32]) -> Result<(), Error> {
+impl<W: Sample> Reader<'_, '_, W> {
+    /// See [`Ssie::read`].
+    pub async fn read(&mut self, samples: &mut [W]) -> Result<(), Error> {
         self.side.read(samples).await
     }
 }
 
 /// SSIE0 as an I²S/TDM master, streaming both ways through DMA rings: `tx_ring` is sent round and
-/// round (zeros until written), `rx_ring` filled round and round.
-pub struct Ssie<'d> {
-    tx: Side<'d>,
-    rx: Side<'d>,
+/// round (zeros until written), `rx_ring` filled round and round. The DMA interrupts at each half
+/// ring, so a writer finds room (and a reader data) half a ring at a time, with the other half
+/// still buffered: a task may stall for up to half a ring without a gap.
+pub struct Ssie<'d, W: Sample = u32> {
+    tx: Side<'d, W>,
+    rx: Side<'d, W>,
     sample_rate: Hertz,
     // Dropped after `drop` halts SSIE: the clock (needed until idle), then the pins.
     _clock: AudioClock<'d>,
     _pins: [PeripheralPin<'d>; 4],
-    _p: PhantomData<&'d mut [u32]>,
+    _p: PhantomData<&'d mut [W]>,
 }
 
-impl<'d> Ssie<'d> {
+impl<'d, W: Sample> Ssie<'d, W> {
     /// Start SSIE0 as master in `config`'s format at the closest achievable sample rate, its master
-    /// clock from GPT322 (GTIOC2A), with both rings running (46.6.1). The rings must be 32-byte
-    /// aligned, a multiple of 8 words, and at most 1024 words (one DMA repeat area).
+    /// clock from GPT322 (GTIOC2A), with both rings running (46.6.1).
     ///
-    /// Panics if the pins come from different pin groups (20.6), the format or rate can't be had,
-    /// a ring is unsuitable, or the other core holds SSIE0, GPT322, a pin or a DMA event.
+    /// The rings are [`Sample`] words of the data size (`u16` for 16-bit data, `u32` otherwise), a
+    /// power of two from 64 to 2048 samples, aligned to their size in bytes (a 512-sample `u32`
+    /// ring on a 2 KiB boundary), and at least 1 ms long at the sample rate.
+    ///
+    /// Panics if the pins come from different pin groups (20.6), the format or rate can't be had
+    /// (below [`MIN_SAMPLE_RATE`], or no clock setting within 5 %), a ring or the sample word is
+    /// unsuitable, or the other core holds SSIE0, GPT322, a pin or a DMA event.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         _peri: Peri<'d, crate::peripherals::SSIE0>,
@@ -436,8 +637,8 @@ impl<'d> Ssie<'d> {
         rxd: Peri<'d, impl RxdPin>,
         mut tx_dma: Dma<'d>,
         mut rx_dma: Dma<'d>,
-        tx_ring: &'d mut [u32],
-        rx_ring: &'d mut [u32],
+        tx_ring: &'d mut [W],
+        rx_ring: &'d mut [W],
         config: Config,
     ) -> Self {
         let groups = [
@@ -452,29 +653,36 @@ impl<'d> Ssie<'d> {
                 a.0, a.1, b.0, b.1
             );
         }
-        for ring in [&*tx_ring, &*rx_ring] {
-            assert!(
-                ring.as_ptr() as usize % crate::cache::LINE == 0
-                    && ring.len() % 8 == 0
-                    && (8..=1024).contains(&ring.len()),
-                "embassy-ra: an SSIE ring must be 32-byte aligned, a multiple of 8 words, 8 to 1024 words"
-            );
-        }
         let ssicr_v = ssicr(&config, 0).unwrap_or_else(|e| panic!("embassy-ra: SSIE config: {}", e));
+        check_sample_word(size_of::<W>(), config.data_bits).unwrap_or_else(|e| panic!("embassy-ra: SSIE: {}", e));
+        assert!(
+            config.sample_rate.0 >= MIN_SAMPLE_RATE.0,
+            "embassy-ra: SSIE sample rates start at {} Hz",
+            MIN_SAMPLE_RATE.0
+        );
         let plan = clock_plan(pclkd(), config.sample_rate, bits_per_frame(&config))
             .unwrap_or_else(|fs| panic!("embassy-ra: SSIE can't run at {} Hz", fs.0));
+        let frame = channels(&config) as u64;
+        let per_ms = (frame * plan.actual_fs.0 as u64).div_ceil(1000);
+        for ring in [&*tx_ring, &*rx_ring] {
+            check_ring(ring.as_ptr() as usize, ring.len(), size_of::<W>(), per_ms)
+                .unwrap_or_else(|e| panic!("embassy-ra: {}", e));
+        }
         crate::claim::claim_or_panic(crate::claim::Resource::Peripheral(crate::peripheral_index::SSIE0));
+        let (bck_psel, lrck_psel, txd_psel, rxd_psel) = (bck.psel(), lrck.psel(), txd.psel(), rxd.psel());
+        // The outputs at high drive, which the AC timing assumes (Table 62.74 note 1).
         let pins = [
-            PeripheralPin::new_with_pull(bck, 0b10010, Drive::Low, false),
-            PeripheralPin::new_with_pull(lrck, 0b10010, Drive::Low, false),
-            PeripheralPin::new_with_pull(txd, 0b10010, Drive::Low, false),
-            PeripheralPin::new_with_pull(rxd, 0b10010, Drive::Low, config.rx_pullup),
+            PeripheralPin::new_with_pull(bck, bck_psel, Drive::High, false),
+            PeripheralPin::new_with_pull(lrck, lrck_psel, Drive::High, false),
+            PeripheralPin::new_with_pull(txd, txd_psel, Drive::High, false),
+            PeripheralPin::new_with_pull(rxd, rxd_psel, Drive::Low, config.rx_pullup),
         ];
         crate::shared::modify_mstp(crate::shared::MstpReg::C, |v| v & !MSTPC_SSIE0);
         let clock = AudioClock::new(gpt, &plan);
 
         let r = pac::SSIE0;
-        // Software reset (46.8.1): set, clear, and see it clear.
+        // Software reset (Fig 46.62): set, then write 0 to release (it doesn't clear by itself)
+        // and see it read 0 before going on.
         r.ssifcr().write_value(pac::ssie::regs::Ssifcr(SSIFCR_SSIRST));
         r.ssifcr().write_value(pac::ssie::regs::Ssifcr(0));
         wait("reset", || r.ssifcr().read().0 & SSIFCR_SSIRST == 0);
@@ -484,28 +692,28 @@ impl<'d> Ssie<'d> {
         r.ssiofr().write_value(pac::ssie::regs::Ssiofr(ssiofr(&config)));
         r.ssiscr().write_value(pac::ssie::regs::Ssiscr(0));
         // Audio clock in, FIFOs emptied; the DMA requests come on once the rings listen (below).
-        r.ssifcr()
-            .write_value(pac::ssie::regs::Ssifcr(SSIFCR_AUCKE | SSIFCR_TFRST | SSIFCR_RFRST));
         r.ssifcr().write_value(pac::ssie::regs::Ssifcr(SSIFCR_AUCKE));
+        reset_fifos();
 
-        tx_ring.fill(0);
+        tx_ring.fill(W::default());
         let (tx, rx) = (
             (tx_ring.as_mut_ptr(), tx_ring.len()),
             (rx_ring.as_mut_ptr(), rx_ring.len()),
         );
-        crate::dma::dcache_clean(tx.0 as usize, tx.1 * 4);
-        crate::dma::dcache_invalidate_preserving(rx.0 as usize, rx.1 * 4);
+        crate::dma::dcache_clean(tx.0 as usize, tx.1 * size_of::<W>());
+        crate::dma::dcache_invalidate_preserving(rx.0 as usize, rx.1 * size_of::<W>());
         let bus = crate::dma::bus_addr;
-        // Safety: the rings are borrowed for 'd, as are the DMA channels; SSIFTDR/SSIFRDR are 32-bit.
+        // Safety: the rings are borrowed for 'd, as are the DMA channels; the FIFO registers take
+        // accesses of the sample word's size (Table 46.10).
         unsafe {
-            tx_dma.start_ring::<u32>(
+            tx_dma.start_ring::<W>(
                 EVENT_TXI,
                 bus(r.ssiftdr().as_ptr() as usize),
                 bus(tx.0 as usize),
                 tx.1,
                 true,
             );
-            rx_dma.start_ring::<u32>(
+            rx_dma.start_ring::<W>(
                 EVENT_RXI,
                 bus(r.ssifrdr().as_ptr() as usize),
                 bus(rx.0 as usize),
@@ -513,23 +721,29 @@ impl<'d> Ssie<'d> {
                 false,
             );
         }
+        CHANNELS[0].store(tx_dma.channel(), Ordering::Relaxed);
+        CHANNELS[1].store(rx_dma.channel(), Ordering::Relaxed);
+        crate::dma::ring_pair(tx_dma.channel(), rx_dma.channel());
         // The requests on with both channels armed: an empty transmit FIFO requests at once.
         r.ssifcr()
             .write_value(pac::ssie::regs::Ssifcr(SSIFCR_AUCKE | SSIFCR_TIE | SSIFCR_RIE));
         r.ssicr().modify(|v| v.0 |= SSICR_TEN | SSICR_REN);
+        // Communicating (46.9.4.1): IIRQ goes to 0 once the first frame starts.
+        wait("start", || r.ssisr().read().0 & SSISR_IIRQ == 0);
+        let epoch = EPOCH.load(Ordering::Acquire);
+        let side = |dma, (ring, len), tx| Side {
+            dma,
+            ring,
+            len,
+            frame,
+            tx,
+            pos: None,
+            epoch,
+            phase: 0,
+        };
         Self {
-            tx: Side {
-                dma: tx_dma,
-                ring: tx.0,
-                len: tx.1,
-                pos: None,
-            },
-            rx: Side {
-                dma: rx_dma,
-                ring: rx.0,
-                len: rx.1,
-                pos: None,
-            },
+            tx: side(tx_dma, tx, true),
+            rx: side(rx_dma, rx, false),
             sample_rate: plan.actual_fs,
             _clock: clock,
             _pins: pins,
@@ -537,19 +751,28 @@ impl<'d> Ssie<'d> {
         }
     }
 
-    /// Write `samples` into the transmit ring (see [`Writer::write`]).
-    pub async fn write(&mut self, samples: &[u32]) -> Result<(), Error> {
+    /// Write `samples` (one per channel slot, frame after frame: a whole number of frames) into the
+    /// transmit ring, waiting for room as the DMA sends it. The first write starts a stream on a
+    /// frame boundary (its first sample goes out in channel 0). `Err(Underrun)` if the stream had
+    /// a gap since the last call (see [`Error::Underrun`]); the samples are then not written.
+    ///
+    /// Panics if `samples` isn't a whole number of frames.
+    pub async fn write(&mut self, samples: &[W]) -> Result<(), Error> {
         self.tx.write(samples).await
     }
 
-    /// Read from the receive ring (see [`Reader::read`]).
-    pub async fn read(&mut self, samples: &mut [u32]) -> Result<(), Error> {
+    /// Read `samples.len()` samples (a whole number of frames, the first from channel 0 when a
+    /// stream starts) from the receive ring, waiting for the DMA to bring them. `Err(Overrun)` if
+    /// the stream had a gap since the last call (see [`Error::Overrun`]).
+    ///
+    /// Panics if `samples` isn't a whole number of frames.
+    pub async fn read(&mut self, samples: &mut [W]) -> Result<(), Error> {
         self.rx.read(samples).await
     }
 
     /// The two directions apart, to stream them from separate tasks (a single task alternating
     /// writes and reads can starve one ring while it waits for room in the other).
-    pub fn split(&mut self) -> (Writer<'_, 'd>, Reader<'_, 'd>) {
+    pub fn split(&mut self) -> (Writer<'_, 'd, W>, Reader<'_, 'd, W>) {
         (Writer { side: &mut self.tx }, Reader { side: &mut self.rx })
     }
 
@@ -566,28 +789,20 @@ impl<'d> Ssie<'d> {
     }
 }
 
-/// Take (read and clear) an SSISR error flag (46.6.6).
-fn take_flag(flag: u32) -> bool {
-    let r = pac::SSIE0;
-    if r.ssisr().read().0 & flag == 0 {
-        return false;
-    }
-    r.ssisr().write_value(pac::ssie::regs::Ssisr(!flag));
-    true
-}
-
-impl Drop for Ssie<'_> {
+impl<W: Sample> Drop for Ssie<'_, W> {
     /// Halt (46.6.5: TEN = REN = 0, then idle, with the audio clock still running), stop both rings,
-    /// empty the FIFOs and stop the audio clock input (46.9.2.1), and module-stop SSIE0.
+    /// empty the FIFOs and stop the audio clock input (46.9.2.1), drop any cached RX ring lines the
+    /// CPU fetched meanwhile, and module-stop SSIE0.
     fn drop(&mut self) {
         let r = pac::SSIE0;
         r.ssicr().modify(|v| v.0 &= !(SSICR_TEN | SSICR_REN));
         wait("idle", || r.ssisr().read().0 & SSISR_IIRQ != 0);
+        r.ssifcr().write_value(pac::ssie::regs::Ssifcr(SSIFCR_AUCKE));
         self.tx.dma.stop_ring();
         self.rx.dma.stop_ring();
-        r.ssifcr()
-            .write_value(pac::ssie::regs::Ssifcr(SSIFCR_AUCKE | SSIFCR_TFRST | SSIFCR_RFRST));
+        reset_fifos();
         r.ssifcr().write_value(pac::ssie::regs::Ssifcr(0));
+        crate::dma::dcache_invalidate_after(self.rx.ring as usize, self.rx.len * size_of::<W>());
         crate::shared::modify_mstp(crate::shared::MstpReg::C, |v| v | MSTPC_SSIE0);
         crate::claim::release_own(crate::claim::Resource::Peripheral(crate::peripheral_index::SSIE0));
     }
@@ -722,13 +937,115 @@ mod tests {
     fn ssicr_tdm8() {
         let mut c = Config::default();
         c.format = Format::Tdm { channels: 8 };
+        // TDM frame sync starts low and its rising edge starts the frame: LRCKP = 1 (Table 46.5).
         assert_eq!(
             ssicr(&c, 1).unwrap(),
-            MST | CKS | swl(0b011) | dwl(0b110) | 1 << 4 | 0b11 << 22
+            MST | CKS | 1 << 12 | swl(0b011) | dwl(0b110) | 1 << 4 | 0b11 << 22
         );
         assert_eq!(bits_per_frame(&c), 256);
         assert_eq!(ssiofr(&c) & 0b11, 0b01);
         assert_eq!(ssiofr(&Config::default()) & 0b11, 0b00);
+    }
+
+    #[test]
+    fn ssicr_i2s_24_right_justified() {
+        // 24-bit samples sit in bits 23:0 of the FIFO word: PDTA = 1 (46.2.1, Figs 46.8/46.9).
+        let mut c = Config::default();
+        c.data_bits = DataBits::B24;
+        assert_eq!(ssicr(&c, 0).unwrap(), MST | CKS | 1 << 9 | swl(0b011) | dwl(0b101));
+    }
+
+    #[test]
+    fn audio_clock_mck_limit() {
+        // GTIOC2A (AUDIO_MCK) cycle ≥ 20 ns (Table 62.74): toggled at PCLKD / (2 × (GTPR + 1)), so
+        // GTPR ≥ 2 at 250 MHz. 30 517 Hz at 64 bits/frame is 125 MHz / 64 exactly (GTPR 0, /64).
+        for fs in [30_517u32, 40_690, 61_035, 48_000, 8_000, 96_000] {
+            for bits in [32u32, 64, 128, 256] {
+                if let Ok(p) = clock_plan(PCLKD, Hertz(fs), bits) {
+                    let mck = PCLKD.0 as u64 / (2 * (p.gtpr as u64 + 1));
+                    assert!(mck <= 50_000_000, "{fs} Hz, {bits} bits: {p:?} gives AUDIO_MCK {mck}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sample_words() {
+        // FIFO access size follows the data word length (Table 46.10).
+        assert!(check_sample_word(2, DataBits::B16).is_ok());
+        assert!(check_sample_word(4, DataBits::B16).is_err());
+        assert!(check_sample_word(2, DataBits::B24).is_err());
+        assert!(check_sample_word(4, DataBits::B24).is_ok());
+        assert!(check_sample_word(4, DataBits::B32).is_ok());
+    }
+
+    #[test]
+    fn rings_checked() {
+        // 96 words a millisecond: I²S 48 kHz.
+        assert!(check_ring(0x2000_0800, 512, 4, 96).is_ok());
+        assert!(
+            check_ring(0x2000_0400, 512, 4, 96).is_err(),
+            "aligned to 1 KiB, not 2 KiB"
+        );
+        assert!(check_ring(0x2000_0000, 384, 4, 96).is_err(), "not a power of two");
+        assert!(check_ring(0x2000_0000, 64, 4, 96).is_err(), "under 1 ms");
+        assert!(check_ring(0x2000_0000, 128, 2, 96).is_ok());
+        assert!(check_ring(0x2000_0000, 4096, 4, 96).is_err(), "over 2048 units");
+        assert!(check_ring(0x2000_0000, 32, 4, 16).is_err(), "under 64 units");
+    }
+
+    #[test]
+    fn tx_resync_frame_aligned() {
+        // The first word after a resync is channel 0: (p - phase) a whole number of frames, at
+        // least TX_LEAD ahead of the DMA.
+        for phase in [0u64, 3, 37] {
+            for frame in [2u64, 4, 6, 8] {
+                for count in phase..phase + 40 {
+                    let p = tx_resync(count, frame, phase);
+                    assert_eq!((p - phase) % frame, 0, "count {count} frame {frame} phase {phase}");
+                    assert!(p >= count + TX_LEAD && p < count + TX_LEAD + frame);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rx_resync_frame_aligned() {
+        for phase in [0u64, 5, 37] {
+            for frame in [2u64, 4, 6, 8] {
+                for count in phase..phase + 40 {
+                    let p = rx_resync(count, frame, phase);
+                    assert_eq!((p - phase) % frame, 0);
+                    assert!(p <= count && count - p < frame && p >= phase);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tx_room() {
+        assert_eq!(tx_free(100, 90, 64), Some(54));
+        assert_eq!(tx_free(154, 90, 64), Some(0));
+        assert_eq!(tx_free(90, 90, 64), Some(64));
+        assert_eq!(tx_free(90, 91, 64), None, "the DMA passed the writer");
+    }
+
+    #[test]
+    fn wakes_at_half_rings() {
+        // The wait starts from the count the decision used: a boundary crossed in between counts.
+        assert!(!block_passed(100, 127, 32));
+        assert!(block_passed(100, 128, 32));
+        assert!(block_passed(127, 128, 32));
+        assert!(!block_passed(128, 159, 32));
+    }
+
+    #[test]
+    fn ssie_is_send() {
+        // Writer and Reader can go to tasks on other executors.
+        fn send<T: Send>() {}
+        send::<Ssie<'static>>();
+        send::<Writer<'static, 'static, u16>>();
+        send::<Reader<'static, 'static>>();
     }
 
     #[test]

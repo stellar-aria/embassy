@@ -53,12 +53,17 @@ Only the RA8M2 (`r7ka8m2jf` feature), on both cores, running Secure:
   goes to Pmod 1 and Grove 2, and to on-board parts: a PI4IOE5V6408 I/O expander at 0x43 (which `i2c_device` reads)
   and a GreenPAK at 0x20 (answering 0x20–0x23).
 - **SSIE** (`ssie`): SSIE0 as an I²S or TDM (4/6/8 channels) master, 16-, 24- or 32-bit samples, streaming both ways
-  through DMA rings (repeat mode, up to 1024 words each). `Ssie::new(p.SSIE0, p.GPT322, bck, lrck, txd, rxd, tx_dma,
-  rx_dma, tx_ring, rx_ring, config)`; `write`/`read`, or `split()` into a `Writer` and a `Reader` for separate tasks.
-  A writer that falls behind gets `Error::Underrun`, a reader `Error::Overrun`; the next call resynchronises. The
-  master clock is GPT channel 2's output (GTIOC2A, taken internally): with no audio oscillator the sample rate is the
-  closest PCLKD allows (48 kHz → 47 637 Hz under `pll_1ghz`), reported by `sample_rate()`. A full ring is refilled
-  at its wraps, so latency is up to one ring. On the EK-RA8M2 the group B pins (P112–P115) are on the unpopulated J1
+  through DMA rings. `Ssie::new(p.SSIE0, p.GPT322, bck, lrck, txd, rxd, tx_dma, rx_dma, tx_ring, rx_ring, config)`;
+  `write`/`read` whole frames, or `split()` into a `Writer` and a `Reader` for separate tasks (they are `Send`).
+  Samples are `u16` for 16-bit data (the FIFO takes halfword accesses), `u32` for 24-bit (in bits 23:0) and 32-bit.
+  A ring is a power of two from 64 to 2048 samples, aligned to its size in bytes, and at least 1 ms long. The DMA
+  interrupts at every half ring, so a task may stall for up to half a ring without a gap. A stream starts (and
+  restarts) on a frame boundary: the first sample is channel 0. A writer that falls behind gets `Error::Underrun`
+  (the ring is zeroed: silence until the next write), a reader `Error::Overrun`; the next call resynchronises. A
+  hardware FIFO error, or a ring's DMA stopped by a transfer error, restarts SSIE (46.6.6) and each direction reports
+  its error once. The master clock is GPT channel 2's output (GTIOC2A, taken internally, at most 50 MHz): with no
+  audio oscillator the sample rate is the closest PCLKD allows (48 kHz → 47 637 Hz under `pll_1ghz`), reported by
+  `sample_rate()`; rates start at 8 kHz. On the EK-RA8M2 the group B pins (P112–P115) are on the unpopulated J1
   header; a jumper across J1-17/J1-18 (P115 TXD, P114 RXD) would loop TX into RX.
 - **ELC software events** (`elc::software_event(n)`): `icu::Event::ELC_SWEVT0`/`ELC_SWEVT1`, for starting a DTC or DMA
   transfer from software.

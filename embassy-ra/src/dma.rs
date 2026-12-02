@@ -130,14 +130,16 @@ channel!(DMAC07, 7);
 
 // DMTMD (17.2.10): MD 15:14 (00 normal), SZ 9:8, DCTG 1:0 (00 software, 01 interrupt/event).
 const DMTMD_DCTG_EVENT: u16 = 0b01;
-// DMTMD repeat mode (17.2.10): MD 01, DTS 00 destination / 01 source as the repeat area, TKP.
+// DMTMD repeat mode (17.2.10): MD 01, DTS 10 (no repeat area: the counter reloads, the addresses
+// run on), TKP.
 const DMTMD_MD_REPEAT: u16 = 0b01 << 14;
-const DMTMD_DTS_DEST: u16 = 0b00 << 12;
-const DMTMD_DTS_SOURCE: u16 = 0b01 << 12;
+const DMTMD_DTS_NONE: u16 = 0b10 << 12;
 const DMTMD_TKP: u16 = 1 << 10;
 // DMAMD (17.2.12): SM 15:14 and DM 7:6, 00 fixed, 10 incremented.
 const DMAMD_SM_INC: u16 = 0b10 << 14;
 const DMAMD_DM_INC: u16 = 0b10 << 6;
+// DMAMD SARA 12:8, DARA 4:0: an extended repeat area of 2^code bytes (Table 17.2).
+const DMAMD_SARA_SHIFT: u16 = 8;
 // DMINT (17.2.11): DTIE, transfer end interrupt.
 const DMINT_DTIE: u8 = 1 << 4;
 // DMREQ (17.2.15): SWREQ, CLRS (keep SWREQ set until the transfer ends).
@@ -147,6 +149,8 @@ const DMSTS_DTIF: u8 = 1 << 4;
 const DMSTS_ACT: u8 = 1 << 7;
 /// This core's ICU DELSRn (14.2): DMAC channel n's trigger event, at ICU + 0x280 + 4 × n.
 const DELSR_OFFSET: usize = 0x280;
+/// ICU DELSRn.IR (14.2.18): a DMAC activation request is pending.
+const DELSR_IR: u32 = 1 << 16;
 /// Polls waiting for a stopped channel to go idle.
 const STOP_POLLS: u32 = 1_000_000;
 
@@ -171,12 +175,22 @@ impl<T: Interrupt> Handler<T> for InterruptHandler {
         let n = SLOT_CHANNEL[T::IRQ as usize].load(Ordering::Relaxed);
         if n < 8 {
             let r = regs(n);
-            if r.dmsts().read().0 & DMSTS_DTIF != 0 {
-                r.dmsts().modify(|s| s.0 &= !DMSTS_DTIF);
-                // A ring wrapped (repeat mode with TKP: the transfer end of each repeat).
-                WRAPS[n as usize].fetch_add(1, Ordering::Release);
-            }
+            // Clear and count as one step: a reader at a higher priority never sees the flag
+            // cleared but not yet counted.
+            cortex_m::interrupt::free(|_| {
+                if r.dmsts().read().0 & DMSTS_DTIF != 0 {
+                    r.dmsts().modify(|s| s.0 &= !DMSTS_DTIF);
+                    // A ring finished a half (repeat mode with TKP: the transfer end of each repeat).
+                    HALVES[n as usize].fetch_add(1, Ordering::Release);
+                }
+            });
             WAKERS[n as usize].wake();
+            // A paired ring stopped by a transfer error gets no interrupts of its own: wake its
+            // waiter from here so it sees the stop.
+            let q = PARTNER[n as usize].load(Ordering::Relaxed);
+            if q < 8 && !channel_running(q) {
+                WAKERS[q as usize].wake();
+            }
         }
         icu::clear(T::IRQ);
     }
@@ -199,10 +213,117 @@ struct RingState {
     len: usize,
     size: usize,
     source: bool,
+    /// The handler's 32-bit half count, extended to 64 bits.
+    ext: core::cell::Cell<Extend>,
+    /// The last count returned: counts never go back.
+    last: core::cell::Cell<u64>,
 }
 
-/// Ring wraps per channel, counted by the handler.
-static WRAPS: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+/// Each channel's paired ring channel (0xFF: none), see [`ring_pair`].
+static PARTNER: [AtomicU8; 8] = [const { AtomicU8::new(0xFF) }; 8];
+
+/// Pair the rings of channels `a` and `b` (two directions of one stream): each one's interrupt
+/// wakes the other's waiter if the other has stopped. Unpaired when either ring stops.
+pub(crate) fn ring_pair(a: u8, b: u8) {
+    PARTNER[a as usize].store(b, Ordering::Relaxed);
+    PARTNER[b as usize].store(a, Ordering::Relaxed);
+}
+
+fn ring_unpair(n: u8) {
+    let q = PARTNER[n as usize].swap(0xFF, Ordering::Relaxed);
+    if q < 8 {
+        let _ = PARTNER[q as usize].compare_exchange(n, 0xFF, Ordering::Relaxed, Ordering::Relaxed);
+    }
+}
+
+/// Ring halves per channel, counted by the handler.
+static HALVES: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+
+/// A 32-bit counter extended to 64 bits, seen often enough (within 2^31 increments).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Extend {
+    raw: u32,
+    full: u64,
+}
+
+impl Extend {
+    /// Take a newer raw value and return it extended.
+    pub(crate) fn update(&mut self, raw: u32) -> u64 {
+        self.full = self.at(raw);
+        self.raw = raw;
+        self.full
+    }
+
+    /// A raw value near the last one (before or after it), extended.
+    pub(crate) fn at(&self, raw: u32) -> u64 {
+        self.full.wrapping_add(raw.wrapping_sub(self.raw) as i32 as i64 as u64)
+    }
+}
+
+/// A ring's unit count from its completed halves (DTIF) and the index its address is at: the
+/// count at or after `halves × len/2` whose index matches. (At a half's end the address may show
+/// the next index before the flag is seen; that's `halves × len/2 + len/2`, which is right.)
+pub(crate) fn ring_position(halves: u64, index: usize, len: usize) -> u64 {
+    let b = halves * (len / 2) as u64;
+    b + ((index + len - (b % len as u64) as usize) % len) as u64
+}
+
+/// A running ring's raw state, read while it's quiet ([`ring_quiesce`]).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RingSnap {
+    pub halves: u32,
+    pub addr: u32,
+}
+
+/// Snapshot channel `n`'s ring: its half count (one pending in DTIF included) and the ring-side
+/// address (DMSAR if the ring is the source). Call with the channel quiet.
+pub(crate) fn ring_snapshot(n: u8, ring_is_source: bool) -> RingSnap {
+    let r = regs(n);
+    cortex_m::interrupt::free(|_| {
+        let f = r.dmsts().read().0 & DMSTS_DTIF != 0;
+        RingSnap {
+            halves: HALVES[n as usize].load(Ordering::Acquire) + f as u32,
+            addr: if ring_is_source {
+                r.dmsar().read()
+            } else {
+                r.dmdar().read()
+            },
+        }
+    })
+}
+
+/// Wait until channel `n` has no transfer running and no request pending.
+pub(crate) fn ring_quiesce(n: u8) {
+    let r = regs(n);
+    // Safety: this core's DELSRn for this channel (read only).
+    let quiet = || r.dmsts().read().0 & DMSTS_ACT == 0 && unsafe { delsr(n).read_volatile() } & DELSR_IR == 0;
+    if !(0..STOP_POLLS).any(|_| quiet()) {
+        panic!("embassy-ra: DMA channel {} did not go quiet", n);
+    }
+}
+
+/// Whether channel `n` is enabled (DMCNT.DTE): a transfer error clears it (17.5).
+pub(crate) fn channel_running(n: u8) -> bool {
+    regs(n).dmcnt().read().0 & 1 != 0
+}
+
+/// Re-enable a ring channel `n` that a transfer error stopped (17.5: DTE and DELSRn cleared, the
+/// address and count registers as they were), triggered by `request` again.
+pub(crate) fn ring_rearm(n: u8, request: Event) {
+    if !channel_running(n) {
+        // Safety: this core's DELSRn for this channel.
+        unsafe { delsr(n).write_volatile(request.0 as u32 & 0x3FF) };
+        cortex_m::asm::dsb();
+        regs(n).dmcnt().write_value(pac::dmac::regs::Dmcnt(1));
+    }
+}
+
+impl RingState {
+    /// The ring index a bus address is at.
+    fn index(&self, addr: u32) -> usize {
+        (addr.wrapping_sub(self.base) as usize / self.size) % self.len
+    }
+}
 
 /// A ring side fell behind the other by more than the ring.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -245,11 +366,11 @@ impl<'d> Dma<'d> {
         }
     }
 
-    /// Start a free-running ring: `len` (1–1024) units of `W` moved one per `request` event between
-    /// the fixed register at `reg` and the ring at `ring` (both bus addresses), forever. Repeat mode
-    /// (17.3.1.2) with the ring as the repeat area and TKP (17.3.3.2): the address goes back to the
-    /// ring's start after each `len` units and the transfer never stops; the transfer-end interrupt
-    /// of each repeat counts a wrap.
+    /// Start a free-running ring: `len` units of `W` (a power of two, 2–2048, the ring aligned to
+    /// its size in bytes) moved one per `request` event between the fixed register at `reg` and the
+    /// ring at `ring` (both bus addresses), forever. Repeat mode (17.3.1.2) with no repeat area and
+    /// TKP (17.3.3.2): the transfer-end interrupt comes after every `len / 2` units and the transfer
+    /// never stops; the ring's address wraps in its extended repeat area (17.2.12, Table 17.2).
     ///
     /// # Safety
     ///
@@ -263,31 +384,32 @@ impl<'d> Dma<'d> {
         len: usize,
         ring_is_source: bool,
     ) {
+        let bytes = len * core::mem::size_of::<W>();
         assert!(
-            (1..=1024).contains(&len),
-            "embassy-ra: a DMA ring holds 1 to 1024 units"
+            len.is_power_of_two() && (2..=2048).contains(&len) && ring as usize % bytes == 0,
+            "embassy-ra: a DMA ring is a power of two from 2 to 2048 units, aligned to its size"
         );
-        self.stop_ring();
+        self.ring = None;
         let n = self.n;
         let r = regs(n);
         stop(n);
         let claim = EventClaim::new(request);
-        WRAPS[n as usize].store(0, Ordering::Relaxed);
+        HALVES[n as usize].store(0, Ordering::Relaxed);
         let (src, dst) = if ring_is_source { (ring, reg) } else { (reg, ring) };
         r.dmsar().write_value(src);
         r.dmdar().write_value(dst);
-        let l = (len & 0x3FF) as u32; // 1024 is 0x000 (17.2.8)
+        let l = ((len / 2) & 0x3FF) as u32; // 1024 is 0x000 (17.2.8)
         r.dmcra().write_value(pac::dmac::regs::Dmcra(l << 16 | l));
         r.dmcrb().write_value(pac::dmac::regs::Dmcrb(1 << 16 | 1));
-        let dts = if ring_is_source {
-            DMTMD_DTS_SOURCE
-        } else {
-            DMTMD_DTS_DEST
-        };
         r.dmtmd().write_value(pac::dmac::regs::Dmtmd(
-            DMTMD_MD_REPEAT | dts | DMTMD_TKP | ((W::SIZE as u16) << 8) | DMTMD_DCTG_EVENT,
+            DMTMD_MD_REPEAT | DMTMD_DTS_NONE | DMTMD_TKP | ((W::SIZE as u16) << 8) | DMTMD_DCTG_EVENT,
         ));
-        let amd = if ring_is_source { DMAMD_SM_INC } else { DMAMD_DM_INC };
+        let area = bytes.trailing_zeros() as u16;
+        let amd = if ring_is_source {
+            DMAMD_SM_INC | area << DMAMD_SARA_SHIFT
+        } else {
+            DMAMD_DM_INC | area
+        };
         r.dmamd().write_value(pac::dmac::regs::Dmamd(amd));
         r.dmint().write_value(pac::dmac::regs::Dmint(DMINT_DTIE));
         r.dmsts().write_value(pac::dmac::regs::Dmsts(0));
@@ -301,28 +423,46 @@ impl<'d> Dma<'d> {
             len,
             size: core::mem::size_of::<W>(),
             source: ring_is_source,
+            ext: Default::default(),
+            last: Default::default(),
         });
     }
 
-    /// The units the running ring has moved since it started: wraps × len + the index it is at.
-    /// Read so that a wrap between the reads (or one the handler hasn't counted yet) is seen.
+    /// This channel's number (0–7).
+    pub(crate) fn channel(&self) -> u8 {
+        self.n
+    }
+
+    /// The units the running ring has moved since it started (a 64-bit count that never goes
+    /// back). Read so that a half ending between the reads (or one the handler hasn't counted yet)
+    /// is seen.
     pub(crate) fn ring_count(&self) -> u64 {
         let Some(s) = &self.ring else { return 0 };
         let r = regs(self.n);
-        loop {
-            let w = WRAPS[self.n as usize].load(Ordering::Acquire);
+        let (h, addr) = loop {
+            let h = HALVES[self.n as usize].load(Ordering::Acquire);
             let f1 = r.dmsts().read().0 & DMSTS_DTIF != 0;
             let addr = if s.source { r.dmsar().read() } else { r.dmdar().read() };
             let f2 = r.dmsts().read().0 & DMSTS_DTIF != 0;
-            if f1 != f2 || WRAPS[self.n as usize].load(Ordering::Acquire) != w {
-                continue;
+            if f1 == f2 && HALVES[self.n as usize].load(Ordering::Acquire) == h {
+                break (h + f1 as u32, addr);
             }
-            let pos = (addr.wrapping_sub(s.base) as usize / s.size) % s.len;
-            return (w as u64 + f1 as u64) * s.len as u64 + pos as u64;
-        }
+        };
+        let mut ext = s.ext.get();
+        let halves = ext.update(h);
+        s.ext.set(ext);
+        let count = ring_position(halves, s.index(addr), s.len).max(s.last.get());
+        s.last.set(count);
+        count
     }
 
-    /// Register `cx`'s waker for the ring's wraps.
+    /// The count at a [`RingSnap`] of this channel's ring.
+    pub(crate) fn count_at(&self, snap: RingSnap) -> u64 {
+        let Some(s) = &self.ring else { return 0 };
+        ring_position(s.ext.get().at(snap.halves), s.index(snap.addr), s.len)
+    }
+
+    /// Register `cx`'s waker for the ring's halves.
     pub(crate) fn ring_waker(&self, cx: &core::task::Context<'_>) {
         WAKERS[self.n as usize].register(cx.waker());
     }
@@ -330,6 +470,7 @@ impl<'d> Dma<'d> {
     /// Stop the ring, if one runs.
     pub(crate) fn stop_ring(&mut self) {
         if self.ring.take().is_some() {
+            ring_unpair(self.n);
             stop(self.n);
         }
     }
@@ -561,6 +702,7 @@ impl Drop for EventClaim {
 impl Drop for Dma<'_> {
     /// Stop the channel and give back everything `new` took: the channel, the slot and its event.
     fn drop(&mut self) {
+        ring_unpair(self.n);
         stop(self.n);
         cortex_m::peripheral::NVIC::mask(self.slot);
         icu::unbind(self.slot, self.event);
@@ -611,6 +753,17 @@ pub(crate) fn dcache_on() -> bool {
     Core::current() == Core::Cpu0 && crate::cache::dcache_enabled()
 }
 
+/// Invalidate the cache lines covering `[addr, addr + len)`, which hold only data a DMA wrote and
+/// the CPU never writes (a DMA ring aligned to whole lines).
+pub(crate) fn dcache_invalidate_dma_lines(addr: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let start = addr & !(LINE - 1);
+    let end = (addr + len).next_multiple_of(LINE);
+    dcache_invalidate_lines(start, end - start);
+}
+
 /// Invalidate `[addr, addr + len)`, which must be whole cache lines that nothing else uses.
 fn dcache_invalidate_lines(addr: usize, len: usize) {
     if dcache_on() {
@@ -657,6 +810,32 @@ pub(crate) fn dcache_invalidate_after(addr: usize, len: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ring_positions() {
+        // Ring of 64 units, blocks (DTIF) every 32: the count is the one at or after
+        // halves × 32 whose index matches the address.
+        assert_eq!(super::ring_position(0, 0, 64), 0);
+        assert_eq!(super::ring_position(0, 31, 64), 31);
+        assert_eq!(super::ring_position(0, 32, 64), 32, "block end, DTIF not yet seen");
+        assert_eq!(super::ring_position(1, 32, 64), 32);
+        assert_eq!(super::ring_position(3, 100 % 64, 64), 100);
+        assert_eq!(super::ring_position(4, 0, 64), 128);
+        assert_eq!(super::ring_position(4, 63, 64), 191);
+    }
+
+    #[test]
+    fn halves_extend_past_u32() {
+        // The handler's 32-bit counter, extended: increments carry across the u32 wrap.
+        let mut e = super::Extend::default();
+        assert_eq!(e.update(5), 5);
+        assert_eq!(e.update(0x8000_0000), 0x8000_0000);
+        assert_eq!(e.update(u32::MAX), u32::MAX as u64);
+        assert_eq!(e.update(3), (1u64 << 32) + 3);
+        // A snapshot taken just before the last update maps to its own (earlier) value.
+        assert_eq!(e.at(u32::MAX - 1), u32::MAX as u64 - 1);
+        assert_eq!(e.at(4), (1u64 << 32) + 4);
+    }
 
     #[test]
     fn ring_distance_counts() {
