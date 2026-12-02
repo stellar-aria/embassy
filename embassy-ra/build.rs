@@ -196,6 +196,25 @@ fn main() {
     }
     writeln!(g, "}} }}").unwrap();
 
+    // USB VBUS sense pins (Table 20.x): `USB_VBUS` (USBFS) at PSEL 19, `USBHS_VBUS` at PSEL 20.
+    writeln!(
+        g,
+        "#[allow(unused_macros)]\nmacro_rules! foreach_usb_pin {{ ($m:ident) => {{"
+    )
+    .unwrap();
+    for f in METADATA.pin_functions {
+        if !pins.iter().any(|p| p.name == f.pin) {
+            continue;
+        }
+        let inst = match (f.signal, f.psel) {
+            ("USB_VBUS", 19) if singletons.iter().any(|s| s == "USBFS") => "USBFS",
+            ("USBHS_VBUS", 20) if singletons.iter().any(|s| s == "USBHS") => "USBHS",
+            _ => continue,
+        };
+        writeln!(g, "    $m!({}, {inst}, {});", f.pin, f.psel).unwrap();
+    }
+    writeln!(g, "}} }}").unwrap();
+
     // IIC pins (User's Manual 20.6): `SCL1_A` at PSEL 7 is IIC1's SCL in pin group A. (The SCI's
     // simple-I2C functions use the same names at PSEL 4 and 5.)
     writeln!(

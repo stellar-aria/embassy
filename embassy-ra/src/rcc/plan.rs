@@ -298,6 +298,9 @@ pub struct Config {
     pub mosc: Option<Hertz>,
     /// PLL1, fed from the main oscillator.
     pub pll1: Option<Pll>,
+    /// PLL2, fed from the main oscillator: the source of the USB clocks (and other peripheral
+    /// clocks). Off unless set.
+    pub pll2: Option<Pll2>,
     pub sys: SysClkSrc,
     pub div: Dividers,
     pub voltage: VoltageScale,
@@ -309,6 +312,7 @@ impl Default for Config {
         Self {
             mosc: None,
             pll1: None,
+            pll2: None,
             sys: SysClkSrc::Moco,
             div: Dividers::all(ClkDiv::Div1),
             voltage: VoltageScale::Vscr2,
@@ -316,7 +320,32 @@ impl Default for Config {
     }
 }
 
+/// PLL2 has PLL1's dividers, multiplier and ranges (Table 9.1; PLL2CCR/PLL2CCR2, 9.2.9–9.2.10).
+pub type Pll2 = Pll;
+
+impl Pll {
+    /// PLL2 for USB from a 24 MHz crystal: /1 × 80 = 1920 MHz VCO; P /8 = 240 MHz, Q /4 and R /4
+    /// = 480 MHz (USBCLK = PLL2Q / 10 = 48 MHz, USB60CLK = PLL2Q / 8 = 60 MHz).
+    pub const fn usb_24mhz() -> Self {
+        Self {
+            div: PllDiv::Div1,
+            mul: 80,
+            frac: PllFrac::None,
+            p: PllOutDiv::Div8,
+            q: PllQrDiv::Div4,
+            r: PllQrDiv::Div4,
+        }
+    }
+}
+
 impl Config {
+    /// [`Config::pll_1ghz`] with PLL2 for USB ([`Pll::usb_24mhz`]; a 24 MHz crystal).
+    pub const fn pll_1ghz_usb(mosc: Hertz) -> Self {
+        let mut c = Self::pll_1ghz(mosc);
+        c.pll2 = Some(Pll::usb_24mhz());
+        c
+    }
+
     /// CPUCLK0 at 1 GHz from a crystal: MOSC / 3 × 250 = 2 GHz VCO, PLL1P = VCO / 2.
     /// CPUCLK1, ICLK, MRICLK, PCLKD and PCLKE at 250 MHz; MRPCLK, PCLKA, PCLKC and BCLK at
     /// 125 MHz; PCLKB at 62.5 MHz. Assumes a 24 MHz crystal for those numbers (the EK-RA8M2's);
@@ -324,6 +353,7 @@ impl Config {
     pub const fn pll_1ghz(mosc: Hertz) -> Self {
         Self {
             mosc: Some(mosc),
+            pll2: None,
             pll1: Some(Pll {
                 div: PllDiv::Div3,
                 mul: 250,
@@ -372,6 +402,10 @@ pub struct Clocks {
     /// off (plain `Hertz`, not `Option`: the shared state is valid all-zero).
     pub pll1q: Hertz,
     pub pll1r: Hertz,
+    /// PLL2's outputs; 0 when PLL2 is off.
+    pub pll2p: Hertz,
+    pub pll2q: Hertz,
+    pub pll2r: Hertz,
 }
 
 /// Why a [`Config`] was rejected.
@@ -380,6 +414,8 @@ pub struct Clocks {
 pub enum ConfigError {
     /// PLL1's VCO is outside 960–2400 MHz.
     VcoOutOfRange,
+    /// PLL2's VCO is outside 960–2400 MHz.
+    Pll2VcoOutOfRange,
     /// PLL1's input after PLIDIV is outside 8–24 MHz.
     PllInputOutOfRange,
     /// A clock is above its group A limit.
@@ -518,6 +554,26 @@ pub fn plan(config: &Config) -> Result<Clocks, ConfigError> {
         return Err(ConfigError::NoSource);
     }
 
+    let mut pll2 = [Hertz(0); 3];
+    if let Some(pll) = config.pll2 {
+        let mosc = config.mosc.ok_or(ConfigError::NoSource)?;
+        let vco = pll1_vco(mosc, &pll).map_err(|e| match e {
+            ConfigError::VcoOutOfRange => ConfigError::Pll2VcoOutOfRange,
+            e => e,
+        })?;
+        let outs = [
+            ("pll2p", vco / pll.p.divisor() as u64, PLL1QR_MAX),
+            ("pll2q", vco * 2 / pll.q.twice_divisor(), PLL1QR_MAX),
+            ("pll2r", vco * 2 / pll.r.twice_divisor(), PLL1QR_MAX),
+        ];
+        for (i, (clock, hz, max)) in outs.into_iter().enumerate() {
+            if hz > max {
+                return Err(ConfigError::ClockTooFast { clock, hz: hz as u32 });
+            }
+            pll2[i] = Hertz(hz as u32);
+        }
+    }
+
     let divs = config.div.iter();
     if divs.iter().any(|d| d.is_ternary()) && divs.iter().any(|d| d.is_binary()) {
         return Err(ConfigError::MixedDivisions);
@@ -539,6 +595,9 @@ pub fn plan(config: &Config) -> Result<Clocks, ConfigError> {
         bclk: f(d.bclk),
         pll1q: qr[0],
         pll1r: qr[1],
+        pll2p: pll2[0],
+        pll2q: pll2[1],
+        pll2r: pll2[2],
     };
 
     if config.voltage == VoltageScale::Vscr2 && clocks.cpu0.0 > CPU0_MAX_VSCR2 {
@@ -593,6 +652,24 @@ mod tests {
         // PLL1Q and PLL1R: the 2 GHz VCO / 6 (OCTACLK's source).
         assert_eq!(c.pll1q, Hertz(333_333_333));
         assert_eq!(c.pll1r, Hertz(333_333_333));
+    }
+
+    #[test]
+    fn pll2_for_usb() {
+        // MOSC 24 MHz /1 × 80 = 1920 MHz VCO; Q /4 = 480 MHz (USBCLK /10 = 48 MHz).
+        let c = plan(&Config::pll_1ghz_usb(Hertz::mhz(24))).unwrap();
+        assert_eq!(c.pll2q, Hertz(480 * MHZ));
+        assert_eq!(c.cpu0, Hertz(1_000_000_000));
+        assert_eq!(plan(&Config::pll_1ghz(Hertz::mhz(24))).unwrap().pll2q, Hertz(0));
+        let mut cfg = Config::pll_1ghz_usb(Hertz::mhz(24));
+        cfg.pll2.as_mut().unwrap().mul = 120; // 2880 MHz VCO
+        assert_eq!(plan(&cfg), Err(ConfigError::Pll2VcoOutOfRange));
+        let mut cfg = Config::pll_1ghz_usb(Hertz::mhz(24));
+        cfg.pll2.as_mut().unwrap().q = PllQrDiv::Div1_5; // 1280 MHz Q
+        assert!(matches!(
+            plan(&cfg),
+            Err(ConfigError::ClockTooFast { clock: "pll2q", .. })
+        ));
     }
 
     #[test]

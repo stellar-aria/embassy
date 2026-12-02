@@ -39,3 +39,16 @@ pub(crate) enum OctaClkSrc {
 pub(crate) fn set_octaclk(src: OctaClkSrc, div: u8) -> u32 {
     ra8m2::set_octaclk(src as u8, div)
 }
+
+/// USBCLK sources (USBCKCR.USBCKSEL, 9.2.44).
+#[cfg_attr(test, allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UsbClkSrc {
+    Pll2Q = 0b1001,
+}
+
+/// Switch USBCLK to `src` / USBCKDIV code `div`. Returns MSTPB11/12 as they were.
+#[cfg(not(test))]
+pub(crate) fn set_usbclk(src: UsbClkSrc, div: u8) -> u32 {
+    ra8m2::set_usbclk(src as u8, div)
+}

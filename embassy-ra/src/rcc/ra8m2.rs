@@ -207,6 +207,25 @@ pub(crate) fn apply(config: &Config, clocks: &Clocks) {
         wait_for("PLL1 to lock", || sysc.oscsf().read().0 & OSCSF_PLLSF != 0);
     }
 
+    // 6b. PLL2, from the main oscillator (PL2SRCSEL = 0): kept if already running as configured
+    //     (its registers may only change while it's stopped, 9.2.9–9.2.10).
+    if let Some(pll) = config.pll2 {
+        let ccr = ((pll.mul as u32 - 1) << 8) | ((pll.frac.bits() as u32) << 6) | pll.div.bits() as u32;
+        let ccr2 = pll.p.bits() as u16 | (pll.q.bits() as u16) << 4 | (pll.r.bits() as u16) << 8;
+        let running = sysc.pll2cr().read().0 & 1 == 0;
+        let same = sysc.pll2ccr().read().0 == ccr && sysc.pll2ccr2().read().0 == ccr2;
+        if !(running && same) {
+            if running {
+                sysc.pll2cr().write_value(sysc_regs::Pll2cr(1));
+                wait_for("PLL2 to stop", || sysc.oscsf().read().0 & OSCSF_PLL2SF == 0);
+            }
+            sysc.pll2ccr().write_value(sysc_regs::Pll2ccr(ccr));
+            sysc.pll2ccr2().write_value(sysc_regs::Pll2ccr2(ccr2));
+            sysc.pll2cr().write_value(sysc_regs::Pll2cr(0));
+        }
+        wait_for("PLL2 to lock", || sysc.oscsf().read().0 & OSCSF_PLL2SF != 0);
+    }
+
     // 7. Dividers. SCKDIVCR2 bits 11:8 must equal MRICK (15:12).
     //    A divider write that would break the ratio rules against the other register's current
     //    values is ignored in part (seen on an EK-RA8M2: ICK and PCKE kept /8 when going to /4
@@ -306,6 +325,41 @@ pub(crate) fn set_octaclk(sel: u8, div: u8) -> u32 {
             .write_value(sysc_regs::Octackcr((sel & 0xF) | OCTACKCR_SREQ));
         sysc.octackcr().write_value(sysc_regs::Octackcr(sel & 0xF));
         wait_for("OCTACLK switch done", || sysc.octackcr().read().0 & OCTACKCR_SRDY == 0);
+        sysc.prcr_s().write_value(sysc_regs::PrcrS(PRCR_LOCK));
+        mstp
+    })
+}
+
+// USBCKCR (9.2.44): USBCKSEL 3:0, USBCKSREQ 6, USBCKSRDY 7. USBCKDIVCR: USBCKDIV 3:0.
+const USBCKCR_SREQ: u8 = 1 << 6;
+const USBCKCR_SRDY: u8 = 1 << 7;
+/// MSTPCRB.MSTPB11/12: USBFS and USBHS (ch17).
+const MSTPB_USB: u32 = (1 << 11) | (1 << 12);
+
+/// Switch USBCLK to source `sel` (USBCKSEL code) divided by `div` (USBCKDIV code), by the
+/// procedure in 9.2.44: both USB modules stopped first when leaving a 1/n setting (n ≠ 1), then
+/// the USBCKSREQ / USBCKSRDY handshake. Returns MSTPB11/12 as they were.
+pub(crate) fn set_usbclk(sel: u8, div: u8) -> u32 {
+    let sysc = pac::SYSC;
+    crate::shared::with_register_lock(|| {
+        let mstp = pac::MSTP.mstpcrb().read().0 & MSTPB_USB;
+        if sysc.usbckdivcr().read().0 & 0xF != 0 {
+            pac::MSTP.mstpcrb().modify(|v| v.0 |= MSTPB_USB);
+            wait_for("USB module stop", || {
+                pac::MSTP.mstpcrb().read().0 & MSTPB_USB == MSTPB_USB
+            });
+            // Two USBCLK cycles after the module stop (9.2.44 step 1).
+            cortex_m::asm::delay(1000);
+        }
+        sysc.prcr_s().write_value(sysc_regs::PrcrS(PRCR_UNLOCK));
+        let cr = sysc.usbckcr().read().0 & 0xF;
+        sysc.usbckcr().write_value(sysc_regs::Usbckcr(cr | USBCKCR_SREQ));
+        wait_for("USBCLK switch ready", || sysc.usbckcr().read().0 & USBCKCR_SRDY != 0);
+        sysc.usbckdivcr().write_value(sysc_regs::Usbckdivcr(div & 0xF));
+        sysc.usbckcr()
+            .write_value(sysc_regs::Usbckcr((sel & 0xF) | USBCKCR_SREQ));
+        sysc.usbckcr().write_value(sysc_regs::Usbckcr(sel & 0xF));
+        wait_for("USBCLK switch done", || sysc.usbckcr().read().0 & USBCKCR_SRDY == 0);
         sysc.prcr_s().write_value(sysc_regs::PrcrS(PRCR_LOCK));
         mstp
     })

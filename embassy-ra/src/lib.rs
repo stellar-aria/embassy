@@ -37,6 +37,7 @@ pub mod icu;
 pub mod ipc;
 pub mod mode;
 pub mod ospi;
+pub mod usb;
 
 // `interrupt`: the NVIC slots IEL0..IEL95 as types, for `bind_interrupts!`.
 embassy_hal_internal::interrupt_mod!(
